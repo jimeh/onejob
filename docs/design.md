@@ -261,7 +261,9 @@ client of GitHub. It long-polls, so onejob needs no webhooks or public endpoint.
 - The setup script installs Docker if it is missing and pulls
   `ghcr.io/krystal/actions-runner`. The runner is a container of that image,
   which the script of the runner starts through the Docker of the machine. Only
-  the two scripts know about Docker and the image.
+  the two scripts know about Docker and the image. The setup script skips what
+  is already installed, but always pulls the image, because GitHub stops giving
+  jobs to runners more than 63 days behind a new version.
 - An upgrade of Docker on the machine could end the container in the middle of a
   job, so the setup script should turn off automatic upgrades.
 - A runner has the name of its machine. To retire it, the provider looks it up
@@ -306,16 +308,15 @@ another scale set, the provider leaves it alone and returns an error.
 
 ### Runner in a container
 
-The runner is a container of `ghcr.io/krystal/actions-runner`, and uses the
-Docker of the machine through its socket. Containers that a job starts are
-therefore next to the runner and not inside it:
+The container of the runner uses the Docker of the machine through its socket.
+Containers that a job starts are therefore next to the runner and not inside it:
 
 - `/home/runner`, `/opt/hostedtoolcache` and `/tmp` are the same directories on
   the machine and in the container. Docker resolves the paths of a bind mount on
   the machine, so a job could otherwise not mount its workspace or a temporary
   directory.
-- The files of the runner are copied from the image to `/home/runner` on the
-  machine first. Container jobs mount some of them.
+- The setup script copies `/home/runner` and `/opt/hostedtoolcache` from the
+  image to the machine. Container jobs mount some of these files.
 - The container uses the network of the machine, so that a job reaches the
   published ports of its containers on `localhost`.
 - The container gets the group that owns the Docker socket on the machine.
@@ -331,8 +332,9 @@ Uses [go-katapult](https://github.com/krystal/go-katapult).
   recognizes them.
 - API tokens cannot be limited to a group, so onejob should have its own Krystal
   organization.
-- User data can have at most 102,400 characters. Everyone who can read the
-  machine through the API can read it.
+- User data can have at most 102,400 characters. The setup script is part of it,
+  and takes a third more space there. Everyone who can read the machine through
+  the API can read it.
 - The API allows 200 requests per minute. If it rejects a request because of
   that, the provider waits and repeats it.
 
@@ -344,6 +346,11 @@ not until it boots. It returns an error if the build fails. A request whose
 answer was lost is never repeated. The machine that it may have created appears
 in the list under its name.
 
+`Create` needs a time limit of 90 seconds, because the machine took up to 51
+seconds to appear in tests. 60 seconds are enough for `Delete`, because the pool
+repeats it. The pool still gives up on every call after 1 minute, which has to
+change for this provider.
+
 A machine that is still being built has the state `stopped`, like one that
 powered itself off. If the provider reported that, the pool would delete the
 machine. It therefore reports a `stopped` machine as pending until it has seen
@@ -353,6 +360,11 @@ build does not help, because it can be complete before the machine starts.
 
 According to the API documentation, a machine can also have the state `failed`.
 The provider reports it as stopped.
+
+Machines start from a standard Ubuntu template, and the setup script does the
+rest. A new machine is ready for a runner after about 3 minutes. A disk template
+that already contains Docker and the image would save an estimated 45 seconds,
+but the API cannot create one. The template may become a setting later.
 
 ### Listing machines
 
@@ -440,12 +452,5 @@ provider.
 
 ## Open questions
 
-- The pool gives up on each call after 1 minute. Creating a machine at Krystal
-  can take almost that long. Should `Create` get a longer limit?
 - How long does GitHub keep a job that waits for a machine? Half an hour was
   tested. Machines can be busy for up to 12 hours.
-- Should the disk template already contain Docker and the image of the runner? A
-  new machine is ready for a runner after about 3 minutes, and a template would
-  save an estimated 45 seconds. It can only be made in the web console of
-  Krystal, and must be kept up to date. GitHub stops giving jobs to runners more
-  than 63 days behind a new version.
