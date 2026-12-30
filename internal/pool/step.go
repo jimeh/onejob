@@ -370,10 +370,11 @@ func (p *Pool) roomMaker(now time.Time) func([]*target) bool {
 
 // dispensable returns a machine that can be deleted at a service without a job
 // having to wait for it, or nil if there is none. The jobs of each runner set need
-// a number of machines.
+// a number of machines, and keep those that are ready first.
 func (p *Pool) dispensable(s *service, needed map[*set]int, now time.Time) *machine {
 	for _, m := range p.unused(at(s)) {
-		if !m.busy && p.count(p.reliable(m.set, now), idle, booting) > needed[m.set] {
+		all := p.unused(p.reliable(m.set, now))
+		if !m.busy && slices.Contains(all[:max(0, len(all)-needed[m.set])], m) {
 			return m
 		}
 	}

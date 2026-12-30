@@ -45,11 +45,15 @@ func (p *Pool) held(s *set) bool {
 // a while ago, and those that failed recently. The one that failed longest ago is
 // the first of its kind, so that they take turns and each of them is tried.
 //
-// Targets that failed recently are left out if there is any other, even if that is
-// full. A machine that probably fails would count as one to come, and the job would
-// not get the next free place on the better target.
+// After a failure, only the best ones are returned for a while, even if they are
+// full: the good ones, or else the one that failed longest ago. A machine that
+// probably fails counts as one to come. If there always were such a machine, on one
+// broken target after another, the job would never get a free place on the target
+// that works.
 func (p *Pool) usable(s *set, now time.Time) (good, old, recent []*target) {
+	failing := false // whether any target failed recently
 	for _, t := range s.targets {
+		failing = failing || p.recent(t.failedAt, now)
 		switch {
 		case !t.service.listed, !t.service.failingSince.IsZero(), p.resting(t, now):
 		case t.failedAt.IsZero():
@@ -63,8 +67,12 @@ func (p *Pool) usable(s *set, now time.Time) (good, old, recent []*target) {
 	byAge := func(a, b *target) int { return a.failedAt.Compare(b.failedAt) }
 	slices.SortStableFunc(old, byAge)
 	slices.SortStableFunc(recent, byAge)
-	if len(good)+len(old) > 0 {
-		recent = nil
+	switch {
+	case !failing:
+	case len(good) > 0:
+		old, recent = nil, nil
+	case len(old) > 0:
+		old, recent = old[:1], nil
 	}
 	return good, old, recent
 }

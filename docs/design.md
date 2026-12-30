@@ -113,10 +113,11 @@ more jobs than machines waits in line. There is one line for all runner sets:
 Machines are created in the same order, one for each queue and round. A job
 takes precedence over the `min` of other runner sets. If a compute config is
 full, the pool makes room: it deletes one machine there that its own runner set
-does not need for a job, and then creates one for the job that waits. It does
-this once for each place that is missing, and not if a machine there is being
-deleted anyway or if the runner set of the job is at its own `max`. If that
-deletion fails, the pool gives up another machine.
+does not need for a job, and then creates one for the job that waits. Of the
+machines to come, a job needs the one that is ready first. The pool does this
+once for each place that is missing, and not if a machine there is being deleted
+anyway or if the runner set of the job is at its own `max`. If that deletion
+fails, the pool gives up another machine.
 
 Something that keeps failing must not take places from what works again and
 again. This applies to a queue for which no runner could be prepared, and to a
@@ -150,16 +151,17 @@ the cause. For each job, it does the first of these that is possible:
    place on another one does not come first, because the target that failed
    longest ago might then never get its turn.
 
-Jobs that get nothing this way can use a free place on a target that failed
-recently, but only if the runner set has no better target that works at the
-moment. A better target that is full is worth waiting for. Otherwise the job
-would have a machine to come that probably fails, and would not get the next
-free place on the better target. After these jobs, the queues that failed
-recently can use a free place in the same way. Machines for `min` come last.
-They also only use free places: first on the good targets of all runner sets,
-then on those that failed more than 10 minutes ago, and last on those that
-failed recently. Several targets that failed take turns, the one that failed
-longest ago first.
+For 10 minutes after any target of the runner set failed, only the best ones are
+used: those that have not failed, or else the one that failed longest ago. If
+they are full, the job waits. Otherwise it could always have a machine to come
+on one broken target after another, and never get a free place on the target
+that works. If all targets that work at the moment failed recently, a job that
+gets nothing else can use a free place on one of them. After these jobs, the
+queues that failed recently can use a free place in the same way. Machines for
+`min` come last. They also only use free places: first on the good targets of
+all runner sets, then on those that failed more than 10 minutes ago, and last on
+those that failed recently. Several targets that failed take turns, the one that
+failed longest ago first.
 
 A target works again once a runner was started on it. A machine that is ready
 does not prove that, because the start can still fail. The success clears the
@@ -417,7 +419,7 @@ not need it for machines that exist.
   count as one to come. If this fails, another queue of the runner set gets that
   machine. If the pool already made room for the other queue, the queue that
   failed can get that place. This can cost another runner set an idle machine
-  each time, but no job waits longer.
+  each time, and its next job then waits for a new one.
 
 ## Access over SSH
 
