@@ -229,6 +229,26 @@ func TestBuildFails(t *testing.T) {
 		})
 	})
 
+	t.Run("an older machine works", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			w := newWorld(t, single(1, 2))
+			p := w.start()
+			pass(time.Minute)
+			waiting, release := hold()
+			w.setBefore("NewRunner", waiting)
+			w.setBefore("Create", refuse)
+			p.SetDemand("a", 1)
+			pass(10 * time.Second)
+			w.wantCalls("the next one is refused", "Create", 2)
+			release()
+			pass(time.Minute)
+			w.want("the older one was started", "a")
+			w.wantCalls("within the grace", "Create", 2)
+			pass(time.Minute)
+			w.wantCalls("after the grace", "Create", 3)
+		})
+	})
+
 	t.Run("a List began before Delete returned", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			w := newWorld(t, single(0, 1))

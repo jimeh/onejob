@@ -145,17 +145,21 @@ the cause. For each job, it does the first of these that is possible:
 
 1. Use a target that has not failed and has room.
 2. Make room on a target that has not failed.
-3. Use a target that failed more than 10 minutes ago and has room.
-4. Make room on such a target.
+3. Try the targets that failed more than 10 minutes ago, the one that failed
+   longest ago first. Use it if it has room, or else make room on it. A free
+   place on another one does not come first, because the target that failed
+   longest ago might then never get its turn.
 
 Jobs that get nothing this way can use a free place on a target that failed
-recently, but only if the runner set has no good target. A good target that is
-full is worth waiting for. Otherwise the job would have a machine to come that
-probably fails, and would not get the next free place on the good target. After
-these jobs, the queues that failed recently can use a free place in the same
-way. Machines for `min` come last. They also only use free places, first on the
-good targets of all runner sets and then on those that failed. Several targets
-that failed take turns, the one that failed longest ago first.
+recently, but only if the runner set has no better target that works at the
+moment. A better target that is full is worth waiting for. Otherwise the job
+would have a machine to come that probably fails, and would not get the next
+free place on the better target. After these jobs, the queues that failed
+recently can use a free place in the same way. Machines for `min` come last.
+They also only use free places: first on the good targets of all runner sets,
+then on those that failed more than 10 minutes ago, and last on those that
+failed recently. Several targets that failed take turns, the one that failed
+longest ago first.
 
 A target works again once a runner was started on it. A machine that is ready
 does not prove that, because the start can still fail. The success clears the
@@ -166,8 +170,10 @@ used again after a while.
 A creation or a build that fails usually fails again. Such a target also rests
 for 2 minutes after the failure, and until the failed machine is deleted. If
 that machine cannot be deleted, the target can be used again 10 minutes after
-its creation. After all other failures, the target can be used again at once if
-it has a free place that no other job can use.
+its creation. A runner that starts on an older machine does not end the rest,
+because it does not prove that another machine can be created. After all other
+failures, the target can be used again at once if it has a free place that no
+other job can use.
 
 If a machine could not be created, it is usually not known whether it exists.
 Creating another one at once could make two for one job. The machine therefore
@@ -407,6 +413,11 @@ not need it for machines that exist.
 - If a service goes down, its idle machines are tried one after another. Each
   attempt can take more than a minute to fail, so a job waits longer the more
   idle machines there are.
+- While the pool prepares a runner for a queue, the machine for it does not
+  count as one to come. If this fails, another queue of the runner set gets that
+  machine. If the pool already made room for the other queue, the queue that
+  failed can get that place. This can cost another runner set an idle machine
+  each time, but no job waits longer.
 
 ## Access over SSH
 

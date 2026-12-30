@@ -45,9 +45,9 @@ func (p *Pool) held(s *set) bool {
 // a while ago, and those that failed recently. The one that failed longest ago is
 // the first of its kind, so that they take turns and each of them is tried.
 //
-// Targets that failed recently are left out if there is a good one, even if that
-// is full. A machine that probably fails would count as one to come, and the job
-// would not get the next free place on the good target.
+// Targets that failed recently are left out if there is any other, even if that is
+// full. A machine that probably fails would count as one to come, and the job would
+// not get the next free place on the better target.
 func (p *Pool) usable(s *set, now time.Time) (good, old, recent []*target) {
 	for _, t := range s.targets {
 		switch {
@@ -63,7 +63,7 @@ func (p *Pool) usable(s *set, now time.Time) (good, old, recent []*target) {
 	byAge := func(a, b *target) int { return a.failedAt.Compare(b.failedAt) }
 	slices.SortStableFunc(old, byAge)
 	slices.SortStableFunc(recent, byAge)
-	if len(good) > 0 {
+	if len(good)+len(old) > 0 {
 		recent = nil
 	}
 	return good, old, recent
@@ -82,10 +82,13 @@ func (p *Pool) resting(t *target, now time.Time) bool {
 // on it. A machine that is only ready does not prove that. The set can also afford
 // to try its other targets again. Without a success they keep their order, so that
 // all of them get a turn.
+//
+// A target still rests after a creation that failed. A machine that was created
+// before does not prove that another one can be.
 func (m *machine) succeeded(now time.Time) {
 	for _, t := range m.set.targets {
 		if t == m.target || now.Sub(t.failedAt) > forgetAfter {
-			t.failedAt, t.restUntil = time.Time{}, time.Time{}
+			t.failedAt = time.Time{}
 		}
 	}
 }

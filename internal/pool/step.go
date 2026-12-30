@@ -259,15 +259,10 @@ func (p *Pool) grow(ctx context.Context, now time.Time) {
 		planned[s]++
 		return true
 	}
-	onGood := func(s *set) bool {
-		good, _, _ := p.usable(s, now)
-		return create(s, good)
+	onAny := func(s *set) bool {
+		good, old, recent := p.usable(s, now)
+		return create(s, slices.Concat(good, old, recent))
 	}
-	onFailed := func(s *set) bool {
-		_, old, recent := p.usable(s, now)
-		return create(s, slices.Concat(old, recent))
-	}
-	onAny := func(s *set) bool { return onGood(s) || onFailed(s) }
 
 	var ready, failed []want
 	for _, q := range p.line() {
@@ -281,7 +276,17 @@ func (p *Pool) grow(ctx context.Context, now time.Time) {
 	// turn, so that nobody behind it can take the place that is made for it.
 	left := fill(ready, coming, func(s *set) bool {
 		good, old, _ := p.usable(s, now)
-		return create(s, good) || makeRoom(s, good) || create(s, old) || makeRoom(s, old)
+		if create(s, good) || makeRoom(s, good) {
+			return true
+		}
+		// These take turns. If a free place on one were better than making room on
+		// another, the other might never get its turn.
+		for i := range old {
+			if one := old[i : i+1]; create(s, one) || makeRoom(s, one) {
+				return true
+			}
+		}
+		return false
 	})
 	fill(left, coming, onAny)
 	fill(failed, coming, onAny)
@@ -293,8 +298,14 @@ func (p *Pool) grow(ctx context.Context, now time.Time) {
 			spare = append(spare, want{s, s.min})
 		}
 	}
-	left = fill(spare, coming, onGood)
-	fill(left, coming, onFailed)
+	// A set whose target failed recently must not take the only place again before
+	// the others had their turn.
+	for i := range 3 {
+		spare = fill(spare, coming, func(s *set) bool {
+			good, old, recent := p.usable(s, now)
+			return create(s, [][]*target{good, old, recent}[i])
+		})
+	}
 }
 
 // fill uses up machines to come for the ones that are wanted, and calls get for
