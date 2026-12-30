@@ -1,8 +1,8 @@
 # Design
 
-This describes the intended design. The pool and the provider interfaces exist,
-but no provider does yet. The interfaces may change once the first providers use
-them.
+This describes the intended design. The pool, the provider interfaces and access
+over SSH exist, but no jobs or compute provider does yet. The interfaces may
+change once the first ones use them.
 
 ## Overview
 
@@ -24,9 +24,11 @@ GitHub repo C ─┘                                               └─ VM
 
 ## Life of a machine
 
-1. The pool creates a machine, with cloud-init user data that only sets up SSH.
-2. The pool checks the machine until it is ready. Then the machine is idle. The
-   CI system does not know about it, so it can still serve any queue.
+1. The pool creates a machine. Its cloud-init user data gives onejob access over
+   SSH, and runs the **setup script** of the jobs provider. For GitHub, that
+   script installs Docker and pulls the image of the runner.
+2. The pool checks the machine until the setup succeeded. Then the machine is
+   idle. The CI system does not know about it, so it can still serve any queue.
 3. The pool gives the machine to a queue, and asks the jobs provider for a
    runner. In one step over SSH, the machine records the queue and then starts
    the script of the runner.
@@ -59,11 +61,12 @@ more jobs than machines waits in line:
 
 If a machine could not be created, it is not known whether it exists. It keeps
 its place in `max` until 2 minutes passed without a sign of it. If it is found,
-it is deleted. A machine that stops before it was ever ready failed to build,
-and is deleted too. Both keep their place for 2 minutes after the deletion. This
-limits how often a creation or a build that always fails is repeated. If the
-machine cannot be deleted, another one is created after 10 minutes if `max`
-allows it. A machine that ran a job is replaced at once.
+it is deleted. A machine that stops before it was ever ready failed to build or
+to run its setup script, and is deleted too. Both keep their place for 2 minutes
+after the deletion. This limits how often a creation or a build that always
+fails is repeated. If the machine cannot be deleted, another one is created
+after 10 minutes if `max` allows it. A machine that ran a job is replaced at
+once.
 
 The pool also tells the jobs provider the **capacity** of each queue: how many
 jobs it may have, given the machines that other queues hold. Machines that are
@@ -151,9 +154,11 @@ How a provider can answer depends on the CI system:
   stopped. A job that starts at once then has at least 8 hours. A job that a
   waiting runner picks up later has less.
 - **Never wait for a broken machine.** A new machine that is not ready after 10
-  minutes is replaced. This does not apply to machines of an earlier process,
-  because they may have a runner. One that never becomes ready keeps its place
-  until the maximum lifetime, unless someone deletes it at the compute service.
+  minutes is replaced. The pool logs a warning, because the cause may be a
+  firewall or a wrong port, and nothing else shows that. This does not apply to
+  machines of an earlier process, because they may have a runner. One that never
+  becomes ready keeps its place until the maximum lifetime, unless someone
+  deletes it at the compute service.
 - **Never interrupt a job by restarting.** Before a machine starts a runner, it
   records locally which queue it was given to. After a restart, the pool checks
   this over SSH. A machine with a queue covers one job of that queue, and is
@@ -180,15 +185,64 @@ The compute service is the source of truth for which machines exist, and each
 machine for the queue that it was given to, so there is no database. The SSH key
 must survive a restart. Only one onejob process may run per installation.
 
-A start that was sent before a restart can still be on its way. Checking a
-machine that has no queue therefore also claims it for the new process, so that
-the old start fails. Otherwise its job would be interrupted, because the pool
-deletes the machine.
-
 If a repository is removed while onejob is down, its runners are treated like
 all others that are found. If the jobs provider no longer serves the queue or
 cannot reach the repository, it returns an error. Then the machine stays until
 it powers off or reaches the maximum lifetime.
+
+## Access over SSH
+
+A machine needs Linux with systemd, cloud-init, OpenSSH, Bash, coreutils and
+util-linux. This is tested on Ubuntu 24.04. onejob logs in as root and sends a
+small Bash program with every call, so nothing of onejob is installed that could
+have another version after an upgrade. The machine keeps its state in
+`/var/lib/onejob`. Only the format of those files must stay compatible.
+
+**Identity.** onejob has one Ed25519 key, in a file that it creates if there is
+none. The host key of each machine is derived from that key and the name of the
+machine, and is part of its user data. onejob therefore knows which host key to
+expect, also after a restart, and never trusts an unknown one. This matters
+because addresses are reused, and a start sends a credential. A job can read the
+user data of its own machine. It finds the host key of that machine and the
+public key of onejob there, which do not help to reach or impersonate another
+machine. Users of the API of the compute service can read them too, but they can
+already delete or replace the machine. If the key file is lost, no existing
+machine can be reached. Each one stays until it stops or reaches the maximum
+lifetime.
+
+**Setup.** The setup script runs once, as root, and the machine records its exit
+status. The machine is not ready before that status is 0. If the script fails,
+the check returns an error with the status, which the pool logs. The machine
+powers off 30 seconds later, and the pool waits before it creates another one,
+as for a failed build. The output of the script stays on the machine, in
+`/var/lib/onejob/setup.log`.
+
+**Claim.** A start that was sent before a restart can still be on its way.
+Checking a machine that has no queue therefore also claims it for the new
+process, so that the old start fails. Otherwise its job would be interrupted,
+because the pool deletes the machine. Each process has a random token. The check
+adds it to a list on the machine, and a start fails unless its token is the last
+one. A check whose token is in the list but not the last one fails too, so an
+old check that arrives late cannot take the machine back.
+
+**Start.** Checks and starts hold the same lock on the machine, one at a time:
+
+1. The script arrives over stdin, and goes to a file in memory that only root
+   can read. A lost connection looks like the end of the script, so the length
+   must match.
+2. The start fails if a queue is recorded, the claim is not the last one, or the
+   setup did not succeed.
+3. systemd gets a unit that powers the machine off when it ends, for whatever
+   reason. The unit first waits for the lock.
+4. The queue is recorded, and the lock is released.
+5. The unit runs the script if a queue is recorded, and fails otherwise.
+
+Because the unit exists before the record, the machine powers off even if the
+start is interrupted between the two.
+
+**One boot.** A machine that boots a second time powers off at once. A reboot
+has ended its runner or its setup, and cloud-init does not repeat a setup that
+was interrupted.
 
 ## GitHub Actions provider
 
@@ -202,6 +256,12 @@ client of GitHub. It long-polls, so onejob needs no webhooks or public endpoint.
 - Demand is `TotalAssignedJobs` from the statistics of the scale set. Counting
   individual job messages is unreliable, because GitHub truncates them.
 - Scale sets are kept when onejob stops, unlike in the example of GitHub.
+- The setup script installs Docker if it is missing and pulls
+  `ghcr.io/krystal/actions-runner`. The runner is a container of that image,
+  which the script of the runner starts through the Docker of the machine. Only
+  the two scripts know about Docker and the image.
+- An upgrade of Docker on the machine could end the container in the middle of a
+  job, so the setup script should turn off automatic upgrades.
 - A runner has the name of its machine. To retire it, the provider looks it up
   by that name and asks GitHub to remove it. This also works after a restart.
 - A runner that was registered but never started is replaced when its machine
@@ -228,19 +288,28 @@ Uses [go-katapult](https://github.com/krystal/go-katapult).
 
 ## Adding a provider
 
-A compute provider must be able to run cloud-init and be reachable over SSH. Its
-list must include every machine whose creation has returned. It must also
-include machines whose deletion has not finished, as stopped.
+A compute provider must run cloud-init with the user data that it gets, and must
+not read or log it. Its machines must be reachable by the access provider. Its
+list must include every machine whose creation has returned, with the name that
+was requested. It must also include machines whose deletion has not finished,
+and those that powered themselves off, as stopped.
 
-A jobs provider needs a way to count the jobs of a queue, a runner that exits
-after one job, and a safe way to remove a runner that has no job. After a
-restart, the name of the queue comes from the machine, where a job could have
-changed it. The provider must not trust it, and returns an error if it does not
-serve that queue.
+A jobs provider needs a setup script, which may be empty. The script is the same
+for all machines and contains no credentials, because the compute service and
+every job can read it. It should be small, because services limit the size of
+user data. The provider also needs a way to count the jobs of a queue, a runner
+that exits after one job, and a safe way to remove a runner that has no job.
+After a restart, the name of the queue comes from the machine, where a job could
+have changed it. The provider must not trust it, and returns an error if it does
+not serve that queue.
 
-An access provider must record the queue on the machine before it starts the
-runner, refuse a second start, and make sure that the machine powers off when
-the runner exits or cannot be started.
+An access provider supplies the user data that prepares a machine for it and
+runs the setup script. It must recognize the machine before it sends a
+credential, and a machine whose setup failed must power off. It must record the
+queue on the machine before it starts the runner, refuse a second start, and
+make sure that the machine powers off when the runner exits or cannot be
+started. Checking a machine that has no queue must make every earlier start fail
+that is still on its way.
 
 Calls must end when they are told to, because onejob waits for them before it
 stops. Settings that only one provider has stay in the configuration of that
@@ -259,5 +328,6 @@ provider.
   If not, `Delete` and `List` need another way to complete a deletion that was
   interrupted by a restart.
 - How long does it take from creating a machine until its runner takes a job?
-- Which tools go into the disk template, and how is it kept up to date? GitHub
-  stops giving jobs to runners more than 63 days behind a new version.
+- Should the disk template already contain Docker and the image of the runner?
+  The setup would then take less time, but the template must be kept up to date.
+  GitHub stops giving jobs to runners more than 63 days behind a new version.

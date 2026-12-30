@@ -13,6 +13,15 @@ import (
 // Methods must be safe for concurrent use. They must return soon after their
 // context is canceled, because the pool waits for them.
 type Provider interface {
+	// UserData returns the cloud-init user data that prepares the machine with
+	// that name for this provider. It also runs the setup script, once, as root.
+	// The machine is ready once the script succeeded. If it fails, the machine
+	// powers off soon, so that the pool notices.
+	//
+	// A job can read the user data of its machine, so nothing in it may help to
+	// reach or impersonate another one.
+	UserData(name, setup string) (string, error)
+
 	// Check reports whether a machine is ready and which queue it was given to.
 	// A machine that is still booting is not an error.
 	//

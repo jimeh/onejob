@@ -1,0 +1,31 @@
+# shellcheck shell=bash
+# Goes in front of the other programs, except boot.sh. /var/lib/onejob holds the
+# state of the machine. Its format must stay compatible, because a new version of
+# onejob finds machines that an older one created:
+#
+#   lock    is held while any of the others is read or changed
+#   booted  exists since the first boot
+#   setup   is the exit status of the setup script
+#   claims  has the token of each process that claimed the machine, the last one
+#           being the current one
+#   queue   is the queue that the machine was given to
+#
+# The exit codes from 10 on are explained in ssh.go.
+set -euo pipefail
+umask 077
+cd /var/lib/onejob
+
+# It must not contain a dollar sign, see start.sh.
+lock() {
+  exec 9>>/var/lib/onejob/lock
+  flock -w 30 9 || exit 10
+}
+
+# record NAME CONTENT writes a file that is complete, or not there at all, even
+# if the machine loses power.
+record() {
+  printf '%s' "$2" >"$1.new"
+  sync "$1.new"
+  mv -f "$1.new" "$1"
+  sync .
+}
