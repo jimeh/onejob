@@ -4,8 +4,8 @@ Every VM has one job. onejob is a small daemon that creates a fresh virtual
 machine for each CI job, and deletes it when the job is done.
 
 > **Status:** early development. The machine pool, the provider interfaces, the
-> provider for GitHub Actions and access over SSH exist, but there are no
-> drivers for a cloud and no daemon to run yet.
+> provider for GitHub Actions, access over SSH and the driver for Krystal Cloud
+> exist, but there is no daemon to run yet.
 
 ## Goals
 
