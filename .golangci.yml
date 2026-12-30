@@ -1,0 +1,16 @@
+version: "2"
+
+linters:
+  enable:
+    - exhaustive
+    - nolintlint
+  settings:
+    errcheck:
+      check-type-assertions: true
+    nolintlint:
+      require-explanation: true
+      require-specific: true
+
+formatters:
+  enable:
+    - gofumpt

@@ -1,0 +1,18 @@
+pre-commit:
+  parallel: true
+  jobs:
+    - name: format-go
+      glob: "*.go"
+      run: mise exec -- golangci-lint fmt --diff {staged_files}
+    - name: format-text
+      glob: "*.{md,yml,yaml,toml,json}"
+      run:
+        mise exec -- oxfmt --check --no-error-on-unmatched-pattern
+        {staged_files}
+    - name: lint-go
+      glob: "*.go"
+      # golangci-lint checks whole packages, so staged files are not enough.
+      run: mise exec -- golangci-lint run
+    - name: lint-workflows
+      glob: ".github/**/*.{yml,yaml}"
+      run: mise run lint:workflows

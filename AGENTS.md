@@ -1,0 +1,35 @@
+# onejob
+
+Daemon that runs each CI job on a fresh virtual machine and then deletes it.
+[docs/design.md](docs/design.md) is the source of truth for its behavior. Update
+it in the same change when behavior or a provider interface changes.
+
+## Boundaries
+
+- `internal/jobs` and `internal/compute` define the provider interfaces. Nothing
+  specific to GitHub, Krystal or another service belongs in them, or in the
+  pool.
+- A provider implementation gets its own package below the interface it
+  implements, such as `internal/compute/krystal`. Providers never import each
+  other.
+- Before changing an interface, check that a CI system that is polled, such as
+  GitLab, or another cloud could still implement it.
+
+## Hazards
+
+- A bug here can delete the wrong machines or leave some running that cost
+  money. Check every change to creating, listing or deleting machines against
+  the rules in the design.
+- Tests must not need real credentials. Never run code against a real Krystal or
+  GitHub account unless the user asked for it.
+- Runner scripts contain credentials. Never log them or pass them as arguments.
+- CI for this repository stays on GitHub-hosted runners.
+
+## Commands
+
+- `mise run setup` installs the tools and git hooks.
+- `mise run check` runs everything that CI runs. Run it before handing off.
+- `mise run format` formats all files.
+
+`mise.toml` limits tools to a major version and `mise.lock` pins the exact one.
+Commit both.

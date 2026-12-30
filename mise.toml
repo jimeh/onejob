@@ -1,0 +1,66 @@
+[settings]
+lockfile = true
+lockfile_platforms = ["linux-x64", "linux-arm64", "macos-arm64", "macos-x64"]
+minimum_release_age = "7d"
+
+[tools]
+go = "1.27"
+golangci-lint = "2"
+lefthook = "2"
+"aqua:oxc-project/oxc/oxfmt" = "0"
+arbitre = "3"
+pinact = "5"
+zizmor = "1"
+
+[tasks.setup]
+description = "Install the pinned tools and the git hooks"
+run = ["mise install", "lefthook install"]
+
+[tasks.build]
+description = "Compile all packages"
+run = "go build ./..."
+
+[tasks.test]
+description = "Run the tests with the race detector"
+env = { CGO_ENABLED = "1" }
+run = "go test -race -shuffle=on ./..."
+
+[tasks.lint]
+description = "Run every linter"
+depends = ["lint:go", "lint:workflows"]
+
+[tasks."lint:go"]
+description = "Lint the Go code"
+run = "golangci-lint run"
+
+[tasks."lint:workflows"]
+description = "Check GitHub Actions workflows: syntax, security, pinned versions"
+run = ["arbitre", "zizmor --offline .", "pinact run --check"]
+
+[tasks.format]
+description = "Format all files"
+depends = ["format:go", "format:text"]
+
+[tasks."format:go"]
+description = "Format the Go code"
+run = "golangci-lint fmt"
+
+[tasks."format:text"]
+description = "Format Markdown, YAML and TOML"
+run = "oxfmt ."
+
+[tasks."format:check"]
+description = "Check formatting without changing files"
+depends = ["format:go:check", "format:text:check"]
+
+[tasks."format:go:check"]
+description = "Check the formatting of the Go code"
+run = "golangci-lint fmt --diff"
+
+[tasks."format:text:check"]
+description = "Check the formatting of Markdown, YAML and TOML"
+run = "oxfmt --check ."
+
+[tasks.check]
+description = "Run everything CI runs: build, lint, formatting and tests"
+depends = ["build", "lint", "format:check", "test"]
