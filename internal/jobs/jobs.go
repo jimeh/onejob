@@ -6,17 +6,42 @@ import "context"
 // Provider connects onejob to one CI system.
 //
 // A provider serves one or more queues. A queue is the smallest scope that a
-// runner can be registered for, such as a single repository on GitHub.
+// runner can be registered for, such as a single repository on GitHub. Its name
+// is not empty.
 //
-// Methods must be safe for concurrent use.
+// Methods must be safe for concurrent use. They must return soon after their
+// context is canceled, because the pool waits for them.
 type Provider interface {
 	// Run reports the demand of every queue to the pool until ctx is canceled.
+	// It reports each queue once after the start, even if its demand is 0,
+	// because the pool does not retire the runners of a queue that it knows
+	// nothing about.
 	Run(ctx context.Context, pool Pool) error
 
 	// NewRunner prepares a runner that takes exactly one job from the queue and
 	// then exits. It is called once a machine is ready, so that credentials are
 	// as short-lived as possible.
+	//
+	// The runner gets the name of its machine. A runner of that name that never
+	// started is replaced. It exists if an earlier call failed, or if onejob
+	// stopped before it could start the runner. Errors must not contain the
+	// script.
 	NewRunner(ctx context.Context, queue, name string) (Runner, error)
+
+	// RemoveRunner makes sure that a runner never takes a job from now on, so
+	// that its machine can be deleted. It returns false, and leaves the runner
+	// alone, if the runner has a job.
+	//
+	// This decides the race between a runner that takes a job and a pool that
+	// wants its machine back, so the CI system must have the last word. Either it
+	// refuses to remove a runner that has a job, or the provider first stops the
+	// runner from getting jobs and then checks that it has none. Checking first is
+	// not enough. A provider that cannot be sure returns false or an error.
+	//
+	// A runner that no longer exists counts as removed. After an error the outcome
+	// is unknown, and the pool calls this again. The runner may have been created
+	// before a restart, so queue and name must be enough to find it.
+	RemoveRunner(ctx context.Context, queue, name string) (bool, error)
 }
 
 // Pool is the view that a Provider has of the machines shared by all queues.
