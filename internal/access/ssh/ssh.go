@@ -156,7 +156,7 @@ func (p *Provider) Check(ctx context.Context, m compute.Machine) (access.Status,
 		return access.Status{Ready: true}, nil
 	case word == "queue":
 		// If the connection was lost, the start of the name could be another queue.
-		if queue, ok := strings.CutSuffix(rest, "\nend\n"); ok && queue != "" {
+		if queue, ok := strings.CutSuffix(rest, "\x00"); ok && queue != "" {
 			return access.Status{Ready: true, Queue: queue}, nil
 		}
 	case word == "failed":
