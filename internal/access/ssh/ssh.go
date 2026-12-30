@@ -154,8 +154,11 @@ func (p *Provider) Check(ctx context.Context, m compute.Machine) (access.Status,
 		return access.Status{}, nil
 	case out == "idle\n":
 		return access.Status{Ready: true}, nil
-	case word == "queue" && rest != "":
-		return access.Status{Ready: true, Queue: rest}, nil
+	case word == "queue":
+		// If the connection was lost, the start of the name could be another queue.
+		if queue, ok := strings.CutSuffix(rest, "\nend\n"); ok && queue != "" {
+			return access.Status{Ready: true, Queue: queue}, nil
+		}
 	case word == "failed":
 		if status, err := strconv.Atoi(rest); err == nil {
 			return access.Status{}, fmt.Errorf("ssh: the setup script failed with exit status %d", status)
@@ -202,17 +205,40 @@ func (p *Provider) run(
 	if err := conn.SetDeadline(deadline); err != nil {
 		return "", errUnreachable
 	}
-	client, err := p.login(conn, address, m.Name)
+	command := "bash -c " + quote(program) + " onejob"
+	for _, arg := range args {
+		command += " " + quote(arg)
+	}
+
+	// Closing the connection normally ends this. But a job has root, so it can
+	// replace the SSH server, and x/crypto can hang for good on what that sends.
+	// The pool must not wait for it.
+	type result struct {
+		out string
+		err error
+	}
+	done := make(chan result, 1)
+	go func() {
+		out, err := p.talk(conn, address, m.Name, command, stdin)
+		done <- result{out, err}
+	}()
+	select {
+	case r := <-done:
+		return r.out, r.err
+	case <-ctx.Done():
+		return "", ctx.Err()
+	}
+}
+
+// talk logs in to the machine and runs a command. The deadline of the connection
+// only applies to the login.
+func (p *Provider) talk(conn net.Conn, address, name, command, stdin string) (string, error) {
+	client, err := p.login(conn, address, name)
 	if err != nil {
 		return "", err
 	}
 	if err := conn.SetDeadline(time.Time{}); err != nil {
 		return "", errLost
-	}
-
-	command := "bash -c " + quote(program) + " onejob"
-	for _, arg := range args {
-		command += " " + quote(arg)
 	}
 	return execute(client, command, stdin)
 }
@@ -266,7 +292,7 @@ func execute(client *gossh.Client, command, stdin string) (string, error) {
 	stdout, stderr := limitedOutput{client: client}, limitedOutput{client: client}
 	session.Stdin = strings.NewReader(stdin)
 	session.Stdout, session.Stderr = &stdout, &stderr
-	err = session.Run(command) // It ends all goroutines of the session.
+	err = session.Run(command)
 	if stdout.exceeded || stderr.exceeded {
 		return "", errAnswer
 	}

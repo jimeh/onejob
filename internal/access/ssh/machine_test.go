@@ -519,6 +519,11 @@ func TestRunningJob(t *testing.T) {
 	m.waitIdle(p)
 	m.mustStart(p, queue, "credential="+secret+"\n"+runner)
 
+	// The setup program can still power the machine off until it ends.
+	m.wait("the end of the setup program", func() error {
+		_, err := m.exec("systemctl is-active cloud-final")
+		return err
+	})
 	m.wantHidden(secret)
 
 	const invocation = "systemctl show --property InvocationID,ActiveState onejob-runner"

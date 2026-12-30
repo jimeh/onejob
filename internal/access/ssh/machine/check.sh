@@ -1,6 +1,7 @@
 # shellcheck shell=bash
 # Arguments: token. Prints what is known about the machine as one word on a line,
-# and the queue or the exit status after it.
+# and the queue or the exit status after it. The last line proves that nothing of
+# the queue is missing.
 token=$1
 
 lock
@@ -8,6 +9,7 @@ if [[ -e queue ]]; then
   [[ -s queue ]] || exit 11
   echo queue
   cat queue
+  printf '\nend\n'
   exit
 fi
 if [[ ! -e setup ]]; then

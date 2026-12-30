@@ -188,13 +188,14 @@ func TestAnswers(t *testing.T) {
 		"idle":    {server: &server{answer: "idle\n"}, status: access.Status{Ready: true}},
 		"booting": {server: &server{answer: "booting\n"}},
 		"queue": {
-			server: &server{answer: "queue\na\n b\n"},
+			server: &server{answer: "queue\na\n b\n\nend\n"},
 			status: access.Status{Ready: true, Queue: "a\n b\n"},
 		},
 		"queue after idle":     {server: &server{answer: "idle\nqueue\nname"}, want: errAnswer},
 		"queue after booting":  {server: &server{answer: "booting\nqueue\nname"}, want: errAnswer},
 		"incomplete line":      {server: &server{answer: "idle"}, want: errAnswer},
-		"queue without a name": {server: &server{answer: "queue\n"}, want: errAnswer},
+		"queue without a name": {server: &server{answer: "queue\n\nend\n"}, want: errAnswer},
+		"queue cut off":        {server: &server{answer: "queue\nna"}, want: errAnswer},
 		"nothing":              {server: &server{}, want: errAnswer},
 		"something else":       {server: &server{answer: secret}, want: errAnswer},
 		"forged exit status":   {server: &server{answer: "failed\n" + secret}, want: errAnswer},
@@ -354,6 +355,50 @@ func TestCancel(t *testing.T) {
 			}
 		})
 	}
+}
+
+// stuckConn is a connection that closing does not wake up. It behaves like an SSH
+// client that hangs because of what a job made its machine send.
+type stuckConn struct {
+	net.Conn
+	reading, release chan struct{}
+}
+
+func (c *stuckConn) Read([]byte) (int, error) {
+	close(c.reading)
+	<-c.release
+	return 0, io.EOF
+}
+
+func (c *stuckConn) Write(p []byte) (int, error) { return len(p), nil }
+func (c *stuckConn) Close() error                { return nil }
+func (c *stuckConn) SetDeadline(time.Time) error { return nil }
+
+func TestCancelStuckConnection(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		conn := &stuckConn{reading: make(chan struct{}), release: make(chan struct{})}
+		p := newProvider(t)
+		p.dial = func(context.Context, string, string) (net.Conn, error) { return conn, nil }
+		ctx, cancel := context.WithCancel(t.Context())
+		result := make(chan error, 1)
+		go func() {
+			_, err := p.Check(ctx, compute.Machine{Name: "machine"})
+			result <- err
+		}()
+
+		<-conn.reading
+		cancel()
+		synctest.Wait()
+		select {
+		case err := <-result:
+			if !errors.Is(err, context.Canceled) {
+				t.Errorf("error = %v, want %v", err, context.Canceled)
+			}
+		default:
+			t.Error("Check still waits for the connection")
+		}
+		close(conn.release)
+	})
 }
 
 func TestQueueName(t *testing.T) {
