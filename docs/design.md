@@ -290,7 +290,8 @@ cancels the assignment and assigns the job again. If the capacity is too low by
 then, it does not, and the job is hidden again. After the third assignment,
 GitHub stops canceling. The job then stays assigned, and started at once in a
 test when a runner appeared about half an hour later. `TotalAssignedJobs` counts
-a job from its first assignment on, also between two of them.
+a job from its first assignment on, also between two of them, unless the job is
+hidden again.
 
 ### Removing a runner
 
@@ -374,8 +375,10 @@ disk and releases the IP addresses.
 Deleting a machine that is still being built leaves its disk and an IP address
 behind, which may cost money and do not show whose they were. `Delete` therefore
 first waits until the provider no longer reports the machine as pending, and
-until its build has ended if the provider knows the build. If that takes too
-long, it returns an error, and the pool tries again.
+until its build has ended if the provider knows the build. It does not wait for
+a machine that is more than 5 minutes old, so that a build that hangs cannot
+keep the machine forever. If the time for the call runs out first, `Delete`
+returns an error, and the pool tries again.
 
 The API accepts a purge while the machine is still stopping, but the task then
 fails and the machine stays in the trash. `Delete` therefore waits for the
