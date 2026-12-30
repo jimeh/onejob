@@ -199,6 +199,7 @@ func TestAnswers(t *testing.T) {
 		"nothing":              {server: &server{}, want: errAnswer},
 		"something else":       {server: &server{answer: secret}, want: errAnswer},
 		"forged exit status":   {server: &server{answer: "failed\n" + secret}, want: errAnswer},
+		"output but no status": {server: &server{answer: "failed\n\n" + secret}, want: errAnswer},
 		"too much":             {server: &server{answer: "queue\n" + strings.Repeat("x", maxOutput) + "\x00"}, want: errAnswer},
 		"too much on stderr": {
 			server: &server{answer: "idle\n", stderr: strings.Repeat("x", maxOutput+1)}, want: errAnswer,
@@ -226,6 +227,42 @@ func TestAnswers(t *testing.T) {
 			}
 			if status != tt.status {
 				t.Errorf("status = %+v, want %+v", status, tt.status)
+			}
+		})
+	}
+}
+
+func TestFailedSetupOutput(t *testing.T) {
+	const failed = "ssh: the setup script failed with exit status 7"
+	for name, tt := range map[string]struct{ output, want string }{
+		"no line after the status": {output: "", want: failed},
+		"no file":                  {output: "\n", want: failed},
+		"empty lines":              {output: "\n\n\n \r\n", want: failed},
+		"lines":                    {output: "\n\na\n\n  b\n", want: failed + ", its output ended with: a | b"},
+		"many lines": {
+			output: "\n1\n2\n3\n4\n5\n6\n7\n8\n9\n10\n11\n12",
+			want:   failed + ", its output ended with: 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10 | 11 | 12",
+		},
+		"a long line": {
+			output: "\nx" + strings.Repeat("ab", 2000),
+			want:   failed + ", its output ended with: " + strings.Repeat("ab", 500),
+		},
+		"cut in a character": {
+			output: "\n" + strings.Repeat("ä", 600) + "b",
+			want:   failed + ", its output ended with: " + strings.Repeat("ä", 499) + "b",
+		},
+		"not printable": {
+			output: "\na\x1b[31mb\x00c\td\u202ee\u2028f\xffg\n\xc3",
+			want:   failed + ", its output ended with: a [31mb c d e f g",
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			p := newProvider(t)
+			s := &server{answer: "failed\n7" + tt.output}
+			s.useHostKey(t, p, "machine")
+			_, err := p.Check(t.Context(), listen(t, p, s.serve))
+			if err == nil || err.Error() != tt.want {
+				t.Errorf("error = %v, want %s", err, tt.want)
 			}
 		})
 	}

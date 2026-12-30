@@ -418,7 +418,7 @@ until [[ -e /run/finish-setup ]]; do sleep 0.1; done
 }
 
 func TestSetupFails(t *testing.T) {
-	m := boot(t, "echo remote-output; exit 7")
+	m := boot(t, "echo first; echo second >&2; exit 7")
 	p := m.provider()
 	var got error
 	m.wait("an error", func() error {
@@ -428,7 +428,8 @@ func TestSetupFails(t *testing.T) {
 		}
 		return nil
 	})
-	if want := "ssh: the setup script failed with exit status 7"; got.Error() != want {
+	const want = "ssh: the setup script failed with exit status 7, its output ended with: first | second"
+	if got.Error() != want {
 		t.Errorf("error = %q, want %q", got, want)
 	}
 	if err := m.start(p, "queue", runner); !errors.Is(err, exitSuperseded) {

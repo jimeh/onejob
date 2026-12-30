@@ -1,0 +1,474 @@
+package github
+
+import (
+	"context"
+	"crypto/tls"
+	"errors"
+	"fmt"
+	"net/http"
+	"slices"
+	"strings"
+	"testing"
+	"testing/synctest"
+	"time"
+
+	"github.com/jimeh/onejob/internal/jobs"
+)
+
+var testQueue = jobs.Queue{RunnerSet: "small", Name: "octo/alpha"}
+
+func TestNew(t *testing.T) {
+	f := newFake(t)
+	if _, err := New(f.config()); err != nil {
+		t.Errorf("valid configuration: %v", err)
+	}
+
+	for name, tt := range map[string]struct {
+		change func(*Config)
+		want   string
+	}{
+		"no client ID":       {func(c *Config) { c.ClientID = "" }, "client ID"},
+		"no installation":    {func(c *Config) { c.InstallationID = 0 }, "installation ID"},
+		"bad installation":   {func(c *Config) { c.InstallationID = -1 }, "installation ID"},
+		"no key":             {func(c *Config) { c.PrivateKey = "" }, "private key"},
+		"no PEM":             {func(c *Config) { c.PrivateKey = canary }, "private key"},
+		"broken key":         {func(c *Config) { c.PrivateKey = strings.Replace(testKey(), "\nMII", "\n"+canary, 1) }, "private key"},
+		"no repository":      {func(c *Config) { c.Repositories = nil }, "no repository"},
+		"no runner set":      {func(c *Config) { c.RunnerSets = nil }, "no runner set"},
+		"repository twice":   {func(c *Config) { c.Repositories = []string{"octo/alpha", "Octo/Alpha"} }, "twice"},
+		"runner set twice":   {func(c *Config) { c.RunnerSets = map[string]RunnerSet{"a": {}, "A": {}} }, "two runner sets"},
+		"empty runner set":   {func(c *Config) { c.RunnerSets = map[string]RunnerSet{"": {}} }, "name of runner set"},
+		"space in a set":     {func(c *Config) { c.RunnerSets = map[string]RunnerSet{"a b": {}} }, "name of runner set"},
+		"NUL byte in a set":  {func(c *Config) { c.RunnerSets = map[string]RunnerSet{"a\x00": {}} }, "name of runner set"},
+		"quote in an image":  {func(c *Config) { c.RunnerSets = map[string]RunnerSet{"a": {Image: "a'b"}} }, "name of an image"},
+		"line in an image":   {func(c *Config) { c.RunnerSets = map[string]RunnerSet{"a": {Image: "a\n"}} }, "name of an image"},
+		"option as an image": {func(c *Config) { c.RunnerSets = map[string]RunnerSet{"a": {Image: "--privileged"}} }, "name of an image"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			cfg := f.config()
+			tt.change(&cfg)
+			_, err := New(cfg)
+			if err == nil || !strings.Contains(err.Error(), tt.want) {
+				t.Fatalf("error = %v, want one about %q", err, tt.want)
+			}
+			if strings.Contains(err.Error(), canary) {
+				t.Errorf("error %q has the key", err)
+			}
+		})
+	}
+
+	for _, repository := range []string{
+		"", "alpha", "octo/", "/alpha", "octo/alpha/", "octo/../alpha", "octo/..", "./alpha",
+		"octo/al pha", "octo/alpha?x", "octo/alpha\n", "Enterprises/octo", "https://github.com/octo/alpha",
+	} {
+		cfg := f.config()
+		cfg.Repositories = append(cfg.Repositories, repository)
+		if _, err := New(cfg); err == nil || !strings.Contains(err.Error(), "is not a repository") {
+			t.Errorf("repository %q: error = %v", repository, err)
+		}
+	}
+}
+
+func TestSetupScript(t *testing.T) {
+	f := newFake(t)
+	cfg := f.config()
+	cfg.RunnerSets["other"] = RunnerSet{Image: "registry.example:5000/a/b:1@sha256:0"}
+	p := f.provider(cfg)
+	for set, want := range map[string]string{
+		"small":   "image='" + DefaultImage + "'\n",
+		"other":   "image='registry.example:5000/a/b:1@sha256:0'\n",
+		"unknown": "echo 'onejob: this runner set is not configured' >&2\nexit 1\n",
+	} {
+		if got := p.SetupScript(set); !strings.HasPrefix(got, want) {
+			t.Errorf("%s: script = %q, want %q first", set, got, want)
+		}
+	}
+}
+
+func TestNewRunner(t *testing.T) {
+	const name = "onejob-1"
+	for test, tt := range map[string]struct {
+		prepare func(f *fakeGitHub)
+		queue   jobs.Queue // testQueue if empty
+		want    string     // in the error
+		// requests are those that change something.
+		requests []string
+	}{
+		"new": {requests: []string{"register runner"}},
+		"exists": {
+			prepare: func(f *fakeGitHub) { f.addRunner(name, 1, false) },
+			requests: []string{
+				"register runner", "remove runner", "register runner",
+			},
+		},
+		"exists with a job": {
+			prepare:  func(f *fakeGitHub) { f.addRunner(name, 1, true) },
+			want:     "has a job",
+			requests: []string{"register runner", "remove runner"},
+		},
+		"exists in another scale set": {
+			prepare:  func(f *fakeGitHub) { f.addRunner(name, f.addScaleSet("other").id, false) },
+			want:     "another scale set",
+			requests: []string{"register runner"},
+		},
+		"exists again and again": {
+			prepare: func(f *fakeGitHub) {
+				f.answer = func(request string, _ *http.Request) (*http.Response, error) {
+					if request == "register runner" {
+						return response(http.StatusConflict, exception("AgentExistsException")), nil
+					}
+					return nil, nil
+				}
+			},
+			want:     "cannot register the runner: HTTP 409",
+			requests: []string{"register runner", "register runner"},
+		},
+		"another conflict": {
+			prepare: func(f *fakeGitHub) {
+				f.answer = func(request string, _ *http.Request) (*http.Response, error) {
+					if request == "register runner" {
+						return response(http.StatusConflict, exception("OtherException")), nil
+					}
+					return nil, nil
+				}
+			},
+			want:     "cannot register the runner: HTTP 409",
+			requests: []string{"register runner"},
+		},
+		// The library sends the request again, and GitHub knows the name by then.
+		"lost answer": {
+			prepare: func(f *fakeGitHub) {
+				lost := false
+				f.answer = func(request string, r *http.Request) (*http.Response, error) {
+					if request == "register runner" && !lost {
+						lost = true
+						f.addRunner(name, 1, false)
+						return nil, errors.New("connection reset")
+					}
+					return nil, nil
+				}
+			},
+			requests: []string{"register runner", "register runner", "remove runner", "register runner"},
+		},
+		"no scale set": {
+			prepare: func(f *fakeGitHub) { f.scaleSets = nil },
+			want:    "scale set does not exist",
+		},
+		"unknown queue": {
+			queue: jobs.Queue{RunnerSet: "small", Name: "octo/other"},
+			want:  "not configured",
+		},
+		"no configuration": {
+			prepare:  func(f *fakeGitHub) { f.answerRunner("null") },
+			want:     "there is no configuration",
+			requests: []string{"register runner"},
+		},
+		"empty configuration": {
+			prepare:  func(f *fakeGitHub) { f.answerRunner(`{"encodedJITConfig":""}`) },
+			want:     "configuration of the runner is not valid",
+			requests: []string{"register runner"},
+		},
+		"quote in the configuration": {
+			prepare:  func(f *fakeGitHub) { f.answerRunner(`{"encodedJITConfig":"` + canary + `'"}`) },
+			want:     "configuration of the runner is not valid",
+			requests: []string{"register runner"},
+		},
+		"line break in the configuration": {
+			prepare:  func(f *fakeGitHub) { f.answerRunner(`{"encodedJITConfig":"Y2Fu\nYXJ5"}`) },
+			want:     "configuration of the runner is not valid",
+			requests: []string{"register runner"},
+		},
+	} {
+		t.Run(test, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				f := newFake(t)
+				f.addScaleSet("small")
+				if tt.prepare != nil {
+					tt.prepare(f)
+				}
+				queue := tt.queue
+				if queue == (jobs.Queue{}) {
+					queue = testQueue
+				}
+				runner, err := f.provider(f.config()).NewRunner(t.Context(), queue, name)
+				f.wantRequests([]string{"register runner", "remove runner", "create scale set"}, tt.requests)
+				if tt.want != "" {
+					if err == nil || !strings.Contains(err.Error(), tt.want) || strings.Contains(err.Error(), canary) {
+						t.Errorf("error = %v, want one with %q", err, tt.want)
+					}
+					if runner != (jobs.Runner{}) {
+						t.Error("there is a runner in spite of the error")
+					}
+					return
+				}
+				if err != nil {
+					t.Fatal(err)
+				}
+				// The last one that was registered, not one that was replaced.
+				want := "export ACTIONS_RUNNER_INPUT_JITCONFIG='" + jitConfig(f.lastID) + "'\nimage='" + DefaultImage + "'\n"
+				if !strings.HasPrefix(runner.Script, want) {
+					t.Errorf("script = %q, want %q first", runner.Script, want)
+				}
+				if len(f.runners) != 1 {
+					t.Errorf("runners = %+v, want one", f.runners)
+				}
+			})
+		})
+	}
+}
+
+func (f *fakeGitHub) answerRunner(body string) {
+	f.answer = func(request string, _ *http.Request) (*http.Response, error) {
+		if request == "register runner" {
+			return response(http.StatusOK, body), nil
+		}
+		return nil, nil
+	}
+}
+
+// wantRequests compares the names of requests, without their time.
+func (f *fakeGitHub) wantRequests(names, want []string) {
+	f.t.Helper()
+	var got []string
+	for _, event := range f.events {
+		if _, name, _ := strings.Cut(event, " "); slices.Contains(names, name) {
+			got = append(got, name)
+		}
+	}
+	if !slices.Equal(got, want) {
+		f.t.Errorf("requests = %q, want %q", got, want)
+	}
+}
+
+func TestRemoveRunner(t *testing.T) {
+	const name = "onejob-1"
+	refuse := func(request string, status int, body string, headers ...string) func(*fakeGitHub) {
+		return func(f *fakeGitHub) {
+			f.addRunner(name, 1, false)
+			f.answer = func(got string, _ *http.Request) (*http.Response, error) {
+				if got == request {
+					return response(status, body, headers...), nil
+				}
+				return nil, nil
+			}
+		}
+	}
+	for test, tt := range map[string]struct {
+		prepare func(f *fakeGitHub)
+		queue   jobs.Queue // testQueue if empty
+		removed bool
+		want    string // in the error
+		// kept is true if the runner must not be asked to go.
+		kept bool
+	}{
+		"idle": {
+			prepare: func(f *fakeGitHub) { f.addRunner(name, 1, false) },
+			removed: true,
+		},
+		"with a job": {prepare: func(f *fakeGitHub) { f.addRunner(name, 1, true) }},
+		"gone":       {prepare: func(*fakeGitHub) {}, removed: true, kept: true},
+		"gone in between": {
+			prepare: refuse("remove runner", http.StatusNotFound, exception("AgentNotFoundException")),
+			removed: true,
+		},
+		// The library sends the request again.
+		"lost answer": {
+			prepare: func(f *fakeGitHub) {
+				f.addRunner(name, 1, false)
+				f.answer = func(request string, _ *http.Request) (*http.Response, error) {
+					if request == "remove runner" && len(f.runners) > 0 {
+						f.runners = nil
+						return nil, errors.New("connection reset")
+					}
+					return nil, nil
+				}
+			},
+			removed: true,
+		},
+		"another scale set": {
+			prepare: func(f *fakeGitHub) { f.addRunner(name, f.addScaleSet("other").id, false) },
+			want:    "another scale set", kept: true,
+		},
+		"no scale set": {
+			prepare: func(f *fakeGitHub) {
+				f.addRunner(name, 1, false)
+				f.scaleSets = nil
+			},
+			want: "scale set does not exist", kept: true,
+		},
+		"another 404 for the runner": {
+			prepare: refuse("remove runner", http.StatusNotFound, `{"message":"Not Found"}`),
+			want:    "cannot remove the runner: HTTP 404, check that the GitHub App is installed",
+		},
+		"another 404 for its name": {
+			prepare: refuse("get runner", http.StatusNotFound, "<html>"),
+			want:    "cannot look up the runner: HTTP 404", kept: true,
+		},
+		"no access": {
+			prepare: refuse("get registration", http.StatusForbidden, `{"message":"Not accessible"}`),
+			want:    "cannot look up the runner: HTTP 403, check that the GitHub App is installed", kept: true,
+		},
+		"another conflict": {
+			prepare: refuse("remove runner", http.StatusConflict, exception("OtherException")),
+			want:    "cannot remove the runner: HTTP 409",
+		},
+		"server error": {
+			prepare: refuse("remove runner", http.StatusInternalServerError, ""),
+			want:    "cannot remove the runner: HTTP 500",
+		},
+		"another success": {
+			prepare: refuse("remove runner", http.StatusOK, ""),
+			want:    "cannot remove the runner: unexpected answer",
+		},
+		// The limit has the last word, whatever else the answer says.
+		"rate limit about a job": {
+			prepare: refuse("remove runner", http.StatusTooManyRequests,
+				exception("JobStillRunningException"), "Retry-After", "7200"),
+			want: "cannot remove the runner: rate limit, try again after 2h0m0s",
+		},
+		"rate limit about a missing runner": {
+			prepare: refuse("remove runner", http.StatusForbidden,
+				exception("AgentNotFoundException"), "Retry-After", "60"),
+			want: "cannot remove the runner: rate limit, try again after 1m0s",
+		},
+		"unknown repository": {
+			prepare: func(f *fakeGitHub) { f.addRunner(name, 1, false) },
+			queue:   jobs.Queue{RunnerSet: "small", Name: "octo/other"},
+			want:    "not configured", kept: true,
+		},
+		"unknown spelling": {
+			prepare: func(f *fakeGitHub) { f.addRunner(name, 1, false) },
+			queue:   jobs.Queue{RunnerSet: "small", Name: "Octo/alpha"},
+			want:    "not configured", kept: true,
+		},
+	} {
+		t.Run(test, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				f := newFake(t)
+				f.addScaleSet("small")
+				tt.prepare(f)
+				queue := tt.queue
+				if queue == (jobs.Queue{}) {
+					queue = testQueue
+				}
+				ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+				defer cancel()
+				removed, err := f.provider(f.config()).RemoveRunner(ctx, queue, name)
+				if removed != tt.removed || (err == nil) != (tt.want == "") {
+					t.Fatalf("RemoveRunner = %t, %v, want %t and an error with %q", removed, err, tt.removed, tt.want)
+				}
+				if err != nil && (!strings.Contains(err.Error(), tt.want) || strings.Contains(err.Error(), canary)) {
+					t.Errorf("error = %v, want one with %q", err, tt.want)
+				}
+				asked := slices.ContainsFunc(f.events, func(e string) bool { return strings.HasSuffix(e, "remove runner") })
+				if asked == tt.kept {
+					t.Errorf("GitHub was asked to remove the runner: %t, want %t", asked, !tt.kept)
+				}
+				if tt.queue != (jobs.Queue{}) && len(f.events) > 0 {
+					t.Errorf("requests for an unknown queue: %q", f.events)
+				}
+			})
+		})
+	}
+}
+
+// The library waits for a token that another call requests, and does not look at
+// the context. This is not in a bubble, because a mutex does not count as blocked.
+func TestCancelWhileAnotherCallHangs(t *testing.T) {
+	f := newFake(t)
+	f.addScaleSet("small")
+	reached, release := make(chan struct{}), make(chan struct{})
+	f.answer = func(request string, _ *http.Request) (*http.Response, error) {
+		if request == "get token" {
+			close(reached) // It panics if a second call gets here.
+			<-release
+		}
+		return nil, nil
+	}
+	p := f.provider(f.config())
+	first := make(chan error, 1)
+	go func() {
+		_, err := p.RemoveRunner(t.Context(), testQueue, "onejob-1")
+		first <- err
+	}()
+	<-reached
+
+	ctx, cancel := context.WithCancel(t.Context())
+	second := make(chan error, 1)
+	go func() {
+		_, err := p.RemoveRunner(ctx, testQueue, "onejob-2")
+		second <- err
+	}()
+	cancel()
+	if err := <-second; !errors.Is(err, context.Canceled) {
+		t.Errorf("error = %v, want %v", err, context.Canceled)
+	}
+	close(release)
+	if err := <-first; err != nil {
+		t.Errorf("the first call: %v", err)
+	}
+}
+
+func TestErrorsHideCredentials(t *testing.T) {
+	// An answer that cannot be decoded is in the error of the library.
+	const malformed = `{"token":"` + canary + `","encodedJITConfig":"` + canary + `"`
+	operations := map[string]func(*fakeGitHub, *Provider) error{
+		"NewRunner": func(f *fakeGitHub, p *Provider) error {
+			_, err := p.NewRunner(f.t.Context(), testQueue, "onejob-1")
+			return err
+		},
+		"Run": func(f *fakeGitHub, p *Provider) error {
+			stop := f.run(p)
+			synctest.Wait()
+			stop()
+			// The fake looks for credentials in the whole log.
+			_, text, _ := strings.Cut(f.log.String(), "level=WARN")
+			return errors.New(text)
+		},
+	}
+	malformedAnswer := func(*http.Request) (*http.Response, error) {
+		return response(http.StatusOK, malformed), nil
+	}
+	created := func(*http.Request) (*http.Response, error) {
+		return response(http.StatusCreated, malformed), nil
+	}
+	for name, tt := range map[string]struct {
+		operation, request string
+		answer             func(*http.Request) (*http.Response, error)
+		want               string
+	}{
+		"token of the App":     {"NewRunner", "get token", created, "unexpected answer"},
+		"registration token":   {"NewRunner", "get registration", created, "unexpected answer"},
+		"connection":           {"NewRunner", "get connection", malformedAnswer, "unexpected answer"},
+		"runner configuration": {"NewRunner", "register runner", malformedAnswer, "unexpected answer"},
+		"session":              {"Run", "open session", malformedAnswer, "unexpected answer"},
+		"message":              {"Run", "poll", malformedAnswer, "unexpected answer"},
+		"refused poll": {"Run", "poll", func(*http.Request) (*http.Response, error) {
+			return response(http.StatusBadRequest, malformed), nil
+		}, "HTTP 400"},
+		"network error with text of the other side": {"Run", "poll", func(r *http.Request) (*http.Response, error) {
+			// The library does not send a request again after an error of this type.
+			return nil, &tls.CertificateVerificationError{Err: fmt.Errorf("answer %q", r.URL.RawQuery)}
+		}, "cannot poll for jobs: tls: failed to verify certificate: answer"},
+		"URL that is not valid": {"Run", "open session", func(*http.Request) (*http.Response, error) {
+			return response(http.StatusOK, `{"messageQueueUrl":"https://queue.example:`+canary+`/","statistics":{}}`), nil
+		}, "cannot poll for jobs: invalid port"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				f := newFake(t)
+				f.addScaleSet("small")
+				f.answer = func(request string, r *http.Request) (*http.Response, error) {
+					if request == tt.request {
+						return tt.answer(r)
+					}
+					return nil, nil
+				}
+				err := operations[tt.operation](f, f.provider(f.config()))
+				if err == nil || !strings.Contains(err.Error(), tt.want) || strings.Contains(err.Error(), canary) {
+					t.Errorf("error = %v, want one with %q", err, tt.want)
+				}
+			})
+		})
+	}
+}

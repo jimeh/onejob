@@ -19,6 +19,8 @@ import (
 	"strings"
 	"sync/atomic"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	gossh "golang.org/x/crypto/ssh"
 
@@ -37,6 +39,9 @@ const (
 	// maxQueue keeps the name of a queue well below the limits for the arguments
 	// of a command.
 	maxQueue = 4 << 10
+	// These limit the output of a failed setup in an error.
+	maxSetupLines  = 10
+	maxSetupOutput = 1000
 )
 
 //go:embed machine/common.sh
@@ -115,7 +120,8 @@ func New(cfg Config) (*Provider, error) {
 	}, nil
 }
 
-// Errors never contain what a machine sent, because a job can control it.
+// Errors never contain what a machine sent, because a job can control it. The only
+// exception is the output of a setup that failed, see lastOutput.
 var (
 	errUnreachable = errors.New("ssh: cannot connect to the machine")
 	errHostKey     = errors.New("ssh: the host key is not the one of this machine")
@@ -181,11 +187,37 @@ func (p *Provider) Check(ctx context.Context, m access.Machine) (compute.Status,
 			return compute.Status{Ready: true, Queue: queue}, nil
 		}
 	case word == "failed":
-		if status, err := strconv.Atoi(rest); err == nil {
-			return compute.Status{}, fmt.Errorf("ssh: the setup script failed with exit status %d", status)
+		line, output, _ := strings.Cut(rest, "\n")
+		if status, err := strconv.Atoi(line); err == nil {
+			text := fmt.Sprintf("ssh: the setup script failed with exit status %d", status)
+			if output = lastOutput(output); output != "" {
+				text += ", its output ended with: " + output
+			}
+			return compute.Status{}, errors.New(text)
 		}
 	}
 	return compute.Status{}, errAnswer
+}
+
+// lastOutput returns the end of an output as one line that is short and safe to
+// log.
+func lastOutput(output string) string {
+	// An invalid byte becomes a RuneError here.
+	output = strings.Map(func(r rune) rune {
+		if r == '\n' || r != utf8.RuneError && unicode.IsPrint(r) {
+			return r
+		}
+		return ' '
+	}, output)
+	var lines []string
+	for line := range strings.Lines(output) {
+		if line = strings.TrimSpace(line); line != "" {
+			lines = append(lines, line)
+		}
+	}
+	output = strings.Join(lines[max(0, len(lines)-maxSetupLines):], " | ")
+	// This can cut a character in half.
+	return strings.ToValidUTF8(output[max(0, len(output)-maxSetupOutput):], "")
 }
 
 // Start implements access.Provider.

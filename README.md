@@ -3,9 +3,9 @@
 Every VM has one job. onejob is a small daemon that creates a fresh virtual
 machine for each CI job, and deletes it when the job is done.
 
-> **Status:** early development. The machine pool, the provider interfaces and
-> access over SSH exist, but there are no jobs providers, no drivers for a cloud
-> and no daemon to run yet.
+> **Status:** early development. The machine pool, the provider interfaces, the
+> provider for GitHub Actions and access over SSH exist, but there are no
+> drivers for a cloud and no daemon to run yet.
 
 ## Goals
 
@@ -44,8 +44,9 @@ mise run setup  # Install the tools and git hooks.
 mise run check  # Run everything that CI runs.
 ```
 
-The tests of the SSH provider run small machines in Docker containers. Without
-Docker they are skipped, except in CI.
+The tests of the SSH provider run small machines in Docker containers, and those
+of the scripts for GitHub run in a container too. Without Docker they are
+skipped, except in CI.
 
 ## License
 
