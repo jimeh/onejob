@@ -61,6 +61,8 @@ type set struct {
 	min, max  int
 	targets   []*target
 	services  []*service // those of the targets, without repetition
+	// failedAt is when a machine of any target last failed to work.
+	failedAt time.Time
 }
 
 // target is what the pool knows about a target of one runner set. Another set
@@ -87,9 +89,6 @@ type queue struct {
 	// place is the position in the line of queues that wait for a machine. The
 	// lowest one is next, and 0 is a queue that does not wait.
 	place int
-	// oldPlace is the place that the queue gets back if a job still waits, because
-	// no runner started on a machine that it got. It is 0 if there is none.
-	oldPlace int
 	// failedAt is when NewRunner last failed. It is zero if it succeeded since.
 	failedAt time.Time
 	// retryAt is when NewRunner may be called again after it failed.

@@ -24,11 +24,25 @@ func (p *Pool) avoided(t *target, now time.Time) bool {
 
 // fail records that a machine of a target did not work. Failures while the target
 // is avoided, such as those of machines that were created together, count as one.
-func (p *Pool) fail(t *target, now time.Time) {
+//
+// The attempt used up the turn of the queues that wait, unless there is a target
+// that has not failed. Broken targets would otherwise keep the first place in the
+// line, and all others could never use the place that they share.
+func (p *Pool) fail(s *set, t *target, now time.Time) {
 	if !p.avoided(t, now) {
 		t.failures++
 	}
 	t.failedAt = now
+	s.failedAt = now
+	if slices.ContainsFunc(s.targets, func(t *target) bool { return t.failedAt.IsZero() }) {
+		return
+	}
+	for _, q := range p.line() {
+		if q.set == s {
+			p.places++
+			q.place = p.places
+		}
+	}
 }
 
 // down reports whether nobody can rely on the machines of a service, because

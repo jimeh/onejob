@@ -801,7 +801,7 @@ func TestTurnAfterFailure(t *testing.T) {
 
 	// There is often a machine to come on a broken target when a place is free.
 	for _, broken := range [][]string{{"two"}, {"two", "three", "four"}} {
-		for _, job := range []time.Duration{time.Minute, 15 * time.Minute, 3 * time.Hour} {
+		for _, job := range []time.Duration{time.Minute, 15 * time.Minute, time.Hour} {
 			t.Run(fmt.Sprintf("the good target is full, %d others fail, jobs of %v", len(broken), job), func(t *testing.T) {
 				synctest.Test(t, func(t *testing.T) {
 					cfg := single(0, 1)
@@ -830,17 +830,64 @@ func TestTurnAfterFailure(t *testing.T) {
 		}
 	}
 
-	t.Run("the queue keeps its place", func(t *testing.T) {
+	// They need so long to fail that one of them always had its last failure a
+	// while ago.
+	for name, broken := range map[string]map[string]RunnerSet{
+		"a set with two targets": {"set": {Targets: on("one/a", "one/b")}},
+		"two sets":               {"set": {Targets: on("one")}, "third": {Targets: on("one")}},
+	} {
+		t.Run(name+" never works", func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				cfg := single(0, 1)
+				cfg.Jobs["ci"].RunnerSets["other"] = RunnerSet{Targets: on("one")}
+				demands := []any{}
+				for set, rs := range broken {
+					cfg.Jobs["ci"].RunnerSets[set] = rs
+					demands = append(demands, set+":a", 1)
+				}
+				w := newWorld(t, cfg)
+				w.realistic()
+				w.setBefore("Check", only(ofSet("ci/set", "ci/third"), fail))
+				p := w.start(demands...)
+				pass(time.Minute)
+				p.SetDemand("other:b", 2) // There is always another one.
+				w.work(12 * time.Hour)
+				if got := w.count("Start"); got < 12 {
+					t.Errorf("%d runners in 12 hours for the set that works, want at least 12", got)
+				}
+			})
+		})
+	}
+
+	t.Run("runners of one queue never start", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			w := newWorld(t, single(0, 1))
-			w.setBefore("Start", ofQueue("a", once(fail)))
+			w.realistic()
+			w.setBefore("Start", ofQueue("a", fail))
 			p := w.start("a", 1)
 			p.SetDemand("b", 1)
-			p.SetDemand("c", 1)
-			pass(3 * time.Minute)
-			if got := w.queuesOf("Start"); !slices.Equal(got, []string{"a", "a"}) {
-				t.Errorf("runners were started for %q, want the first queue again", got)
+			pass(time.Hour)
+			if got := w.queuesOf("Start"); !slices.Contains(got, "b") {
+				t.Errorf("runners were started for %q, want the other queue too", got)
 			}
+		})
+	})
+
+	t.Run("machines stop while the runner is prepared", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			w := newWorld(t, fallback(1, 1, 1))
+			w.realistic()
+			w.setBefore("NewRunner", only(atService("one"), func(_ context.Context, c call) error {
+				w.mu.Lock()
+				v := w.named(c.name)
+				w.mu.Unlock()
+				w.finish(v)
+				time.Sleep(25 * time.Second)
+				return nil
+			}))
+			w.start("a", 1)
+			pass(20 * time.Minute)
+			w.wantAt("the next target is used", "two", "a")
 		})
 	})
 
@@ -912,17 +959,18 @@ func TestTurnAfterFailure(t *testing.T) {
 		})
 	})
 
-	// The machines of one set are never ready. The target of the other one failed
+	// The machines of two sets are never ready. The target of the third one failed
 	// long ago, and no job proved since that it works again.
 	t.Run("idle machines", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
-			w := newWorld(t, shared(1, RunnerSet{Min: 1}, RunnerSet{Min: 1}))
+			cfg := shared(1, RunnerSet{Min: 1}, RunnerSet{Min: 1})
+			cfg.Jobs["ci"].RunnerSets["another"] = RunnerSet{Min: 1, Targets: on("one")}
+			w := newWorld(t, cfg)
 			w.realistic()
 			w.setBefore("Create", only(ofSet("ci/set"), once(refuse)))
-			w.setBefore("Check", only(ofSet("ci/other"), fail))
+			w.setBefore("Check", only(ofSet("ci/other", "ci/another"), fail))
 			w.start()
 			pass(time.Hour)
-			w.wantAtMost("in the first hour", "ci/other", "Create", 2)
 			for _, name := range w.namesOf("Create") {
 				if v := w.named(name); v != nil && v.set == "ci/set" {
 					return

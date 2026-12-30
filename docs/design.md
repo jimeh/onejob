@@ -103,8 +103,11 @@ more jobs than machines waits in line. There is one line for all runner sets:
 
 - The queue that has waited longest gets the next machine of its runner set.
 - It then goes to the end of the line if it still waits. A queue with many jobs
-  does not take two machines in a row while others wait. If the runner does not
-  start on the machine, the queue gets its old place back.
+  does not take two machines in a row while others wait.
+- A failed attempt also uses up the turn. If a machine fails and no target of
+  its runner set is without a failure, all waiting queues of the set go to the
+  end of the line. Otherwise broken targets would keep the first place, and
+  nobody else could use the compute config that they share.
 - A queue that cannot get a machine, because its targets are full or do not
   work, keeps its place but does not block the queues behind it.
 - If the jobs provider cannot prepare a runner for a queue, the next queue of
@@ -141,7 +144,8 @@ is full or does not work. A target does not work if
 
 - its compute service cannot list its machines at the moment, or
 - it failed: a machine could not be created there, disappeared or stopped before
-  it was ready, was not ready in time, or did not start its runner.
+  it was ready or while its runner was prepared, was not ready in time, or did
+  not start its runner.
 
 The pool remembers failures for each runner set, because the setup script can be
 the cause. For each job, it does the first of these that is possible:
@@ -154,17 +158,19 @@ the cause. For each job, it does the first of these that is possible:
    longest ago might then never get its turn.
 
 After a failure, the runner set **avoids** the target for 10 minutes. This time
-doubles with each failure in a row, up to 160 minutes. While the set has another
-target that works at the moment, it does not use an avoided one, even if the
-other one is full. Otherwise a job could always have a machine to come on a
-target that never works, and not get the next free place on the one that works.
+doubles with each failure in a row, up to 160 minutes. Failures while it is
+avoided do not count for that. While the set has another target that works at
+the moment, it does not use an avoided one, even if the other one is full.
+Otherwise a job could always have a machine to come on a target that never
+works, and not get the next free place on the one that works.
 
 If all targets are avoided, those that failed more than 10 minutes ago are used
 as in step 3. If there is none, a job can use a free place on a target that
 failed more recently. After these jobs, the queues that failed recently can use
 a free place in the same way. Machines for `min` come last. They also only use
 free places: first on the good targets of all runner sets, then on those that
-step 3 allows, and last on those that failed recently.
+step 3 allows, and last on those that failed recently. The runner set whose last
+failure is the oldest comes first.
 
 A target works again once a runner was started on it. A machine that is ready
 does not prove that, because the start can still fail. The success ends the row
@@ -185,8 +191,9 @@ Creating another one at once could make two for one job. The machine therefore
 counts as one to come for 2 minutes, and only then does the job get another one.
 It keeps its place in every `max` until a list that began at least 2 minutes
 after the failure does not have it. If it is found, it is deleted and never
-used. If the provider is certain that there is no machine, for example because
-the service refused the request, the next target is used at once.
+used, and the job gets another machine at once. If the provider is certain that
+there is no machine, for example because the service refused the request, the
+next target is used at once.
 
 A machine that stops before it was ever ready failed to build or to run its
 setup script, and is deleted too.
@@ -424,9 +431,14 @@ not need it for machines that exist.
   failed can get that place. This can cost another runner set an idle machine
   each time, and its next job then waits for a new one.
 - A job can wait very long if the target that works is always full with jobs
-  that take hours, and several other targets of its runner set never work. It
-  has a machine to come on one of those when a place is free, and misses that
-  place.
+  that take hours, and another target of its runner set never works. When a
+  place is free, it can have a machine to come on the broken target, or just
+  have lost its place in the line there.
+- If the list of a service fails for a minute and works again, over and over, a
+  machine that boots there is replaced each time and then used again. Another
+  runner set can lose an idle machine each time.
+- A runner that ends at once without a job looks like one that worked. Its
+  target does not count as failed, and the next one is not tried.
 
 ## Access over SSH
 

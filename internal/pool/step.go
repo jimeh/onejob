@@ -50,7 +50,7 @@ func (p *Pool) expire(now time.Time) {
 			if m.phase == booting {
 				// The setup may be broken, or the machine cannot be reached.
 				m.log.Warn("machine was never ready", "reason", reason)
-				p.fail(m.target, now)
+				p.fail(m.set, m.target, now)
 				if m.State == compute.StateStopped {
 					m.failed = true
 					m.target.restUntil = now.Add(p.cfg.CreateGrace)
@@ -84,8 +84,6 @@ func (p *Pool) track(q *queue, now time.Time) {
 
 	if q.demand <= covered {
 		q.place = 0
-	} else if q.oldPlace != 0 {
-		q.place, q.oldPlace = q.oldPlace, 0
 	} else if q.place == 0 {
 		p.places++
 		q.place = p.places
@@ -166,10 +164,9 @@ func (p *Pool) assign(ctx context.Context, now time.Time) {
 		}
 		m.phase = starting
 		m.queue = q.name
-		place := q.place
 		q.place = 0 // It joins the end of the line if it still waits.
 		p.track(q, now)
-		p.newRunner(ctx, m, q, place)
+		p.newRunner(ctx, m, q)
 	}
 }
 
@@ -301,8 +298,9 @@ func (p *Pool) grow(ctx context.Context, now time.Time) {
 			spare = append(spare, want{s, s.min})
 		}
 	}
-	// A set whose target failed recently must not take the only place again before
-	// the others had their turn.
+	// A set whose target failed must not take the only place again before the others
+	// had their turn.
+	slices.SortStableFunc(spare, func(a, b want) int { return a.set.failedAt.Compare(b.set.failedAt) })
 	for i := range 3 {
 		spare = fill(spare, coming, func(s *set) bool {
 			good, old, recent := p.usable(s, now)
