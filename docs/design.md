@@ -447,11 +447,11 @@ not need it for machines that exist.
 ## Access over SSH
 
 This is how onejob reaches virtual machines. A machine needs Linux with systemd,
-cloud-init, OpenSSH, Bash, coreutils and util-linux. This is tested on Ubuntu
-24.04. onejob logs in as root and sends a small Bash program with every call, so
-nothing of onejob is installed that could have another version after an upgrade.
-The machine keeps its state in `/var/lib/onejob`. Only the format of those files
-must stay compatible.
+cloud-init, OpenSSH, nftables, Bash, coreutils and util-linux. This is tested on
+Ubuntu 24.04. onejob logs in as root and sends a small Bash program with every
+call, so nothing of onejob is installed that could have another version after an
+upgrade. The machine keeps its state in `/var/lib/onejob`. Only the format of
+those files must stay compatible.
 
 **Identity.** onejob has one Ed25519 key, in a file that it creates if there is
 none. The host key of each machine is derived from that key and the name of the
@@ -472,6 +472,36 @@ powers off 30 seconds later, and its target rests as after a failed build. It
 also powers off if the status cannot be recorded, such as when the script filled
 the disk. The output of the script stays on the machine, in
 `/var/lib/onejob/setup.log`.
+
+**Firewall.** From outside, a machine only accepts connections to its SSH port,
+and only from configured addresses. There is no default for them. A family
+without an address has no open port. They are the addresses that the machine
+sees, so after any address translation. onejob opens the configured port, but
+does not make sshd listen on it.
+
+Each machine loads an nftables table of its own early during boot, before sshd
+and Docker start. It sees packets before Docker redirects them, so it also
+covers published ports. Replies, neighbor discovery and DHCP still work.
+
+Every network interface that exists at that moment is outside. One that appears
+later is inside if it is virtual, such as a bridge of Docker, and traffic from
+it is not filtered. A network card that is added later is outside too. A setup
+script or job that puts the network card into a new bridge opens the machine,
+because the traffic then arrives from the bridge.
+
+If the table cannot be loaded, the machine powers off before the setup script
+runs. The table is loaded again after the setup script, in case that removed it,
+and the machine does not become ready if this fails. The nftables service of the
+distribution removes all tables when it starts or stops, so a drop-in for it
+loads this one again.
+
+Two limits are accepted. If the address of onejob changes, it cannot reach the
+machines that exist, and each stays until it stops or reaches the maximum
+lifetime. And a job has root, so it can remove the firewall of its own machine.
+
+**sshd.** A file in `/etc/ssh/sshd_config.d` allows root to log in with a key,
+and turns passwords off. It wins over most settings of other files there, but
+not over a `Match` block in a file that sorts before `00-onejob.conf`.
 
 **Claim.** A start that was sent before a restart can still be on its way.
 Checking a machine that has no queue therefore also claims it for the new

@@ -26,9 +26,10 @@ it in the same change when behavior or a provider interface changes.
 - Tests must not need real credentials. Never run code against a real Krystal or
   GitHub account unless the user asked for it.
 - Runner scripts contain credentials. Never log them or pass them as arguments.
-- The test machines in `internal/access/ssh` are containers with systemd. Never
-  run them with `--privileged`, and never use `/proc/sysrq-trigger` in code that
-  runs on a machine. Either one can affect the host.
+- The test machines in `internal/access/ssh` are containers with systemd and
+  `CAP_NET_ADMIN`. Never run them with `--privileged` or the network of the
+  host, and never use `/proc/sysrq-trigger` in code that runs on a machine. Each
+  of them can affect the host.
 - `/var/lib/onejob` on a machine, the way its host key is derived and the format
   of its name in `internal/compute/name.go` must stay compatible, because a new
   version finds machines of an older one.
