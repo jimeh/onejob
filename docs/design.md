@@ -65,6 +65,11 @@ limits how often a creation or a build that always fails is repeated. If the
 machine cannot be deleted, another one is created after 10 minutes if `max`
 allows it. A machine that ran a job is replaced at once.
 
+The pool also tells the jobs provider the **capacity** of each queue: how many
+jobs it may have, given the machines that other queues hold. Machines that are
+being deleted count as free, because a deletion usually ends before the next
+poll does. If it keeps failing, the capacity is too high until it succeeds.
+
 ## Retiring a runner
 
 A job can be canceled after its queue got a machine. The runner then waits for a
@@ -117,8 +122,9 @@ How a provider can answer depends on the CI system:
   Preventing this needs a database or a pause at every start.
 - **Never start more than `max` jobs.** This follows from the limit on machines,
   because the pool only uses machines that it created below `max`. It also gives
-  no machine to a queue while `max` others have a runner or may have one. This
-  matters if the compute provider does not list a machine for a while.
+  no machine to a queue while `max` others have a runner or may have one,
+  without those that are being deleted. This matters if the compute provider
+  does not list a machine for a while.
 - **Never reuse a machine.** One that was given to a queue is only ever deleted,
   even if its runner did not start.
 - **Never use a machine of an earlier process.** The pool gives a machine to a
@@ -145,7 +151,9 @@ How a provider can answer depends on the CI system:
   stopped. A job that starts at once then has at least 8 hours. A job that a
   waiting runner picks up later has less.
 - **Never wait for a broken machine.** A new machine that is not ready after 10
-  minutes is replaced.
+  minutes is replaced. This does not apply to machines of an earlier process,
+  because they may have a runner. One that never becomes ready keeps its place
+  until the maximum lifetime, unless someone deletes it at the compute service.
 - **Never interrupt a job by restarting.** Before a machine starts a runner, it
   records locally which queue it was given to. After a restart, the pool checks
   this over SSH. A machine with a queue covers one job of that queue, and is
