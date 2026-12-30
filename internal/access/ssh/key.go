@@ -60,6 +60,10 @@ func loadKey(name string) (ed25519.PrivateKey, error) {
 	if !ok {
 		return nil, fmt.Errorf("%s is not an Ed25519 key in the format of OpenSSH", name)
 	}
+	// New machines would let nobody in, because they get the wrong public key.
+	if !key.Equal(ed25519.NewKeyFromSeed(key.Seed())) {
+		return nil, fmt.Errorf("%s has a public key that does not belong to its private key", name)
+	}
 	return *key, nil
 }
 

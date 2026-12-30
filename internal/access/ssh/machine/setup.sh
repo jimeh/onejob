@@ -8,12 +8,15 @@ status=0
   exec bash /var/lib/onejob/setup.sh
 ) </dev/null >setup.log 2>&1 || status=$?
 
+# Only a recorded success keeps the machine on. Recording can fail too, for
+# example because the setup script filled the disk. The pause is long enough for
+# onejob to see and log the exit status.
+trap 'sleep 30; systemctl poweroff --force' EXIT
+
 lock
+# If this fails, the lock stays held, so that no runner can start before the
+# machine powers off.
 record setup "$status"
 exec 9>&-
 
-if [[ $status != 0 ]]; then
-  # Long enough for onejob to see and log the exit status.
-  sleep 30
-  systemctl poweroff --force
-fi
+[[ $status != 0 ]] || trap - EXIT

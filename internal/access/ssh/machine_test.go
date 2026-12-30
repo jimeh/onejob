@@ -427,6 +427,24 @@ func TestSetupFails(t *testing.T) {
 	m.waitStopped()
 }
 
+// A setup whose exit status cannot be recorded looks like one that never ends, so
+// the machine must power off without the record.
+func TestSetupNotRecorded(t *testing.T) {
+	t.Parallel()
+	// Like a full disk, a directory in the place of a file makes writing it fail.
+	for name, setup := range map[string]string{
+		"success without a record": "mkdir /var/lib/onejob/setup.new",
+		"failure without a record": "mkdir /var/lib/onejob/setup.new; exit 7",
+		"failure without a lock":   "mkdir /var/lib/onejob/lock; exit 7",
+	} {
+		t.Run(name, func(t *testing.T) {
+			m := boot(t, "set -e; echo setup-began >/dev/console; "+setup)
+			m.waitConsole("setup-began")
+			m.waitStopped()
+		})
+	}
+}
+
 // A Start that an earlier process sent arrives after the new process checked the
 // machine. The pool deletes the machine, so the runner must not start.
 func TestLateStart(t *testing.T) {
@@ -558,6 +576,19 @@ func (m *machine) startHeldUnit(ctx context.Context, p *Provider) (result chan e
 	return result
 }
 
+// blocked returns an error unless a program that the provider sent waits for the
+// lock at this moment.
+func (m *machine) blocked(p *Provider) error {
+	_, err := m.exec(`for parent in $(cat /proc/[0-9]*/stat 2>/dev/null |
+  awk '$2 == "(flock)" && $3 == "S" { print $4 }'); do
+  ! grep -q '` + p.token + `' "/proc/$parent/cmdline" || exit 0
+done
+exit 1`)
+	return err
+}
+
+// A Check during the Start must wait for the queue. Without it, the machine looks
+// idle and the pool deletes it, although its runner is about to start.
 func TestConnectionLostAfterStart(t *testing.T) {
 	m := boot(t, holdUnit)
 	p := m.provider()
@@ -569,9 +600,28 @@ func TestConnectionLostAfterStart(t *testing.T) {
 	if err := <-result; !errors.Is(err, context.Canceled) {
 		t.Errorf("error = %v, want %v", err, context.Canceled)
 	}
+
+	next := m.provider()
+	var status access.Status
+	checked := make(chan error, 1)
+	go func() {
+		var err error
+		status, err = next.Check(t.Context(), m.Machine)
+		checked <- err
+	}()
+	m.wait("a Check that waits for the lock", func() error {
+		select {
+		case err := <-checked:
+			t.Fatalf("Check = %+v, %v, before the queue was recorded", status, err)
+		default:
+		}
+		return m.blocked(next)
+	})
 	m.mustExec("touch /run/release")
+	if err := <-checked; err != nil || status != (access.Status{Ready: true, Queue: "queue"}) {
+		t.Errorf("Check = %+v, %v, want the queue", status, err)
+	}
 	m.waitConsole("runner-began")
-	m.wantCheck(m.provider(), access.Status{Ready: true, Queue: "queue"}, nil)
 	m.finishRunner()
 }
 

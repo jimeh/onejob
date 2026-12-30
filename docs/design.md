@@ -214,8 +214,9 @@ lifetime.
 status. The machine is not ready before that status is 0. If the script fails,
 the check returns an error with the status, which the pool logs. The machine
 powers off 30 seconds later, and the pool waits before it creates another one,
-as for a failed build. The output of the script stays on the machine, in
-`/var/lib/onejob/setup.log`.
+as for a failed build. It also powers off if the status cannot be recorded, such
+as when the script filled the disk. The output of the script stays on the
+machine, in `/var/lib/onejob/setup.log`.
 
 **Claim.** A start that was sent before a restart can still be on its way.
 Checking a machine that has no queue therefore also claims it for the new

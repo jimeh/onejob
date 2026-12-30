@@ -63,7 +63,9 @@ func listen(t *testing.T, p *Provider, serve func(net.Conn)) compute.Machine {
 type server struct {
 	hostKey gossh.Signer
 	deny    bool // nobody can log in
+	deaf    bool // does not read stdin
 	answer  string
+	stderr  string
 	exit    int // -1 closes the connection instead
 	// command is called with every command, before the answer.
 	command func()
@@ -98,7 +100,10 @@ func (s *server) serve(conn net.Conn) {
 			if s.command != nil {
 				s.command()
 			}
-			_, _ = io.Copy(io.Discard, channel)
+			if !s.deaf {
+				_, _ = io.Copy(io.Discard, channel)
+			}
+			_, _ = io.WriteString(channel.Stderr(), s.stderr)
 			_, _ = io.WriteString(channel, s.answer)
 			if s.exit < 0 {
 				return
@@ -186,11 +191,21 @@ func TestAnswers(t *testing.T) {
 			server: &server{answer: "queue\na\n b\n"},
 			status: access.Status{Ready: true, Queue: "a\n b\n"},
 		},
-		"queue without a name":  {server: &server{answer: "queue\n"}, want: errAnswer},
-		"nothing":               {server: &server{}, want: errAnswer},
-		"something else":        {server: &server{answer: secret}, want: errAnswer},
-		"forged exit status":    {server: &server{answer: "failed\n" + secret}, want: errAnswer},
-		"too much":              {server: &server{answer: "queue\n" + strings.Repeat("x", maxOutput)}, want: errAnswer},
+		"queue after idle":     {server: &server{answer: "idle\nqueue\nname"}, want: errAnswer},
+		"queue after booting":  {server: &server{answer: "booting\nqueue\nname"}, want: errAnswer},
+		"incomplete line":      {server: &server{answer: "idle"}, want: errAnswer},
+		"queue without a name": {server: &server{answer: "queue\n"}, want: errAnswer},
+		"nothing":              {server: &server{}, want: errAnswer},
+		"something else":       {server: &server{answer: secret}, want: errAnswer},
+		"forged exit status":   {server: &server{answer: "failed\n" + secret}, want: errAnswer},
+		"too much":             {server: &server{answer: "queue\n" + strings.Repeat("x", maxOutput)}, want: errAnswer},
+		"too much on stderr": {
+			server: &server{answer: "idle\n", stderr: strings.Repeat("x", maxOutput+1)}, want: errAnswer,
+		},
+		"as much as allowed on stderr": {
+			server: &server{answer: "idle\n", stderr: strings.Repeat("x", maxOutput)},
+			status: access.Status{Ready: true},
+		},
 		"refused":               {server: &server{answer: secret, exit: 14}, want: exitSuperseded},
 		"unknown exit code":     {server: &server{answer: secret, exit: 1}, want: exitError(1)},
 		"connection lost":       {server: &server{answer: "idle\n", exit: -1}, want: errLost},
@@ -211,6 +226,30 @@ func TestAnswers(t *testing.T) {
 			if status != tt.status {
 				t.Errorf("status = %+v, want %+v", status, tt.status)
 			}
+		})
+	}
+}
+
+// The script has a credential, so nothing may keep it in memory after the call.
+func TestTooMuchOutputBeforeScript(t *testing.T) {
+	tooMuch := strings.Repeat("x", maxOutput+1)
+	for name, s := range map[string]*server{
+		"stdout": {deaf: true, answer: tooMuch},
+		"stderr": {deaf: true, stderr: tooMuch},
+	} {
+		t.Run(name, func(t *testing.T) {
+			// It fails the test if a goroutine is left that nothing can wake up.
+			synctest.Test(t, func(t *testing.T) {
+				p := newProvider(t)
+				s.useHostKey(t, p, "machine")
+				m := listen(t, p, s.serve)
+				// More than the server accepts without reading it.
+				script := strings.Repeat("x", 8<<20)
+				err := p.Start(t.Context(), m, "queue", jobs.Runner{Script: script})
+				if !errors.Is(err, errAnswer) {
+					t.Errorf("error = %v, want %v", err, errAnswer)
+				}
+			})
 		})
 	}
 }

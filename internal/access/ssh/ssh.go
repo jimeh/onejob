@@ -12,7 +12,6 @@ import (
 	_ "embed"
 	"errors"
 	"fmt"
-	"io"
 	"net"
 	"net/netip"
 	"strconv"
@@ -31,7 +30,8 @@ const (
 	// connectTimeout limits connecting and logging in, so that a machine that
 	// does not answer yet is not mistaken for a call that hangs.
 	connectTimeout = 10 * time.Second
-	// maxOutput limits what a machine can make onejob read.
+	// maxOutput limits what a machine can make onejob read, for stdout and stderr
+	// each.
 	maxOutput = 64 << 10
 	// maxQueue keeps the name of a queue well below the limits for the arguments
 	// of a command.
@@ -148,9 +148,11 @@ func (p *Provider) Check(ctx context.Context, m compute.Machine) (access.Status,
 
 	word, rest, _ := strings.Cut(out, "\n")
 	switch {
-	case word == "booting":
+	// Nothing may follow these two. It could be a queue, after something that a
+	// startup file of the shell printed.
+	case out == "booting\n":
 		return access.Status{}, nil
-	case word == "idle":
+	case out == "idle\n":
 		return access.Status{Ready: true}, nil
 	case word == "queue" && rest != "":
 		return access.Status{Ready: true, Queue: rest}, nil
@@ -260,28 +262,38 @@ func execute(client *gossh.Client, command, stdin string) (string, error) {
 	if err != nil {
 		return "", errLost
 	}
+	// Each stream is written by a goroutine of its own, so they share no buffer.
+	stdout, stderr := limitedOutput{client: client}, limitedOutput{client: client}
 	session.Stdin = strings.NewReader(stdin)
-	stdout, err := session.StdoutPipe()
-	if err != nil {
-		return "", errLost
-	}
-	if err := session.Start(command); err != nil {
-		return "", errLost
-	}
-	out, err := io.ReadAll(io.LimitReader(stdout, maxOutput+1))
-	if err != nil {
-		return "", errLost
-	}
-	if len(out) > maxOutput {
+	session.Stdout, session.Stderr = &stdout, &stderr
+	err = session.Run(command) // It ends all goroutines of the session.
+	if stdout.exceeded || stderr.exceeded {
 		return "", errAnswer
 	}
-	if err := session.Wait(); err != nil {
+	if err != nil {
 		if exit, ok := errors.AsType[*gossh.ExitError](err); ok {
 			return "", exitError(exit.ExitStatus())
 		}
 		return "", errLost
 	}
-	return string(out), nil
+	return stdout.buf.String(), nil
+}
+
+// limitedOutput keeps up to maxOutput bytes. More than that closes the
+// connection, because the program on the machine may never end.
+type limitedOutput struct {
+	client   *gossh.Client
+	buf      bytes.Buffer
+	exceeded bool
+}
+
+func (o *limitedOutput) Write(p []byte) (int, error) {
+	if o.buf.Len()+len(p) > maxOutput {
+		o.exceeded = true
+		_ = o.client.Close()
+		return 0, errAnswer
+	}
+	return o.buf.Write(p)
 }
 
 // quote makes a string one word for the shell.

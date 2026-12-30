@@ -1,6 +1,7 @@
 package ssh
 
 import (
+	"bytes"
 	"crypto/ecdsa"
 	"crypto/ed25519"
 	"crypto/elliptic"
@@ -30,6 +31,8 @@ func TestKeyFile(t *testing.T) {
 		t.Fatal(err)
 	}
 	valid := encode(gossh.MarshalPrivateKey(ed25519Key, ""))
+	inconsistent := bytes.Clone(ed25519Key)
+	inconsistent[ed25519.SeedSize] ^= 1 // The public key starts here.
 
 	t.Run("created and loaded again", func(t *testing.T) {
 		dir := t.TempDir()
@@ -83,6 +86,9 @@ func TestKeyFile(t *testing.T) {
 		"garbage":               {"garbage", 0o600},
 		"empty":                 {"", 0o600},
 		"not Ed25519":           {encode(gossh.MarshalPrivateKey(ecdsaKey, "")), 0o600},
+		"with another public key": {
+			encode(gossh.MarshalPrivateKey(ed25519.PrivateKey(inconsistent), "")), 0o600,
+		},
 		"with a passphrase": {
 			encode(gossh.MarshalPrivateKeyWithPassphrase(ed25519Key, "", []byte("passphrase"))), 0o600,
 		},
@@ -109,4 +115,22 @@ func TestKeyFile(t *testing.T) {
 			t.Error("no error")
 		}
 	})
+}
+
+// The expected key must never change. Machines that exist have the host key that
+// an older version of onejob derived, and nothing else can tell it which one to
+// expect.
+func TestHostKey(t *testing.T) {
+	p := &Provider{key: ed25519.NewKeyFromSeed([]byte("0123456789abcdef0123456789abcdef"))}
+	key, err := p.hostKey("onejob-machine-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := authorizedKey(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOh9Uhitn8Avwz5XyDNt9oeKbGy4mUD7UPC+AUFhTwlD"; got != want {
+		t.Errorf("host key = %q, want %q", got, want)
+	}
 }
