@@ -30,7 +30,7 @@ func (p *Pool) step(ctx context.Context, now time.Time) {
 		}
 		switch m.phase {
 		case booting, unknown:
-			if m.State == compute.StateRunning && m.Address.IsValid() {
+			if m.canCheck() {
 				p.check(ctx, m)
 			}
 		case deleting:
@@ -46,18 +46,29 @@ func (p *Pool) expire(now time.Time) {
 		if m.busy || m.phase == lost || m.phase == deleting {
 			continue
 		}
-		age := now.Sub(m.CreatedAt)
-		switch {
-		case m.State == compute.StateStopped:
-			p.discard(m, "stopped")
-		case age >= p.cfg.MaxLifetime:
-			p.discard(m, "reached the maximum lifetime")
-		case m.phase == booting && now.Sub(m.since) >= p.cfg.ReadyTimeout:
-			p.discard(m, "not ready in time")
-		case m.phase == idle && age >= p.cfg.MaxIdle:
-			p.discard(m, "idle for too long")
+		if reason := p.unusable(m, now); reason != "" {
+			// Unless the machine is stopped, its job goes on until it is deleted.
+			m.doubtful = m.phase == assigned || m.phase == unknown
+			m.failed = m.phase == booting && m.State == compute.StateStopped
+			p.discard(m, reason)
 		}
 	}
+}
+
+// unusable returns why a machine must be given up, or nothing if it is fine.
+func (p *Pool) unusable(m *machine, now time.Time) string {
+	age := now.Sub(m.CreatedAt)
+	switch {
+	case m.State == compute.StateStopped:
+		return "stopped"
+	case age >= p.cfg.MaxLifetime:
+		return "reached the maximum lifetime"
+	case m.phase == booting && now.Sub(m.since) >= p.cfg.ReadyTimeout:
+		return "not ready in time"
+	case (m.phase == idle || m.phase == starting) && age >= p.cfg.MaxIdle:
+		return "idle for too long"
+	}
+	return ""
 }
 
 // track updates the place of a queue in the line, and since when it has more
@@ -121,6 +132,14 @@ func (p *Pool) retire(ctx context.Context, now time.Time) {
 
 // assign gives idle machines to the queues that have waited longest.
 func (p *Pool) assign(ctx context.Context, now time.Time) {
+	for _, m := range p.machines {
+		// This machine may already run the job that a queue seems to wait for. The
+		// first check settles that, or sets retryAt if it could not tell.
+		if m.phase == unknown && m.canCheck() && m.retryAt.IsZero() {
+			return
+		}
+	}
+
 	// More machines than the maximum can exist after a restart with a lower one.
 	// The limit here keeps the number of jobs below it even then.
 	for p.taken() < p.cfg.Max {
@@ -184,9 +203,11 @@ func (p *Pool) resize(ctx context.Context, now time.Time) {
 	// not repeated until the maximum is reached.
 	coming := p.count(idle, booting, creating, lost)
 	for _, m := range p.machines {
-		// Many machines turn out to be idle after a restart. One that cannot be
-		// reached for long must not hold up a job.
-		if m.phase == unknown && now.Sub(m.since) < p.cfg.ReadyTimeout {
+		// Many machines turn out to be idle after a restart, and one whose build
+		// failed will be lost. One that cannot be reached or deleted for long must
+		// not hold up a job.
+		if (m.phase == unknown || m.phase == deleting && m.failed) &&
+			now.Sub(m.since) < p.cfg.ReadyTimeout {
 			coming++
 		}
 	}

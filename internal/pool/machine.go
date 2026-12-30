@@ -14,7 +14,9 @@ type phase string
 const (
 	// creating is a machine whose Create is in progress.
 	creating phase = "creating"
-	// lost is a machine whose Create failed. It may exist anyway.
+	// lost is a machine whose Create failed, so that it may exist anyway, or one
+	// that was deleted because its build failed. It keeps its slot for a while, so
+	// that a failure that repeats does not lead to one creation after another.
 	lost phase = "lost"
 	// booting is a machine that this process created and that was never ready.
 	// It has no runner.
@@ -28,7 +30,8 @@ const (
 	// assigned is a machine that was given to a queue. It never gets another
 	// runner, even if the first one did not start.
 	assigned phase = "assigned"
-	// deleting is a machine that only remains to be deleted.
+	// deleting is a machine that only remains to be deleted. If it reached the
+	// maximum lifetime, it may still run a job.
 	deleting phase = "deleting"
 )
 
@@ -40,15 +43,19 @@ type machine struct {
 	phase phase
 	// created is true if this process created the machine.
 	created bool
-	// since is when Create ended, or when List found a machine that this process
-	// did not create.
+	// since is when Create ended, when List found a machine that this process did
+	// not create, or when a machine whose build failed was deleted.
 	since time.Time
 
 	// queue is the queue of a machine that is starting or assigned.
 	queue string
 	// doubtful is set while it is not known whether the runner can still take a
-	// job, because Start or RemoveRunner failed.
+	// job, because Start or RemoveRunner failed, or because an earlier process
+	// started the runner. On a machine that is deleting, it means that the runner
+	// may still have a job.
 	doubtful bool
+	// failed is set if the machine stopped before it was ever ready.
+	failed bool
 	// askedAt is when RemoveRunner was last called.
 	askedAt time.Time
 
@@ -61,6 +68,12 @@ type machine struct {
 // due reports whether a call for the machine may start.
 func (m *machine) due(now time.Time) bool {
 	return !m.busy && !now.Before(m.retryAt)
+}
+
+// canCheck reports whether the machine is up as far as the compute provider
+// knows.
+func (m *machine) canCheck() bool {
+	return m.State == compute.StateRunning && m.Address.IsValid()
 }
 
 // count returns the number of machines in any of the phases.
@@ -76,7 +89,13 @@ func (p *Pool) count(phases ...phase) int {
 
 // taken returns the number of machines that have a runner or may have one.
 func (p *Pool) taken() int {
-	return p.count(starting, assigned, unknown)
+	n := p.count(starting, assigned, unknown)
+	for _, m := range p.machines {
+		if m.phase == deleting && m.doubtful && m.State != compute.StateStopped {
+			n++
+		}
+	}
+	return n
 }
 
 // covered returns how many jobs of the queue have a machine.

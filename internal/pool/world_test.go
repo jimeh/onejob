@@ -383,6 +383,19 @@ func (w *world) count(op string) int {
 	return len(w.queuesOf(op))
 }
 
+// lastCall returns the last call of an operation.
+func (w *world) lastCall(op string) call {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	var last call
+	for _, c := range w.calls {
+		if c.op == op {
+			last = c
+		}
+	}
+	return last
+}
+
 // queuesOf returns the queue of every call of an operation, in order.
 func (w *world) queuesOf(op string) []string {
 	w.mu.Lock()

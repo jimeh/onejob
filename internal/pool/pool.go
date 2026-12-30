@@ -203,7 +203,8 @@ func (p *Pool) SetDemand(name string, demand int) {
 }
 
 // Capacity implements jobs.Pool. Machines that are being created or deleted
-// count as available, because they are done before a long poll ends.
+// count as available, because they are done before a long poll ends. One that may
+// still run a job does not.
 func (p *Pool) Capacity(name string) int {
 	p.mu.Lock()
 	defer p.mu.Unlock()

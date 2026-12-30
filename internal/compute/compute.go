@@ -49,7 +49,8 @@ type CreateRequest struct {
 
 // Machine is a machine as last reported by its provider.
 type Machine struct {
-	// ID identifies the machine to its provider.
+	// ID identifies the machine to its provider. It is the same in the results of
+	// Create and List.
 	ID    string
 	Name  string
 	State State

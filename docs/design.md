@@ -59,8 +59,11 @@ more jobs than machines waits in line:
 
 If a machine could not be created, it is not known whether it exists. It keeps
 its place in `max` until it is found and deleted, or until 2 minutes passed
-without a sign of it. This also limits how often a creation that always fails is
-repeated.
+without a sign of it. A machine that stops before it was ever ready failed to
+build. It is deleted, but also keeps its place for 2 minutes after that. This
+limits how often a creation or a build that always fails is repeated. If the
+machine cannot be deleted, another one is created after 10 minutes if `max`
+allows it. A machine that ran a job is replaced at once.
 
 ## Retiring a runner
 
@@ -77,24 +80,29 @@ word:
 
 - The runner is removed: the pool deletes the machine.
 - The runner has a job: the machine is left alone. The pool asks again later if
-  there are still too many.
-- The call fails: the runner may be removed or not. The pool asks again until it
-  gets an answer, even if the queue has enough jobs again. Until then the
-  machine is neither deleted nor counted as spare.
+  there are still too many. A provider gives this answer only if it is sure.
+- The call fails, or the provider is not sure: the runner may be removed or not.
+  The pool asks again until it gets an answer, even if the queue has enough jobs
+  again. Until then the machine is neither deleted nor counted as spare.
 
 The same question settles a start that failed, because the runner may run
 anyway.
+
+The pool also asks it once for every runner that it finds after a restart, even
+if it does not know the demand of the queue yet. The machine only knows its
+queue. It does not know whether the previous process removed its runner, or
+whether the runner ever started. Relying on such a runner could leave a job
+waiting until the machine reaches the maximum lifetime. A runner that has a job
+keeps it. The cost is that a runner that still waited for its job is removed, so
+the job may have to wait for a new machine.
 
 How a provider can answer depends on the CI system:
 
 - GitHub refuses to remove a runner that has a job.
 - GitLab can pause a runner, which stops it from getting jobs. After that, the
   provider checks whether it has one. Checking first would leave a gap in which
-  it can take a job. A request for a job that was sent before the pause must
-  also be ruled out.
-
-The pool retires no runners of a queue whose demand it does not know. A jobs
-provider therefore reports every queue once after it starts, even without jobs.
+  it can take a job. If the provider cannot rule out a request for a job that
+  was sent before the pause, it returns an error.
 
 ## Rules
 
@@ -107,7 +115,10 @@ provider therefore reports every queue once after it starts, even without jobs.
   checked. Preventing this needs a database or a pause at every start.
 - **Never start more than `max` jobs.** Giving a machine to a queue has its own
   limit, so this also holds if there are too many machines, such as after a
-  restart with a lower `max`. Jobs that run already are left to finish.
+  restart with a lower `max`. Jobs that run already are left to finish. A
+  machine that reached the maximum lifetime may still run its job until it is
+  stopped or deleted, so it counts towards this limit until then. It no longer
+  covers a job of its queue.
 - **Never reuse a machine.** One that was given to a queue is only ever deleted,
   even if its runner did not start.
 - **Never leak a machine.** At startup and every 10 seconds, the pool lists the
@@ -119,18 +130,24 @@ provider therefore reports every queue once after it starts, even without jobs.
   if it reached the maximum lifetime. The lifetime is a hard limit and the only
   case in which a job is interrupted.
 - **Never start a job on an old machine.** An idle machine is replaced when it
-  is 4 hours old. A job that starts at once then has at least 8 hours. A job
-  that a waiting runner picks up later has less.
+  is 4 hours old. Preparing a runner can take a while, so the pool checks the
+  age again right before it starts the runner, and also that the machine has not
+  stopped. A job that starts at once then has at least 8 hours. A job that a
+  waiting runner picks up later has less.
 - **Never wait for a broken machine.** A new machine that is not ready after 10
   minutes is replaced.
 - **Never interrupt a job by restarting.** Before a machine starts a runner, it
   records locally which queue it was given to. After a restart, the pool checks
-  this over SSH. A machine with a queue is left to finish and covers one job of
-  that queue. One without is idle. Until the check succeeds, the machine counts
-  towards `max` but gets no job, because it may have a runner. For the first 10
-  minutes it also counts as a machine that may become idle, so that a restart
-  does not create spare ones. When onejob stops, it first waits for the calls in
-  progress, so that no start is cut in half.
+  this over SSH. A machine with a queue covers one job of that queue, and is
+  left to finish if its runner has a job. One without is idle. Until the check
+  succeeds, the machine counts towards `max` but gets no job, because it may
+  have a runner. For the first 10 minutes it also counts as a machine that may
+  become idle, so that a restart does not create spare ones. No queue gets a
+  machine until every running machine that was found has been checked once,
+  because the job of the queue may already run on one of them. A check that
+  hangs is given up after 1 minute and does not hold this up again. When onejob
+  stops, it first waits for the calls in progress, so that no start is cut in
+  half.
 - **Never trust an old answer.** A list of machines can be older than a creation
   or deletion that ended meanwhile. A machine that is missing from it is only
   forgotten if the list began at least 2 minutes after the machine was created.
@@ -151,8 +168,9 @@ A start that was sent before a restart can still be on its way. Checking a
 machine that has no queue therefore also claims it for the new process, so that
 the old start fails.
 
-Machines of a repository that is removed while onejob is down have no known
-demand. They are deleted when they power off or reach the maximum lifetime.
+If a repository is removed while onejob is down, its runners are treated like
+all others that are found. Those that wait for a job are removed, and those that
+have one finish it.
 
 ## GitHub Actions provider
 
@@ -208,6 +226,11 @@ provider.
 
 ## Open questions
 
+- A job with root access can change or remove the record of the queue on its
+  machine. After a restart, that machine would look idle and could get the
+  runner credential of another repository. The SSH provider must settle this.
+  Either the record is kept where a job cannot change it, or the repositories of
+  one pool must trust each other.
 - If all machines are taken, the capacity of every other queue is 0. The CI
   system may then not assign them jobs, and the pool cannot see that they wait.
   The queue that holds the machines can get the next one again. Reporting a

@@ -36,11 +36,11 @@ func (p *Pool) applyList(found []compute.Machine, began time.Time) {
 
 	listed := make(map[*machine]bool, len(found))
 	for _, f := range found {
+		if p.deleted[f.ID] {
+			continue
+		}
 		m := p.find(f)
 		if m == nil {
-			if p.deleted[f.ID] {
-				continue
-			}
 			m = &machine{Machine: f, phase: unknown, since: now}
 			m.setDefaultAge(now)
 			p.machines = append(p.machines, m)
@@ -49,12 +49,12 @@ func (p *Pool) applyList(found []compute.Machine, began time.Time) {
 		listed[m] = true
 
 		switch m.phase {
-		case creating, deleting:
-			// Create will report the first. Nothing can save the second.
+		case creating:
+			// Create will report it.
 		case lost:
 			m.Machine = f
 			p.discard(m, "its creation failed")
-		case booting, unknown, idle, starting, assigned:
+		case booting, unknown, idle, starting, assigned, deleting:
 			m.State = f.State
 			m.Address = f.Address
 		}
@@ -145,6 +145,9 @@ func (p *Pool) check(ctx context.Context, m *machine) {
 			p.log.Info("machine has a runner", "machine", m.Name, "queue", status.Queue)
 			m.phase = assigned
 			m.queue = status.Queue
+			// The machine does not know whether its runner was removed or ever
+			// started. Only RemoveRunner can tell.
+			m.doubtful = true
 		}
 	})
 }
@@ -163,6 +166,11 @@ func (p *Pool) newRunner(ctx context.Context, m *machine, q *queue) {
 			m.phase = idle
 			m.queue = ""
 			q.retryAt = p.pause()
+			return
+		}
+		// This took a while, and the machine was not looked at since.
+		if reason := p.unusable(m, time.Now()); reason != "" {
+			p.discard(m, reason)
 			return
 		}
 		p.startRunner(ctx, m, runner)
@@ -221,6 +229,12 @@ func (p *Pool) delete(ctx context.Context, m *machine) {
 		}
 		p.log.Info("deleted machine", "machine", m.Name)
 		p.deleted[m.ID] = true
+		if m.failed {
+			m.Machine = compute.Machine{Name: m.Name}
+			m.phase = lost
+			m.since = time.Now()
+			return
+		}
 		p.forget(m)
 	})
 }

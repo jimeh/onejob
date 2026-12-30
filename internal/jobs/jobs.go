@@ -13,9 +13,6 @@ import "context"
 // context is canceled, because the pool waits for them.
 type Provider interface {
 	// Run reports the demand of every queue to the pool until ctx is canceled.
-	// It reports each queue once after the start, even if its demand is 0,
-	// because the pool does not retire the runners of a queue that it knows
-	// nothing about.
 	Run(ctx context.Context, pool Pool) error
 
 	// NewRunner prepares a runner that takes exactly one job from the queue and
@@ -30,13 +27,14 @@ type Provider interface {
 
 	// RemoveRunner makes sure that a runner never takes a job from now on, so
 	// that its machine can be deleted. It returns false, and leaves the runner
-	// alone, if the runner has a job.
+	// alone, only if the runner has a job.
 	//
 	// This decides the race between a runner that takes a job and a pool that
 	// wants its machine back, so the CI system must have the last word. Either it
 	// refuses to remove a runner that has a job, or the provider first stops the
 	// runner from getting jobs and then checks that it has none. Checking first is
-	// not enough. A provider that cannot be sure returns false or an error.
+	// not enough. False is a definite answer: a provider that cannot be sure
+	// returns an error, and the pool asks again.
 	//
 	// A runner that no longer exists counts as removed. After an error the outcome
 	// is unknown, and the pool calls this again. The runner may have been created
