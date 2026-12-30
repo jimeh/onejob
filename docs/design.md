@@ -253,7 +253,8 @@ client of GitHub. It long-polls, so onejob needs no webhooks or public endpoint.
 - Each repository gets its own scale set, all with the same name. Workflows use
   that name in `runs-on`.
 - One GitHub App covers all repositories. Installing it on a repository enables
-  onejob for it.
+  onejob for it. The App needs read and write access to the administration of
+  the repository, and nothing else.
 - Demand is `TotalAssignedJobs` from the statistics of the scale set. Counting
   individual job messages is unreliable, because GitHub truncates them.
 - Scale sets are kept when onejob stops, unlike in the example of GitHub.
@@ -266,26 +267,122 @@ client of GitHub. It long-polls, so onejob needs no webhooks or public endpoint.
 - A runner has the name of its machine. To retire it, the provider looks it up
   by that name and asks GitHub to remove it. This also works after a restart.
 - A runner that was registered but never started is replaced when its machine
-  gets another one from the same queue.
+  gets another one from the same queue. GitHub refuses to register a name twice,
+  so the provider removes the old runner first.
+- GitHub allows one session per scale set. If onejob is killed, GitHub refuses a
+  new session until the old one expires, which takes up to about a minute. The
+  provider keeps trying.
 
-GitHub does not know that scale sets share machines. If one machine is free, it
-may assign a job to several repositories. The extra jobs wait, and GitHub
-requeues those that wait too long. Reporting the current capacity in each poll
-makes this less likely, but a poll can last about 50 seconds.
+### Capacity and waiting jobs
+
+Every poll reports the capacity of the scale set. GitHub assigns at most that
+many jobs to it, and does not show the others anywhere. With a capacity of 0, a
+queue that waits looks like one without jobs. The provider therefore reports at
+least 1, even if the pool has no machine for the queue. The pool then sees that
+the queue waits, but not how many jobs it has. The others appear when the
+capacity rises. That can take another 50 seconds, because the new capacity is
+only sent with the next poll.
+
+GitHub does not know that scale sets share machines, so it assigns jobs that
+have to wait for one. If no runner takes such a job within 5 minutes, GitHub
+cancels the assignment and assigns the job again. After the third assignment it
+stops doing so. The job then stays assigned, and starts as soon as there is a
+runner. `TotalAssignedJobs` counts it all the time, so waiting for a machine
+does not lose a job or its place in the line.
+
+### Removing a runner
+
+GitHub refuses to remove a runner from the moment it gives it a job. If GitHub
+removes it, the runner never gets one, although its process keeps running until
+the machine is deleted. A removed runner that starts later exits at once. Both
+answers are definite. All other answers, such as a timeout, are errors.
+
+A runner that finished its job no longer exists, so removing it succeeds. The
+provider only removes a runner that belongs to its own scale set, because the
+name is looked up in the whole repository.
+
+### Runner in a container
+
+The runner is a container of `ghcr.io/krystal/actions-runner`, and uses the
+Docker of the machine through its socket. Containers that a job starts are
+therefore next to the runner and not inside it:
+
+- `/home/runner`, `/opt/hostedtoolcache` and `/tmp` are the same directories on
+  the machine and in the container. Docker resolves the paths of a bind mount on
+  the machine, so a job could otherwise not mount its workspace or a temporary
+  directory.
+- The files of the runner are copied from the image to `/home/runner` on the
+  machine first. Container jobs mount some of them.
+- The container uses the network of the machine, so that a job reaches the
+  published ports of its containers on `localhost`.
+- The container gets the group that owns the Docker socket on the machine.
+
+The container ends after one job. Its exit status is 0 even if the job failed or
+the runner was removed, so it says nothing about the job.
 
 ## Krystal Cloud provider
 
 Uses [go-katapult](https://github.com/krystal/go-katapult).
 
-- Machines belong to a dedicated virtual machine group, which is how `List`
-  recognizes them.
-- Deleting a machine moves it to the trash, so `Delete` also purges that one
-  trash object. It never purges the whole trash. Purging a machine also releases
-  its IP addresses.
-- `List` includes machines of the group that are in the trash, as stopped, so
-  that a deletion that was interrupted by a restart is completed.
+- Machines belong to a dedicated virtual machine group. They also get an
+  annotation with the name of the installation, because the API can filter the
+  list of machines by annotation but not by group.
 - API tokens cannot be limited to a group, so onejob should have its own Krystal
   organization.
+- User data can have at most 102,400 characters. Everyone who can read the
+  machine through the API can read it.
+
+### Creating a machine
+
+The API answers a request with a build. The machine and its ID appear later,
+usually within a minute. `Create` waits for that, but not for the boot. The
+machine appears in the list under its name at the same time, so a request whose
+answer was lost can be found there. The name is also the host name, which must
+be unique in the organization. The API rejects a second machine of that name.
+
+A machine that is still being built has the state `stopped`, like one that
+powered itself off. Reporting that would make the pool delete it. The provider
+reports it as pending until its build is complete. It does not know the build of
+a machine that an earlier process created, and reports such a machine as pending
+until it is 5 minutes old.
+
+### Listing machines
+
+The list has no state, so each machine needs one more request. The API allows
+200 requests per minute. With a list every 10 seconds, this is enough for about
+25 machines.
+
+### Deleting a machine
+
+Deleting a machine stops it and moves it to the trash, so `Delete` also purges
+that one trash object. It never purges the whole trash. Purging also deletes the
+disk and releases the IP addresses.
+
+The API accepts a purge while the machine is still stopping, but the task then
+fails and the machine stays in the trash. `Delete` therefore waits for the
+result, and repeats the purge until it succeeds. Krystal empties the trash
+itself after 3 days.
+
+`List` includes machines in the trash as stopped, so that a deletion that was
+interrupted by a restart is completed. The API shows neither the name nor the
+group of a machine in the trash. The list of disks still has its host name,
+which shows whether onejob created it.
+
+### Network
+
+onejob reaches the machines on their public addresses. A security group on the
+virtual machine group protects them. It has one rule for incoming traffic, which
+allows SSH from the machine that runs onejob, and it allows all outgoing
+traffic. If onejob runs on a Krystal machine, the rule names that machine
+instead of an address, and covers both IPv4 and IPv6.
+
+The group covers a new machine from its first boot, and blocks other runner
+machines too. Only IPv6 ping gets through. Changes to a group take up to about
+half a minute to apply.
+
+A machine without any security group is open to the internet. The provider
+therefore checks at startup that the virtual machine group has one, and returns
+an error if not. It does not check the rules.
 
 ## Adding a provider
 
@@ -318,17 +415,10 @@ provider.
 
 ## Open questions
 
-- If all machines are taken, the capacity of every other queue is 0. The CI
-  system may then not assign them jobs, and the pool cannot see that they wait.
-  The queue that holds the machines can get the next one again. Reporting a
-  capacity of at least 1 would fix this, but then more jobs wait at GitHub,
-  which leads to the next question.
-- What does GitHub do with a job after it was requeued three times? To be tested
-  with two repositories and `max` set to 1.
-- Can a machine in the trash of Krystal still be recognized as one of the group?
-  If not, `Delete` and `List` need another way to complete a deletion that was
-  interrupted by a restart.
-- How long does it take from creating a machine until its runner takes a job?
-- Should the disk template already contain Docker and the image of the runner?
-  The setup would then take less time, but the template must be kept up to date.
-  GitHub stops giving jobs to runners more than 63 days behind a new version.
+- The pool gives up on each call after 1 minute. Creating a machine at Krystal
+  can take almost that long. Should `Create` get a longer limit?
+- Should the disk template already contain Docker and the image of the runner? A
+  new machine is ready for a runner after about 3 minutes, and a template would
+  save about 45 seconds. It can only be made in the web console of Krystal, and
+  must be kept up to date. GitHub stops giving jobs to runners more than 63 days
+  behind a new version.
