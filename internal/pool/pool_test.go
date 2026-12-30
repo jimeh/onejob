@@ -3,6 +3,7 @@ package pool
 import (
 	"cmp"
 	"context"
+	"fmt"
 	"math/rand/v2"
 	"slices"
 	"strings"
@@ -253,7 +254,6 @@ func TestLine(t *testing.T) {
 	t.Run("one queue cannot get runners", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			w := newWorld(t, Config{Max: 1})
-			w.add("idle", nil)
 			w.setBefore("NewRunner", func(_ context.Context, c call) error {
 				if c.queue == "bad" {
 					return errFake
@@ -261,6 +261,7 @@ func TestLine(t *testing.T) {
 				return nil
 			})
 			p := w.start("bad", 1)
+			pass(bootTime)
 			for range 30 {
 				pass(time.Second)
 				p.SetDemand("other", 0) // An unrelated wake must not repeat the call.
@@ -269,7 +270,7 @@ func TestLine(t *testing.T) {
 			p.SetDemand("good", 1)
 			pass(10 * time.Second)
 			w.want("the machine is still usable", "good")
-			w.wantCalls("the machine is still usable", "Create", 0)
+			w.wantCalls("the machine is still usable", "Create", 1)
 		})
 	})
 }
@@ -286,30 +287,43 @@ func TestRestart(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			w := newWorld(t, Config{Min: 1, Max: 6})
 			w.setBefore("Check", unreachable)
-			w.add("idle", nil)
+			w.add("unused", nil)
 			w.add("stopped", func(v *vm) { withRunner("a", false)(v); v.State = compute.StateStopped })
 			w.add("busy", withRunner("a", true))
 			w.add("waiting", withRunner("a", false))
 			w.add("unreachable", withRunner("a", true))
 			w.add("booting", func(v *vm) { v.readyAt = time.Now().Add(5 * time.Minute) })
 			p := w.start()
+			wantDeleted := func(when string, want ...string) {
+				t.Helper()
+				got := w.namesOf("Delete")
+				slices.Sort(got)
+				slices.Sort(want)
+				if !slices.Equal(got, want) {
+					t.Errorf("%s: deleted %q, want %q", when, got, want)
+				}
+			}
 
 			for range 100 {
 				pass(time.Second)
 				p.SetDemand("other", 0)
 			}
-			w.want("the one that waited is gone", "-", "-", "a", "a")
-			w.wantCalls("before a reports", "Create", 0)
+			w.want("a new one is idle, and one still boots", "-", "-", "a", "a")
+			wantDeleted("before the last one booted", "stopped", "unused", "waiting")
+			w.wantCalls("before a reports", "Create", 1)
 			w.wantCalls("each runner that was found is asked once", "RemoveRunner", 2)
-			// Three are answered at once, and two are asked again every 10 seconds.
-			w.wantCalls("in 100 seconds", "Check", 3+2*11)
+			// Three are answered at once, as is the new one. Two are asked again every
+			// 10 seconds.
+			w.wantCalls("in 100 seconds", "Check", 4+2*11)
 
 			p.SetDemand("a", 1)
 			pass(2 * time.Minute)
 			w.wantCalls("the job has a machine", "Start", 0)
 			w.wantCalls("the job has a machine", "RemoveRunner", 2)
 			pass(5 * time.Minute)
-			w.want("the last one booted, and one idle is enough", "-", "a", "a")
+			w.want("the last one booted", "-", "a", "a")
+			wantDeleted("the last one booted", "stopped", "unused", "waiting", "booting")
+			w.wantCalls("the last one booted", "Create", 1)
 		})
 	})
 
@@ -327,20 +341,20 @@ func TestRestart(t *testing.T) {
 		})
 	})
 
-	t.Run("a slot is needed, but only an unreachable machine exists", func(t *testing.T) {
+	t.Run("an unreachable machine does not count as one to come", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			w := newWorld(t, Config{Max: 2})
 			w.setBefore("Check", unreachable)
 			w.add("unreachable", withRunner("b", true))
 			w.start("a", 1)
-			pass(9 * time.Minute)
-			w.wantCalls("it may turn out to be idle", "Create", 0)
-			pass(2 * time.Minute)
-			w.want("later", "a", "b")
+			pass(0)
+			w.wantCalls("after the first check", "Create", 1)
+			pass(time.Minute)
+			w.want("after a minute", "a", "b")
 		})
 	})
 
-	t.Run("lower maximum, two idle", func(t *testing.T) {
+	t.Run("lower maximum, two unused", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			w := newWorld(t, Config{Max: 1})
 			w.add("one", nil)
@@ -348,21 +362,98 @@ func TestRestart(t *testing.T) {
 			w.start("a", 2)
 			pass(time.Minute)
 			w.want("after a minute", "a")
+			w.wantCalls("after a minute", "Create", 1)
 			w.wantCalls("after a minute", "NewRunner", 1)
 		})
 	})
 
-	t.Run("lower maximum, one busy", func(t *testing.T) {
+	t.Run("lower maximum, three busy", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
-			w := newWorld(t, Config{Max: 1})
-			w.add("busy", withRunner("a", true))
-			w.add("idle", nil)
-			w.start("a", 1, "b", 1)
+			w := newWorld(t, Config{Max: 2})
+			for _, queue := range []string{"a", "b", "c"} {
+				w.add("busy-"+queue, withRunner(queue, true))
+			}
+			w.add("unused", nil)
+			p := w.start("a", 1, "b", 1, "c", 1, "d", 1)
+			full := func(when string, queues ...string) {
+				t.Helper()
+				pass(time.Minute)
+				w.want(when, queues...)
+				w.wantCalls(when, "Create", 0)
+				w.wantCalls(when, "NewRunner", 0)
+			}
+			finish := func(queue string) {
+				w.finish(w.named("busy-" + queue))
+				p.SetDemand(queue, 0)
+			}
+			full("above the maximum", "a", "b", "c")
+			finish("a")
+			full("at the maximum", "b", "c")
+			finish("b")
 			pass(time.Minute)
-			w.want("after a minute", "a")
-			w.wantCalls("after a minute", "NewRunner", 0)
+			w.want("below the maximum", "c", "d")
 		})
 	})
+}
+
+// A machine that an earlier process created may have run a job, whatever it says
+// about itself. It must never get a runner.
+func TestFoundMachineIsNotReused(t *testing.T) {
+	for name, tt := range map[string]struct {
+		change func(*vm)
+		later  bool     // it is ready after 5 minutes
+		asked  []string // the queues that are asked for its runner
+	}{
+		"never given to a queue": {},
+		"ready later": {later: true, change: func(v *vm) {
+			v.readyAt = time.Now().Add(5 * time.Minute)
+		}},
+		"job removed the record": {change: func(v *vm) {
+			withRunner("a", true)(v)
+			v.queue = ""
+		}},
+		"job removed the record, ready later": {later: true, change: func(v *vm) {
+			withRunner("a", true)(v)
+			v.queue = ""
+			v.readyAt = time.Now().Add(5 * time.Minute)
+		}},
+		"job forged the queue that waits": {asked: []string{"b"}, change: func(v *vm) {
+			withRunner("a", true)(v)
+			v.queue, v.forged = "b", true
+		}},
+	} {
+		for _, limit := range []int{1, 2} {
+			t.Run(fmt.Sprintf("%s, max %d", name, limit), func(t *testing.T) {
+				synctest.Test(t, func(t *testing.T) {
+					w := newWorld(t, Config{Max: limit})
+					w.add("found", tt.change)
+					w.start("b", 1)
+					pass(4 * time.Minute)
+					if tt.later {
+						w.wantCalls("while it is not ready", "Delete", 0)
+						w.wantCalls("while it is not ready", "Start", limit-1)
+						pass(2 * time.Minute)
+					}
+					w.want("the job has a new machine", "b")
+					if got := w.namesOf("Delete"); !slices.Equal(got, []string{"found"}) {
+						t.Errorf("deleted %q, want only the machine that was found", got)
+					}
+					if got := w.queuesOf("RemoveRunner"); !slices.Equal(got, tt.asked) {
+						t.Errorf("asked %q for its runner, want %q", got, tt.asked)
+					}
+					created := w.namesOf("Create")
+					if len(created) != 1 {
+						t.Errorf("created %q, want one machine", created)
+					}
+					for _, op := range []string{"NewRunner", "Start"} {
+						if got := w.namesOf(op); !slices.Equal(got, created) {
+							t.Errorf("%s for %q, want only the new machine %q", op, got, created)
+						}
+					}
+				})
+			})
+		}
+	}
 }
 
 // TestRestartAsksRunners stops a pool while a runner is, or may be, removed. The
@@ -461,14 +552,14 @@ func TestRestartAsksRunners(t *testing.T) {
 	})
 }
 
-// An idle machine must not go to a queue whose job may already run on a machine
-// that was not checked yet.
-func TestAssignWaitsForChecks(t *testing.T) {
-	for _, slow := range []string{"busy", "idle"} {
+// No queue may get a machine, and none may be created for it, while its job may
+// already run on a machine that was not checked yet.
+func TestWaitsForChecks(t *testing.T) {
+	for _, slow := range []string{"busy", "unused"} {
 		t.Run(slow+" machine answers last", func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
-				w := newWorld(t, Config{Max: 2})
-				w.add("idle", nil)
+				w := newWorld(t, Config{Max: 3})
+				w.add("unused", nil)
 				w.add("busy", withRunner("a", true))
 				w.setBefore("Check", func(_ context.Context, c call) error {
 					if c.name == slow {
@@ -478,6 +569,7 @@ func TestAssignWaitsForChecks(t *testing.T) {
 				})
 				w.start("a", 1)
 				pass(5 * time.Minute)
+				w.wantCalls("the job runs already", "Create", 0)
 				w.wantCalls("the job runs already", "Start", 0)
 				w.want("the job runs already", "a")
 			})
@@ -488,20 +580,58 @@ func TestAssignWaitsForChecks(t *testing.T) {
 		<-ctx.Done()
 		return ctx.Err()
 	}
+	unreachable := func(ctx context.Context, c call) error {
+		if c.name == "unreachable" {
+			return hang(ctx)
+		}
+		return nil
+	}
 
 	t.Run("no answer", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			w := newWorld(t, Config{Max: 2})
-			w.add("idle", nil)
 			w.add("unreachable", withRunner("b", true))
-			w.setBefore("Check", func(ctx context.Context, c call) error {
-				if c.name == "unreachable" {
-					return hang(ctx)
-				}
-				return nil
-			})
+			w.setBefore("Check", unreachable)
 			w.start("a", 1)
 			pass(time.Minute - time.Second)
+			w.wantCalls("before the call times out", "Create", 0)
+			pass(time.Second)
+			w.wantCalls("after it", "Create", 1)
+			pass(time.Minute)
+			w.want("later checks hold nothing up", "a", "b")
+		})
+	})
+
+	// The provider lists a machine only once the pool has an idle one.
+	t.Run("idle machine, busy one answers late", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			w := newWorld(t, Config{Min: 1, Max: 2})
+			p := w.start()
+			pass(time.Minute)
+			w.setBefore("Check", func(context.Context, call) error {
+				time.Sleep(30 * time.Second)
+				return nil
+			})
+			w.add("busy", withRunner("a", true))
+			pass(15 * time.Second)
+			w.wantCalls("the new machine and the busy one", "Check", 2)
+			p.SetDemand("a", 1)
+			pass(5 * time.Minute)
+			w.wantCalls("the job runs already", "Start", 0)
+			w.want("the job runs already", "a", "-")
+		})
+	})
+
+	t.Run("idle machine, no answer", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			w := newWorld(t, Config{Min: 1, Max: 2})
+			w.setBefore("Check", unreachable)
+			p := w.start()
+			pass(time.Minute)
+			w.add("unreachable", withRunner("b", true))
+			pass(15 * time.Second) // The check began after 10.
+			p.SetDemand("a", 1)
+			pass(54 * time.Second)
 			w.wantCalls("before the call times out", "Start", 0)
 			pass(time.Second)
 			w.wantCalls("after it", "Start", 1)
@@ -667,10 +797,11 @@ func TestStartFails(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				w := newWorld(t, Config{Max: 1})
-				first := w.add("first", nil)
 				set(w, fail)
 				w.setBefore("RemoveRunner", fail)
 				w.start("a", 1)
+				pass(bootTime)
+				first := w.lastCall("Start").name
 				pass(35 * time.Second)
 				set(w, nil)
 				w.wantCalls("asked every interval", "RemoveRunner", 3)
@@ -679,7 +810,7 @@ func TestStartFails(t *testing.T) {
 				pass(time.Minute)
 				w.want("on another machine", "a")
 				w.wantCalls("on another machine", "Start", 2)
-				if w.named(first.Name) != nil {
+				if w.named(first) != nil {
 					t.Error("the first machine still exists")
 				}
 			})
@@ -695,15 +826,16 @@ func TestStartFails(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
-				w := newWorld(t, Config{Max: 1})
-				first := w.add("first", func(v *vm) { v.CreatedAt = time.Now().Add(-tt.age) })
+				w := newWorld(t, Config{Min: 1, Max: 1})
 				h, release := hold()
 				w.setBefore("NewRunner", h)
-				w.start("a", 1)
+				p := w.start()
+				pass(tt.age)
+				p.SetDemand("a", 1)
 				pass(5 * time.Second)
 				w.wantCalls("in progress", "NewRunner", 1)
 				if tt.stops {
-					w.finish(first)
+					w.finish(w.named(w.lastCall("NewRunner").name))
 				}
 				pass(20 * time.Second)
 				release()
@@ -720,10 +852,9 @@ func TestStartFails(t *testing.T) {
 	t.Run("runner has a job", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			w := newWorld(t, Config{Max: 1})
-			w.add("first", nil)
 			w.setAfter("Start", fail)
 			w.start("a", 1)
-			pass(5 * time.Second)
+			pass(bootTime + 5*time.Second)
 			w.takeJob("a")
 			pass(time.Hour)
 			w.want("it is kept", "a")
@@ -755,9 +886,8 @@ func TestList(t *testing.T) {
 	t.Run("began before Delete returned", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			w := newWorld(t, Config{Max: 1})
-			w.add("idle", nil)
 			p := w.start("a", 1)
-			pass(5 * time.Second)
+			pass(bootTime + 5*time.Second)
 			w.finish(w.takeJob("a"))
 			p.SetDemand("a", 0)
 			deletion, releaseDelete := hold()
@@ -777,7 +907,7 @@ func TestList(t *testing.T) {
 	t.Run("fails", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			w := newWorld(t, Config{Max: 1})
-			w.add("idle", nil)
+			w.add("busy", withRunner("a", true))
 			w.setBefore("List", fail)
 			p := w.start("a", 1)
 			pass(time.Minute)
@@ -789,6 +919,7 @@ func TestList(t *testing.T) {
 			w.setBefore("List", nil)
 			pass(10 * time.Second)
 			w.want("after it", "a")
+			w.wantCalls("after it", "Create", 0)
 			w.setBefore("List", fail)
 			pass(5 * time.Minute)
 			if got := p.Capacity("b"); got != 0 {
@@ -811,21 +942,44 @@ func TestList(t *testing.T) {
 
 	t.Run("machine disappears while its runner is started", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
-			w := newWorld(t, Config{Max: 1})
-			w.add("idle", nil)
+			w := newWorld(t, Config{Max: 1, CreateGrace: 5 * time.Second})
 			h, release := hold()
 			w.setBefore("Start", h)
 			w.start("a", 1)
-			pass(5 * time.Second)
-			w.setHidden("idle", true)
+			pass(bootTime + 5*time.Second)
+			name := w.lastCall("Start").name
+			w.setHidden(name, true)
 			pass(10 * time.Second)
-			w.setHidden("idle", false)
+			w.setHidden(name, false)
 			pass(10 * time.Second)
 			release()
 			pass(time.Minute)
 			w.want("it was not forgotten", "a")
 			w.wantCalls("it was not forgotten", "Start", 1)
-			w.wantCalls("it was not forgotten", "Create", 0)
+			w.wantCalls("it was not forgotten", "Create", 1)
+		})
+	})
+
+	t.Run("does not have a busy machine for a while", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			w := newWorld(t, Config{Min: 1, Max: 1})
+			p := w.start()
+			pass(time.Minute)
+			w.setBefore("Check", func(context.Context, call) error {
+				time.Sleep(10 * time.Second)
+				return nil
+			})
+			w.add("busy", withRunner("b", true))
+			pass(15 * time.Second)
+			p.SetDemand("a", 1)
+			p.SetDemand("b", 1)
+			pass(time.Minute)
+			w.wantCalls("while the job runs", "NewRunner", 0)
+			w.want("while the job runs", "b")
+			w.finish(w.named("busy"))
+			p.SetDemand("b", 0)
+			pass(time.Minute)
+			w.want("after the job", "a")
 		})
 	})
 }
@@ -872,9 +1026,8 @@ func TestAge(t *testing.T) {
 	t.Run("maximum idle time", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			w := newWorld(t, Config{Min: 1, Max: 1})
-			w.add("idle", nil) // An hour old.
 			w.start()
-			pass(3*time.Hour - time.Second)
+			pass(4*time.Hour - time.Second)
 			w.wantCalls("just before", "Delete", 0)
 			pass(time.Minute)
 			w.wantCalls("after it", "Delete", 1)
@@ -910,70 +1063,19 @@ func TestAge(t *testing.T) {
 	})
 }
 
-// A job on a machine that is too old goes on until the machine is deleted. It
-// counts as a job all that time, but not as the one that its queue waits for.
-func TestOverdue(t *testing.T) {
-	const limit = 12 * time.Hour
-	for name, tt := range map[string]struct {
-		max     int
-		age     time.Duration // of the first machine
-		job     bool          // it has a job, and not just a runner
-		stopped bool          // it powers off, but still cannot be deleted
-		starts  int
-	}{
-		"checked before the limit": {max: 1, age: limit - time.Minute, job: true, starts: 0},
-		"found after the limit":    {max: 1, age: limit, job: true, starts: 0},
-		"another slot is free":     {max: 2, age: limit - time.Minute, job: true, starts: 1},
-		"stopped":                  {max: 1, age: limit - time.Minute, job: true, stopped: true, starts: 1},
-		"found and stopped":        {max: 1, age: limit, job: true, stopped: true, starts: 1},
-		"runner was removed":       {max: 1, age: time.Hour, job: false, starts: 1},
-	} {
-		t.Run(name, func(t *testing.T) {
-			synctest.Test(t, func(t *testing.T) {
-				w := newWorld(t, Config{Max: tt.max})
-				w.setBefore("Delete", fail)
-				old := w.add("old", func(v *vm) {
-					withRunner("a", tt.job)(v)
-					v.CreatedAt = time.Now().Add(-tt.age)
-				})
-				// Becomes idle once the first one is being deleted. With a maximum of
-				// 1, the two only exist because it was higher before the restart.
-				w.add("second", func(v *vm) { v.readyAt = time.Now().Add(5 * time.Minute) })
-				p := w.start("a", 1)
-				pass(2 * time.Minute)
-				if w.count("Delete") == 0 {
-					t.Error("the first machine is not being deleted")
-				}
-				if tt.stopped {
-					w.finish(old)
-				}
-				pass(4 * time.Minute)
-				w.wantCalls("while it cannot be deleted", "Start", tt.starts)
-				if got := p.Capacity("a"); got != tt.starts {
-					t.Errorf("capacity = %d, want %d", got, tt.starts)
-				}
-
-				w.setBefore("Delete", nil)
-				pass(2 * time.Minute)
-				w.want("after it was deleted", "a")
-				w.wantCalls("after it was deleted", "Start", 1)
-			})
-		})
-	}
-}
-
 // Neither the CI system nor a shutdown may wait for a call that hangs, or cut it
 // in half.
 func TestCallsInProgress(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		w := newWorld(t, Config{Max: 3})
-		w.add("idle", nil)
 		h, release := hold()
-		w.setBefore("Create", h)
 		w.setBefore("Start", h)
-		p := w.start("a", 1, "b", 1)
-		pass(5 * time.Second)
-		w.wantCalls("in progress", "Create", 1)
+		p := w.start("a", 1)
+		pass(bootTime - 5*time.Second)
+		w.setBefore("Create", h)
+		p.SetDemand("b", 1)
+		pass(10 * time.Second)
+		w.wantCalls("one returned, one in progress", "Create", 2)
 		w.wantCalls("in progress", "Start", 1)
 
 		p.SetDemand("a", 1) // Would hang if a call held the lock.

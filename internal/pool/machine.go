@@ -22,17 +22,18 @@ const (
 	// booting is a machine that this process created and that was never ready.
 	// It has no runner.
 	booting phase = "booting"
-	// unknown is a machine that List found. It may have a runner.
+	// unknown is a machine that List found. It may have a runner, and never
+	// becomes idle.
 	unknown phase = "unknown"
-	// idle is a machine that is ready and was never given to a queue.
+	// idle is a machine that this process created, that is ready, and that was
+	// never given to a queue.
 	idle phase = "idle"
 	// starting is a machine that is being given to a queue.
 	starting phase = "starting"
 	// assigned is a machine that was given to a queue. It never gets another
 	// runner, even if the first one did not start.
 	assigned phase = "assigned"
-	// deleting is a machine that only remains to be deleted. If it reached the
-	// maximum lifetime, it may still run a job.
+	// deleting is a machine that only remains to be deleted.
 	deleting phase = "deleting"
 )
 
@@ -42,18 +43,15 @@ type machine struct {
 	compute.Machine
 
 	phase phase
-	// created is true if this process created the machine.
-	created bool
-	// since is when Create ended, when List found a machine that this process did
-	// not create, or when a failed machine was deleted.
+	// since is when Create ended, or when a failed machine was deleted. It is
+	// zero if this process did not create the machine.
 	since time.Time
 
 	// queue is the queue of a machine that is starting or assigned.
 	queue string
 	// doubtful is set while it is not known whether the runner can still take a
 	// job, because Start or RemoveRunner failed, or because an earlier process
-	// started the runner. On a machine that is deleting, it means that the runner
-	// may still have a job.
+	// started the runner.
 	doubtful bool
 	// failed is set if Create failed but made the machine anyway, or if the
 	// machine stopped before it was ever ready.
@@ -89,15 +87,10 @@ func (p *Pool) count(phases ...phase) int {
 	return n
 }
 
-// taken returns the number of machines that have a runner or may have one.
+// taken returns the number of machines that have a runner or may have one,
+// without those that are being deleted.
 func (p *Pool) taken() int {
-	n := p.count(starting, assigned, unknown)
-	for _, m := range p.machines {
-		if m.phase == deleting && m.doubtful && m.State != compute.StateStopped {
-			n++
-		}
-	}
-	return n
+	return p.count(starting, assigned, unknown)
 }
 
 // covered returns how many jobs of the queue have a machine.

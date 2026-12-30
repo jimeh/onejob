@@ -21,8 +21,10 @@ func (p *Pool) step(ctx context.Context, now time.Time) {
 		p.track(q, now)
 	}
 	p.retire(ctx, now)
-	p.assign(ctx, now)
-	p.resize(ctx, now)
+	if !p.recovering() {
+		p.assign(ctx, now)
+		p.resize(ctx, now)
+	}
 
 	for _, m := range p.machines {
 		if !m.due(now) {
@@ -47,8 +49,6 @@ func (p *Pool) expire(now time.Time) {
 			continue
 		}
 		if reason := p.unusable(m, now); reason != "" {
-			// Unless the machine is stopped, its job goes on until it is deleted.
-			m.doubtful = m.phase == assigned || m.phase == unknown
 			m.failed = m.phase == booting && m.State == compute.StateStopped
 			p.discard(m, reason)
 		}
@@ -130,18 +130,19 @@ func (p *Pool) retire(ctx context.Context, now time.Time) {
 	}
 }
 
+// recovering reports whether a machine that List found was not checked yet. It
+// may already run the job that a queue seems to wait for. The first check settles
+// that, or sets retryAt if it could not tell.
+func (p *Pool) recovering() bool {
+	return slices.ContainsFunc(p.machines, func(m *machine) bool {
+		return m.phase == unknown && m.canCheck() && m.retryAt.IsZero()
+	})
+}
+
 // assign gives idle machines to the queues that have waited longest.
 func (p *Pool) assign(ctx context.Context, now time.Time) {
-	for _, m := range p.machines {
-		// This machine may already run the job that a queue seems to wait for. The
-		// first check settles that, or sets retryAt if it could not tell.
-		if m.phase == unknown && m.canCheck() && m.retryAt.IsZero() {
-			return
-		}
-	}
-
-	// More machines than the maximum can exist after a restart with a lower one.
-	// The limit here keeps the number of jobs below it even then.
+	// Idle machines are only created below the maximum. The limit here matters if
+	// the provider does not list a machine for a while, and it shows up again.
 	for p.taken() < p.cfg.Max {
 		q, m := p.nextQueue(now), p.oldestIdle()
 		if q == nil || m == nil {
@@ -203,11 +204,9 @@ func (p *Pool) resize(ctx context.Context, now time.Time) {
 	// not repeated until the maximum is reached.
 	coming := p.count(idle, booting, creating, lost)
 	for _, m := range p.machines {
-		// Many machines turn out to be idle after a restart, and a failed one will
-		// be lost once it is deleted. One that cannot be reached or deleted for long
-		// must not hold up a job.
-		if (m.phase == unknown || m.phase == deleting && m.failed) &&
-			now.Sub(m.since) < p.cfg.ReadyTimeout {
+		// A failed machine will be lost once it is deleted. One that cannot be
+		// deleted for long must not hold up a job.
+		if m.phase == deleting && m.failed && now.Sub(m.since) < p.cfg.ReadyTimeout {
 			coming++
 		}
 	}

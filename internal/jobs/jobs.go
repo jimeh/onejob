@@ -20,9 +20,8 @@ type Provider interface {
 	// as short-lived as possible.
 	//
 	// The runner gets the name of its machine. A runner of that name that never
-	// started is replaced. It exists if an earlier call failed, or if onejob
-	// stopped before it could start the runner. Errors must not contain the
-	// script.
+	// started is replaced. It exists if an earlier call failed. Errors must not
+	// contain the script.
 	NewRunner(ctx context.Context, queue, name string) (Runner, error)
 
 	// RemoveRunner makes sure that a runner never takes a job from now on, so
@@ -39,6 +38,10 @@ type Provider interface {
 	// A runner that no longer exists counts as removed. After an error the outcome
 	// is unknown, and the pool calls this again. The runner may have been created
 	// before a restart, so queue and name must be enough to find it.
+	//
+	// After a restart, the queue comes from the machine, where a job with root
+	// access could have changed it. The provider must not trust it, and returns an
+	// error if it does not serve a queue of that name.
 	RemoveRunner(ctx context.Context, queue, name string) (bool, error)
 }
 

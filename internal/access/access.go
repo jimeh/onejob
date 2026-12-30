@@ -20,7 +20,8 @@ type Provider interface {
 	// process: a Start that an earlier onejob process sent, and that has not
 	// recorded its queue yet, must fail from then on. One way is a token per
 	// process that Check writes and Start compares, under one lock on the
-	// machine.
+	// machine. The pool deletes a machine without a queue that an earlier process
+	// created, so a job that such a late Start runs would be interrupted.
 	Check(ctx context.Context, m compute.Machine) (Status, error)
 
 	// Start gives the machine to the queue and starts the runner, detached from
@@ -41,7 +42,8 @@ type Status struct {
 	// Ready is false while onejob cannot use the machine. Nothing else is known
 	// then, and the machine may have a runner.
 	Ready bool
-	// Queue is the queue that the machine was given to. It is empty if the
-	// machine was never given to one.
+	// Queue is the queue that is recorded on the machine. It is empty if there is
+	// no record. A job with root access can change or remove the record, so a
+	// machine without one may still have run a job.
 	Queue string
 }

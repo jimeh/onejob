@@ -41,7 +41,7 @@ func (p *Pool) applyList(found []compute.Machine, began time.Time) {
 		}
 		m := p.find(f)
 		if m == nil {
-			m = &machine{Machine: f, phase: unknown, since: now}
+			m = &machine{Machine: f, phase: unknown}
 			m.setDefaultAge(now)
 			p.machines = append(p.machines, m)
 			p.log.Info("found machine", "machine", m.Name, "state", m.State)
@@ -49,13 +49,13 @@ func (p *Pool) applyList(found []compute.Machine, began time.Time) {
 		listed[m] = true
 
 		switch m.phase {
-		case creating:
-			// Create will report it.
+		case creating, deleting:
+			// Create or Delete will report it.
 		case lost:
 			m.Machine = f
 			m.failed = true
 			p.discard(m, "its creation failed")
-		case booting, unknown, idle, starting, assigned, deleting:
+		case booting, unknown, idle, starting, assigned:
 			m.State = f.State
 			m.Address = f.Address
 		}
@@ -69,7 +69,7 @@ func (p *Pool) applyList(found []compute.Machine, began time.Time) {
 			// Forgetting it now and finding it again could give it a second runner
 			// while the first one is still being started.
 			return false
-		case m.created && began.Before(m.since.Add(p.cfg.CreateGrace)):
+		case began.Before(m.since.Add(p.cfg.CreateGrace)):
 			// A new machine may not be visible yet, and must keep its slot.
 			return false
 		}
@@ -101,7 +101,7 @@ func (m *machine) setDefaultAge(now time.Time) {
 
 func (p *Pool) create(ctx context.Context) {
 	name := "onejob-" + strings.ToLower(rand.Text()[:12])
-	m := &machine{Machine: compute.Machine{Name: name}, phase: creating, created: true}
+	m := &machine{Machine: compute.Machine{Name: name}, phase: creating}
 	p.machines = append(p.machines, m)
 
 	var got compute.Machine
@@ -139,6 +139,10 @@ func (p *Pool) check(ctx context.Context, m *machine) {
 			m.retryAt = p.pause()
 		case !status.Ready:
 			m.retryAt = p.pause()
+		case status.Queue == "" && m.phase == unknown:
+			// A job with root access can remove the record of its queue, so this
+			// machine may have run one.
+			p.discard(m, "found without a queue")
 		case status.Queue == "":
 			p.log.Info("machine is idle", "machine", m.Name)
 			m.phase = idle

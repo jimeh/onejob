@@ -89,7 +89,7 @@ The same question settles a start that failed, because the runner may run
 anyway.
 
 The pool also asks it once for every runner that it finds after a restart, even
-if it does not know the demand of the queue yet. The machine only knows its
+if it does not know the demand of the queue yet. The machine only records its
 queue. It does not know whether the previous process removed its runner, or
 whether the runner ever started. Relying on such a runner could leave a job
 waiting until the machine reaches the maximum lifetime. A runner that has a job
@@ -108,19 +108,28 @@ How a provider can answer depends on the CI system:
 
 - **Never more than `max` machines.** Only the pool creates and deletes
   machines, and it makes those decisions one at a time. Machines count until
-  they are deleted, including those that are still being built. There is one
+  they are deleted, including those that are still being built. After a restart
+  with a lower `max` there can be more. Jobs that run already are left to
+  finish, and nothing is created until there is room. There is one other
   exception. If onejob is killed while it creates a machine, that machine may
   appear only after the next process has looked. Then there can be one too many
-  for a short time for each such call. An unused one is deleted once it was
-  checked. Preventing this needs a database or a pause at every start.
-- **Never start more than `max` jobs.** Giving a machine to a queue has its own
-  limit, so this also holds if there are too many machines, such as after a
-  restart with a lower `max`. Jobs that run already are left to finish. A
-  machine that reached the maximum lifetime may still run its job until it is
-  stopped or deleted, so it counts towards this limit until then. It no longer
-  covers a job of its queue.
+  for a short time for each such call. It is deleted once it was checked.
+  Preventing this needs a database or a pause at every start.
+- **Never start more than `max` jobs.** This follows from the limit on machines,
+  because the pool only uses machines that it created below `max`. It also gives
+  no machine to a queue while `max` others have a runner or may have one. This
+  matters if the compute provider does not list a machine for a while.
 - **Never reuse a machine.** One that was given to a queue is only ever deleted,
   even if its runner did not start.
+- **Never use a machine of an earlier process.** The pool gives a machine to a
+  queue only if the running process created it. A job with root access can
+  change or remove the record of the queue on its machine. Without this rule,
+  that machine could get the runner credential of another repository. A machine
+  that the pool finds without a queue is therefore deleted once it is ready. A
+  job that removes the record only loses its own machine. One that records
+  another queue gains nothing: that queue has no runner of this name, so the
+  machine is deleted. The cost is that idle and booting machines are replaced
+  after a restart. It is small, because `min` is 0 by default.
 - **Never leak a machine.** At startup and every 10 seconds, the pool lists the
   machines of the compute provider. It deletes those that are stopped, and those
   older than the maximum lifetime of 12 hours. A failed deletion is repeated
@@ -128,7 +137,8 @@ How a provider can answer depends on the CI system:
 - **Never delete a machine that may have a job.** The pool deletes a machine
   that was given to a queue only if it is stopped, if its runner was removed, or
   if it reached the maximum lifetime. The lifetime is a hard limit and the only
-  case in which a job is interrupted.
+  case in which a job is interrupted, unless the job changed the record of its
+  queue.
 - **Never start a job on an old machine.** An idle machine is replaced when it
   is 4 hours old. Preparing a runner can take a while, so the pool checks the
   age again right before it starts the runner, and also that the machine has not
@@ -139,15 +149,13 @@ How a provider can answer depends on the CI system:
 - **Never interrupt a job by restarting.** Before a machine starts a runner, it
   records locally which queue it was given to. After a restart, the pool checks
   this over SSH. A machine with a queue covers one job of that queue, and is
-  left to finish if its runner has a job. One without is idle. Until the check
-  succeeds, the machine counts towards `max` but gets no job, because it may
-  have a runner. For the first 10 minutes it also counts as a machine that may
-  become idle, so that a restart does not create spare ones. No queue gets a
-  machine until every running machine that was found has been checked once,
-  because the job of the queue may already run on one of them. A check that
-  hangs is given up after 1 minute and does not hold this up again. When onejob
-  stops, it first waits for the calls in progress, so that no start is cut in
-  half.
+  left to finish if its runner has a job. One without is deleted. Until the
+  check succeeds, the machine is left alone and counts towards `max`, because it
+  may have a runner. No machine is created or given to a queue until every
+  running machine that was found has been checked once, because the job of the
+  queue may already run on one of them. A check that hangs is given up after 1
+  minute and does not hold this up again. When onejob stops, it first waits for
+  the calls in progress, so that no start is cut in half.
 - **Never trust an old answer.** A list of machines can be older than a creation
   or deletion that ended meanwhile. A machine that is missing from it is only
   forgotten if the list began at least 2 minutes after the machine was created.
@@ -166,12 +174,13 @@ must survive a restart. Only one onejob process may run per installation.
 
 A start that was sent before a restart can still be on its way. Checking a
 machine that has no queue therefore also claims it for the new process, so that
-the old start fails.
+the old start fails. Otherwise its job would be interrupted, because the pool
+deletes the machine.
 
 If a repository is removed while onejob is down, its runners are treated like
-all others that are found. If the jobs provider can no longer reach the
-repository, it returns an error. Then the machine stays until it powers off or
-reaches the maximum lifetime.
+all others that are found. If the jobs provider no longer serves the queue or
+cannot reach the repository, it returns an error. Then the machine stays until
+it powers off or reaches the maximum lifetime.
 
 ## GitHub Actions provider
 
@@ -202,7 +211,8 @@ Uses [go-katapult](https://github.com/krystal/go-katapult).
 - Machines belong to a dedicated virtual machine group, which is how `List`
   recognizes them.
 - Deleting a machine moves it to the trash, so `Delete` also purges that one
-  trash object. It never purges the whole trash.
+  trash object. It never purges the whole trash. Purging a machine also releases
+  its IP addresses.
 - `List` includes machines of the group that are in the trash, as stopped, so
   that a deletion that was interrupted by a restart is completed.
 - API tokens cannot be limited to a group, so onejob should have its own Krystal
@@ -215,7 +225,10 @@ list must include every machine whose creation has returned. It must also
 include machines whose deletion has not finished, as stopped.
 
 A jobs provider needs a way to count the jobs of a queue, a runner that exits
-after one job, and a safe way to remove a runner that has no job.
+after one job, and a safe way to remove a runner that has no job. After a
+restart, the name of the queue comes from the machine, where a job could have
+changed it. The provider must not trust it, and returns an error if it does not
+serve that queue.
 
 An access provider must record the queue on the machine before it starts the
 runner, refuse a second start, and make sure that the machine powers off when
@@ -227,11 +240,6 @@ provider.
 
 ## Open questions
 
-- A job with root access can change or remove the record of the queue on its
-  machine. After a restart, that machine would look idle and could get the
-  runner credential of another repository. The SSH provider must settle this.
-  Either the record is kept where a job cannot change it, or the repositories of
-  one pool must trust each other.
 - If all machines are taken, the capacity of every other queue is 0. The CI
   system may then not assign them jobs, and the pool cannot see that they wait.
   The queue that holds the machines can get the next one again. Reporting a
@@ -239,7 +247,6 @@ provider.
   which leads to the next question.
 - What does GitHub do with a job after it was requeued three times? To be tested
   with two repositories and `max` set to 1.
-- Are the IP addresses of a Krystal machine released when it is purged?
 - Can a machine in the trash of Krystal still be recognized as one of the group?
   If not, `Delete` and `List` need another way to complete a deletion that was
   interrupted by a restart.

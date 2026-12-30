@@ -36,6 +36,8 @@ type vm struct {
 	job     bool
 	removed bool // RemoveRunner told the pool that the runner is gone
 	hidden  bool // List does not return the machine
+	forged  bool // the job wrote another queue into the marker
+	old     bool // the running pool did not create the machine
 }
 
 // world is a compute service, a CI system and the machines themselves. It fails
@@ -87,6 +89,12 @@ func (w *world) start(demands ...any) testPool {
 		p.SetDemand(demands[i].(string), demands[i+1].(int)) //nolint:errcheck // a wrong type should panic
 	}
 
+	w.mu.Lock()
+	for _, v := range w.vms {
+		v.old = true
+	}
+	w.mu.Unlock()
+
 	ctx, cancel := context.WithCancel(w.t.Context())
 	done := make(chan struct{})
 	go func() {
@@ -107,8 +115,8 @@ func (w *world) start(demands ...any) testPool {
 }
 
 // add puts a machine into the world that existed before the pool started.
-func (w *world) add(name string, change func(*vm)) *vm {
-	v := &vm{Machine: compute.Machine{
+func (w *world) add(name string, change func(*vm)) {
+	v := &vm{old: true, Machine: compute.Machine{
 		ID:        "id-" + name,
 		Name:      name,
 		State:     compute.StateRunning,
@@ -121,7 +129,6 @@ func (w *world) add(name string, change func(*vm)) *vm {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	w.vms = append(w.vms, v)
-	return v
 }
 
 func withRunner(queue string, job bool) func(*vm) {
@@ -243,7 +250,17 @@ func (w *world) Delete(ctx context.Context, id string) error {
 // Run is not called by the pool. The tests report the demand themselves.
 func (w *world) Run(context.Context, jobs.Pool) error { return nil }
 
+// wantNew fails the test if the running pool did not create the machine.
+func (w *world) wantNew(op, name string) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if v := w.named(name); v != nil && v.old {
+		w.t.Errorf("%s for machine %s, which the running pool did not create", op, name)
+	}
+}
+
 func (w *world) NewRunner(ctx context.Context, queue, name string) (jobs.Runner, error) {
+	w.wantNew("NewRunner", name)
 	c, err := w.begin(ctx, "NewRunner", name, queue)
 	if err != nil {
 		return jobs.Runner{}, err
@@ -261,8 +278,10 @@ func (w *world) RemoveRunner(ctx context.Context, queue, name string) (bool, err
 	if v != nil && v.queue != "" && v.queue != queue {
 		w.t.Errorf("RemoveRunner(%q, %q), but its queue is %q", queue, name, v.queue)
 	}
-	hasJob := v != nil && v.job
-	if v != nil && !hasJob {
+	// The queue of a forged marker has no runner of that name.
+	known := v != nil && !v.forged
+	hasJob := known && v.job
+	if known && !hasJob {
 		v.runner = false
 	}
 	w.mu.Unlock()
@@ -293,6 +312,7 @@ func (w *world) Check(ctx context.Context, m compute.Machine) (access.Status, er
 }
 
 func (w *world) Start(ctx context.Context, m compute.Machine, queue string, r jobs.Runner) error {
+	w.wantNew("Start", m.Name)
 	c, err := w.begin(ctx, "Start", m.Name, queue)
 	if err != nil {
 		return err
