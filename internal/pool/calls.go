@@ -107,10 +107,12 @@ func (p *Pool) create(ctx context.Context) {
 	var got compute.Machine
 	var err error
 	p.call(ctx, &m.busy, func(ctx context.Context) {
-		got, err = p.compute.Create(ctx, compute.CreateRequest{
-			Name:     name,
-			UserData: p.cfg.UserData,
-		})
+		var userData string
+		userData, err = p.access.UserData(name, p.jobs.SetupScript())
+		if err != nil {
+			return
+		}
+		got, err = p.compute.Create(ctx, compute.CreateRequest{Name: name, UserData: userData})
 	}, func() {
 		m.since = time.Now()
 		if err != nil {

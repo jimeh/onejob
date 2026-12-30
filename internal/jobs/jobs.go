@@ -15,6 +15,16 @@ type Provider interface {
 	// Run reports the demand of every queue to the pool until ctx is canceled.
 	Run(ctx context.Context, pool Pool) error
 
+	// SetupScript returns a Bash script that prepares a new machine for the
+	// runners of this provider. It runs as root when the machine boots for the
+	// first time, and the machine is not used unless it succeeds. It may be empty.
+	//
+	// It is the same for every machine, because a new machine does not belong to a
+	// queue yet. It must not contain credentials, because the compute service and
+	// every job can read it. Services limit the size of user data, so keep it
+	// small.
+	SetupScript() string
+
 	// NewRunner prepares a runner that takes exactly one job from the queue and
 	// then exits. It is called once a machine is ready, so that credentials are
 	// as short-lived as possible.

@@ -13,6 +13,9 @@ pre-commit:
       glob: "*.go"
       # golangci-lint checks whole packages, so staged files are not enough.
       run: mise exec -- golangci-lint run
+    - name: lint-shell
+      glob: "*.sh"
+      run: mise run lint:shell
     - name: lint-workflows
       glob: ".github/**/*.{yml,yaml}"
       run: mise run lint:workflows

@@ -23,6 +23,11 @@ it in the same change when behavior or a provider interface changes.
 - Tests must not need real credentials. Never run code against a real Krystal or
   GitHub account unless the user asked for it.
 - Runner scripts contain credentials. Never log them or pass them as arguments.
+- The test machines in `internal/access/ssh` are containers with systemd. Never
+  run them with `--privileged`, and never use `/proc/sysrq-trigger` in code that
+  runs on a machine. Either one can affect the host.
+- `/var/lib/onejob` on a machine and the way its host key is derived must stay
+  compatible, because a new version finds machines of an older one.
 - CI for this repository stays on GitHub-hosted runners.
 
 ## Commands

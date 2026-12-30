@@ -48,7 +48,7 @@ func TestNew(t *testing.T) {
 func TestSize(t *testing.T) {
 	t.Run("idle machines and full load", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
-			w := newWorld(t, Config{Min: 1, Max: 3, UserData: "#cloud-config"})
+			w := newWorld(t, Config{Min: 1, Max: 3})
 			p := w.start()
 			pass(time.Minute)
 			w.want("without jobs", "-")
@@ -110,6 +110,20 @@ func TestSize(t *testing.T) {
 		})
 	})
 
+	t.Run("user data fails", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			w := newWorld(t, Config{Max: 5})
+			w.setBefore("UserData", fail)
+			w.start("a", 1)
+			pass(2*time.Minute - time.Second)
+			w.wantCalls("within the grace", "UserData", 1)
+			w.wantCalls("without user data", "Create", 0)
+			w.setBefore("UserData", nil)
+			pass(time.Minute)
+			w.want("after the grace", "a")
+		})
+	})
+
 	t.Run("failed creation made a machine", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			w := newWorld(t, Config{Max: 1})
@@ -155,6 +169,9 @@ func TestBuildFails(t *testing.T) {
 			}
 			w.want("within the grace")
 			w.wantCalls("within the grace", "Create", 2)
+			if got := strings.Count(p.logs.String(), "level=WARN"); got != 2 {
+				t.Errorf("%d warnings, want one for each machine", got)
+			}
 			w.setAfter("Create", nil)
 			pass(time.Minute)
 			w.wantCalls("after the grace", "Create", 4)
@@ -1039,11 +1056,14 @@ func TestAge(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			w := newWorld(t, Config{Max: 1})
 			w.setBefore("Check", fail)
-			w.start("a", 1)
+			p := w.start("a", 1)
 			pass(10*time.Minute - time.Second)
 			w.wantCalls("just before", "Delete", 0)
 			pass(time.Second)
 			w.wantCalls("at the limit", "Delete", 1)
+			if !strings.Contains(p.logs.String(), `level=WARN msg="machine was never ready"`) {
+				t.Error("the timeout was not logged as a warning")
+			}
 			w.setBefore("Check", nil)
 			pass(time.Minute)
 			w.want("a new one replaces it", "a")

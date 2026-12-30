@@ -23,6 +23,7 @@ import (
 const (
 	bootTime = 30 * time.Second
 	secret   = "secret-script"
+	setup    = "setup script"
 )
 
 var errFake = errors.New("fake failure")
@@ -66,7 +67,8 @@ type hook func(ctx context.Context, c call) error
 // testPool is a running pool.
 type testPool struct {
 	*Pool
-	stop func() // cancels the context and waits for Run
+	stop func()        // cancels the context and waits for Run
+	logs *bytes.Buffer // read it only while the pool waits
 }
 
 func newWorld(t *testing.T, cfg Config) *world {
@@ -111,7 +113,7 @@ func (w *world) start(demands ...any) testPool {
 			w.t.Error("the script of a runner was logged")
 		}
 	})
-	return testPool{p, stop}
+	return testPool{p, stop, &logs}
 }
 
 // add puts a machine into the world that existed before the pool started.
@@ -175,8 +177,8 @@ func (w *world) Create(ctx context.Context, req compute.CreateRequest) (compute.
 	if n := len(w.vms) + w.coming; n > w.cfg.Max {
 		w.t.Errorf("%d machines, but the maximum is %d", n, w.cfg.Max)
 	}
-	if req.UserData != w.cfg.UserData {
-		w.t.Errorf("user data = %q, want %q", req.UserData, w.cfg.UserData)
+	if want := userData(req.Name, setup); req.UserData != want {
+		w.t.Errorf("user data = %q, want %q", req.UserData, want)
 	}
 	w.mu.Unlock()
 
@@ -245,6 +247,18 @@ func (w *world) Delete(ctx context.Context, id string) error {
 	w.vms = slices.DeleteFunc(w.vms, func(other *vm) bool { return other == v })
 	w.mu.Unlock()
 	return w.end(ctx, c)
+}
+
+func userData(name, setup string) string { return name + " with " + setup }
+
+func (w *world) SetupScript() string { return setup }
+
+func (w *world) UserData(name, setup string) (string, error) {
+	c, err := w.begin(w.t.Context(), "UserData", name, "")
+	if err != nil {
+		return "", err
+	}
+	return userData(name, setup), w.end(w.t.Context(), c)
 }
 
 // Run is not called by the pool. The tests report the demand themselves.

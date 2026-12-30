@@ -10,6 +10,7 @@ lefthook = "2"
 "aqua:oxc-project/oxc/oxfmt" = "0"
 arbitre = "3"
 pinact = "5"
+shellcheck = "0"
 zizmor = "1"
 
 [tasks.setup]
@@ -27,11 +28,15 @@ run = "go test -race -shuffle=on ./..."
 
 [tasks.lint]
 description = "Run every linter"
-depends = ["lint:go", "lint:workflows"]
+depends = ["lint:go", "lint:shell", "lint:workflows"]
 
 [tasks."lint:go"]
 description = "Lint the Go code"
 run = "golangci-lint run"
+
+[tasks."lint:shell"]
+description = "Lint the Bash programs that run on the machines"
+run = "shellcheck internal/access/ssh/machine/*.sh"
 
 [tasks."lint:workflows"]
 description = "Check GitHub Actions workflows: syntax, security, pinned versions"

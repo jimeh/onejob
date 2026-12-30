@@ -20,8 +20,6 @@ type Config struct {
 	Min int
 	// Max is the number of machines that may exist in total.
 	Max int
-	// UserData is the cloud-init user data of every machine.
-	UserData string
 
 	// Interval is the time between two looks at the machines, and the time
 	// before a failed call is repeated. The default is 10 seconds.

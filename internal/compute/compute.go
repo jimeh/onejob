@@ -42,8 +42,9 @@ type Provider interface {
 type CreateRequest struct {
 	// Name is unique within the onejob installation.
 	Name string
-	// UserData is the cloud-init user data that gives onejob SSH access. It must
-	// not contain CI credentials, because services can show it to API users.
+	// UserData is the cloud-init user data of the machine. Pass it on unread, and
+	// never log it: it holds the private host key of the machine. It must not
+	// contain CI credentials, because services can show it to API users.
 	UserData string
 }
 
@@ -51,7 +52,9 @@ type CreateRequest struct {
 type Machine struct {
 	// ID identifies the machine to its provider. It is the same in the results of
 	// Create and List.
-	ID    string
+	ID string
+	// Name is the name that was requested, in the results of Create and List. The
+	// access provider needs it to recognize the machine.
 	Name  string
 	State State
 	// CreatedAt is always set, because the pool deletes machines by age.
