@@ -3,57 +3,23 @@ package pool
 
 import (
 	"context"
-	"errors"
-	"fmt"
 	"log/slog"
 	"sync"
 	"time"
 
-	"github.com/jimeh/onejob/internal/access"
 	"github.com/jimeh/onejob/internal/compute"
 	"github.com/jimeh/onejob/internal/jobs"
 )
 
-// Config is the configuration of a Pool. A duration of zero means its default.
-type Config struct {
-	// Min is the number of idle machines to keep waiting.
-	Min int
-	// Max is the number of machines that may exist in total.
-	Max int
-
-	// Interval is the time between two looks at the machines, and the time
-	// before a failed call is repeated. The default is 10 seconds.
-	Interval time.Duration
-	// CallTimeout limits one call to a provider. The default is 1 minute.
-	CallTimeout time.Duration
-	// CreateGrace is how long a machine may take to be listed after the call
-	// that creates it returned. The default is 2 minutes.
-	CreateGrace time.Duration
-	// ReadyTimeout is how long a new machine may take to become ready before it
-	// is replaced. The default is 10 minutes.
-	ReadyTimeout time.Duration
-	// MaxIdle is the age at which a machine that no queue got is replaced. It
-	// leaves a job at least MaxLifetime - MaxIdle if it is picked up at once. The
-	// default is 4 hours.
-	MaxIdle time.Duration
-	// MaxLifetime is the age at which every machine is deleted, even if it has a
-	// job. The default is 12 hours.
-	MaxLifetime time.Duration
-	// RetireAfter is how long a queue must have more runners than jobs before
-	// one is retired. The default is 1 minute.
-	RetireAfter time.Duration
-
-	// Logger is where the pool reports what it does. The default discards it.
-	Logger *slog.Logger
-}
+// maxDemand is far above any real number of machines. It keeps sums of demands
+// from overflowing.
+const maxDemand = 1_000_000
 
 // Pool decides how many machines exist and which queue gets one.
 type Pool struct {
 	cfg     Config
 	log     *slog.Logger
-	compute compute.Provider
-	jobs    jobs.Provider
-	access  access.Provider
+	started time.Time // when Run was called
 
 	wake  chan struct{}
 	calls sync.WaitGroup
@@ -61,25 +27,70 @@ type Pool struct {
 	// mu guards everything below. It is never held during a call to a provider,
 	// so SetDemand and Capacity always return at once.
 	mu       sync.Mutex
+	services []*service
+	sets     []*set
 	machines []*machine // in the order in which they became known
-	queues   []*queue   // only those that reported their demand
+	queues   []*queue   // only those that have jobs or a machine, or failed recently
 	places   int        // the last place given out in the line of queues
-	listing  bool       // a List is in progress
-	listed   bool       // a List has succeeded
+}
+
+// service is what the pool knows about a compute config.
+type service struct {
+	name, tag     string
+	provider      compute.Provider
+	max           int
+	createTimeout time.Duration
+	used          bool // a runner set has a target on it
+
+	listing bool // a List is in progress
+	listed  bool // a List has succeeded
+	// failingSince is when the first List failed after the last one that
+	// succeeded. It is zero if the last one succeeded.
+	failingSince time.Time
 	// deleted holds the IDs of machines deleted since the last List began. That
 	// List may still show them.
 	deleted map[string]bool
+	drained bool // the log says that the config can be removed
 }
 
-var _ jobs.Pool = (*Pool)(nil)
+// set is what the pool knows about a runner set.
+type set struct {
+	name, tag string
+	provider  string // the name of the jobs provider
+	jobs      jobs.Provider
+	min, max  int
+	targets   []*target
+	services  []*service // those of the targets, without repetition
+	// failedAt is when a machine of any target last failed to work.
+	failedAt time.Time
+}
+
+// target is what the pool knows about a target of one runner set. Another set
+// with the same target has its own, because the setup script can be what fails.
+type target struct {
+	service *service
+	variant string
+	// failedAt is when a machine of this target last failed to work. It is zero if
+	// none did, or if the failure was forgotten.
+	failedAt time.Time
+	// failures is how often in a row the target failed after it was not avoided
+	// anymore. Only a runner that starts on it ends the row.
+	failures int
+	// restUntil is when the target can be used again after a failure that would
+	// otherwise repeat at once.
+	restUntil time.Time
+}
 
 // queue is what the pool knows about one queue.
 type queue struct {
+	set    *set
 	name   string
 	demand int
 	// place is the position in the line of queues that wait for a machine. The
 	// lowest one is next, and 0 is a queue that does not wait.
 	place int
+	// failedAt is when NewRunner last failed. It is zero if it succeeded since.
+	failedAt time.Time
 	// retryAt is when NewRunner may be called again after it failed.
 	retryAt time.Time
 	// surplusSince is when the queue got more runners than jobs. It is zero if
@@ -88,59 +99,24 @@ type queue struct {
 }
 
 // New returns a pool that does nothing until Run is called.
-func New(
-	cfg Config,
-	machines compute.Provider,
-	runners jobs.Provider,
-	access access.Provider,
-) (*Pool, error) {
-	if machines == nil || runners == nil || access == nil {
-		return nil, errors.New("pool: a provider is missing")
+func New(cfg Config) (*Pool, error) {
+	if err := cfg.setDefaults(); err != nil {
+		return nil, err
 	}
-	if cfg.Max < 1 {
-		return nil, fmt.Errorf("pool: max is %d, but must be at least 1", cfg.Max)
+	services, err := newServices(cfg)
+	if err != nil {
+		return nil, err
 	}
-	if cfg.Min < 0 || cfg.Min > cfg.Max {
-		return nil, fmt.Errorf("pool: min is %d, but must be from 0 to max (%d)", cfg.Min, cfg.Max)
+	sets, err := newSets(cfg, services)
+	if err != nil {
+		return nil, err
 	}
-	for _, d := range []struct {
-		name     string
-		value    *time.Duration
-		standard time.Duration
-	}{
-		{"interval", &cfg.Interval, 10 * time.Second},
-		{"call timeout", &cfg.CallTimeout, time.Minute},
-		{"create grace", &cfg.CreateGrace, 2 * time.Minute},
-		{"ready timeout", &cfg.ReadyTimeout, 10 * time.Minute},
-		{"max idle", &cfg.MaxIdle, 4 * time.Hour},
-		{"max lifetime", &cfg.MaxLifetime, 12 * time.Hour},
-		{"retire after", &cfg.RetireAfter, time.Minute},
-	} {
-		if *d.value < 0 {
-			return nil, fmt.Errorf("pool: %s is negative: %s", d.name, *d.value)
-		}
-		if *d.value == 0 {
-			*d.value = d.standard
-		}
-	}
-	if cfg.MaxIdle >= cfg.MaxLifetime {
-		return nil, fmt.Errorf(
-			"pool: max idle (%s) must be shorter than max lifetime (%s)",
-			cfg.MaxIdle, cfg.MaxLifetime,
-		)
-	}
-	if cfg.Logger == nil {
-		cfg.Logger = slog.New(slog.DiscardHandler)
-	}
-
 	return &Pool{
-		cfg:     cfg,
-		log:     cfg.Logger,
-		compute: machines,
-		jobs:    runners,
-		access:  access,
-		wake:    make(chan struct{}, 1),
-		deleted: make(map[string]bool),
+		cfg:      cfg,
+		log:      cfg.Logger,
+		wake:     make(chan struct{}, 1),
+		services: services,
+		sets:     sets,
 	}, nil
 }
 
@@ -150,6 +126,7 @@ func New(
 func (p *Pool) Run(ctx context.Context) {
 	defer p.calls.Wait()
 
+	p.started = time.Now()
 	ticker := time.NewTicker(p.cfg.Interval)
 	defer ticker.Stop()
 
@@ -171,15 +148,31 @@ func (p *Pool) turn(ctx context.Context, look bool) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 
-	if look && !p.listing {
-		p.list(ctx)
+	for _, s := range p.services {
+		if look && !s.listing {
+			p.list(ctx, s)
+		}
 	}
 	p.step(ctx, time.Now())
 }
 
+// For returns what the jobs provider with that name in the configuration sees of
+// the pool.
+func (p *Pool) For(provider string) jobs.Pool { return view{p, provider} }
+
+type view struct {
+	pool     *Pool
+	provider string
+}
+
 // SetDemand implements jobs.Pool.
-func (p *Pool) SetDemand(name string, demand int) {
-	if name == "" {
+func (v view) SetDemand(id jobs.Queue, demand int) { v.pool.setDemand(v.provider, id, demand) }
+
+// Capacity implements jobs.Pool.
+func (v view) Capacity(id jobs.Queue) int { return v.pool.capacity(v.provider, id) }
+
+func (p *Pool) setDemand(provider string, id jobs.Queue, demand int) {
+	if id.Name == "" {
 		// A machine given to a queue without a name would look unused.
 		p.log.Error("ignored the demand of a queue without a name")
 		return
@@ -188,28 +181,44 @@ func (p *Pool) SetDemand(name string, demand int) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 
-	q := p.queue(name)
+	s := p.set(provider, id.RunnerSet)
+	if s == nil {
+		p.log.Error("ignored the demand for an unknown runner set",
+			"jobs", provider, "runner_set", id.RunnerSet)
+		return
+	}
+	q := p.queue(s, id.Name)
 	if q == nil {
-		q = &queue{name: name}
+		q = &queue{set: s, name: id.Name}
 		p.queues = append(p.queues, q)
 	}
-	q.demand = max(0, demand)
+	q.demand = min(max(0, demand), maxDemand)
 	// Joining the line here and not in the next step keeps the order of two
 	// queues that report shortly after each other.
 	p.track(q, time.Now())
 	p.wakeUp()
 }
 
-// Capacity implements jobs.Pool. Machines that are being created or deleted
-// count as available, because they are done before a long poll ends.
-func (p *Pool) Capacity(name string) int {
+// capacity counts machines that are being created or deleted as available,
+// because they are done before a long poll ends.
+func (p *Pool) capacity(provider string, id jobs.Queue) int {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 
-	if !p.listed {
+	s := p.set(provider, id.RunnerSet)
+	if s == nil {
 		return 0
 	}
-	return max(0, p.cfg.Max-(p.taken()-p.covered(name)))
+	room := 0
+	for _, service := range s.services {
+		if service.listed {
+			room += max(0, service.max-p.taken(at(service)))
+		}
+	}
+	if s.max > 0 {
+		room = min(room, max(0, s.max-p.taken(of(s))))
+	}
+	return p.covered(s, id.Name) + room
 }
 
 // call starts one call to a provider and returns at once. Once the call ended,
@@ -217,6 +226,7 @@ func (p *Pool) Capacity(name string) int {
 // in progress goes on, so that a creation or a start is not cut in half.
 func (p *Pool) call(
 	ctx context.Context,
+	timeout time.Duration,
 	busy *bool,
 	do func(context.Context),
 	apply func(),
@@ -226,7 +236,7 @@ func (p *Pool) call(
 	}
 	*busy = true
 	p.calls.Go(func() {
-		callCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), p.cfg.CallTimeout)
+		callCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), timeout)
 		defer cancel()
 		do(callCtx)
 
@@ -252,9 +262,18 @@ func (p *Pool) wakeUp() {
 	}
 }
 
-func (p *Pool) queue(name string) *queue {
+func (p *Pool) set(provider, name string) *set {
+	for _, s := range p.sets {
+		if s.provider == provider && s.name == name {
+			return s
+		}
+	}
+	return nil
+}
+
+func (p *Pool) queue(s *set, name string) *queue {
 	for _, q := range p.queues {
-		if q.name == name {
+		if q.set == s && q.name == name {
 			return q
 		}
 	}

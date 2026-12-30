@@ -1,8 +1,9 @@
-// Package access defines how onejob reaches into a machine.
+// Package access defines how onejob reaches into a virtual machine.
 package access
 
 import (
 	"context"
+	"net/netip"
 
 	"github.com/jimeh/onejob/internal/compute"
 	"github.com/jimeh/onejob/internal/jobs"
@@ -22,37 +23,20 @@ type Provider interface {
 	// reach or impersonate another one.
 	UserData(name, setup string) (string, error)
 
-	// Check reports whether a machine is ready and which queue it was given to.
-	// A machine that is still booting is not an error.
-	//
-	// Reporting a machine as never given to a queue also claims it for this
-	// process: a Start that an earlier onejob process sent, and that has not
-	// recorded its queue yet, must fail from then on. One way is a token per
-	// process that Check writes and Start compares, under one lock on the
-	// machine. The pool deletes a machine without a queue that an earlier process
-	// created, so a job that such a late Start runs would be interrupted.
-	Check(ctx context.Context, m compute.Machine) (Status, error)
+	// Check implements compute.Provider.Check for a machine with this user data.
+	Check(ctx context.Context, m Machine) (compute.Status, error)
 
-	// Start gives the machine to the queue and starts the runner, detached from
-	// the connection.
-	//
-	// It first records the queue on the machine, durably, and then starts the
-	// script. It fails without starting anything if a queue is already recorded.
-	// From the moment the queue is recorded, the machine powers off once the
-	// runner exits, or if it cannot be started.
-	//
-	// An error does not prove that the runner did not start. The script goes over
-	// stdin, and errors must not contain it.
-	Start(ctx context.Context, m compute.Machine, queue string, r jobs.Runner) error
+	// Start implements compute.Provider.Start for a machine with this user data.
+	// The script goes over stdin, because the arguments of a command are visible
+	// to others.
+	Start(ctx context.Context, m Machine, queue string, r jobs.Runner) error
 }
 
-// Status is what a machine knows about itself.
-type Status struct {
-	// Ready is false while onejob cannot use the machine. Nothing else is known
-	// then, and the machine may have a runner.
-	Ready bool
-	// Queue is the queue that is recorded on the machine. It is empty if there is
-	// no record. A job with root access can change or remove the record, so a
-	// machine without one may still have run a job.
-	Queue string
+// Machine is how onejob reaches a machine.
+type Machine struct {
+	// Name is the name for which the user data was made. It is needed to
+	// recognize the machine, because addresses are reused.
+	Name string
+	// Address is the zero Addr if the machine has none yet.
+	Address netip.Addr
 }

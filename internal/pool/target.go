@@ -1,0 +1,130 @@
+package pool
+
+import (
+	"slices"
+	"time"
+)
+
+// maxDoublings limits for how long a target that keeps failing is avoided.
+const maxDoublings = 4
+
+// recent reports whether something failed so short a time ago that it probably
+// still does not work. It may then not take places from others.
+func (p *Pool) recent(failedAt, now time.Time) bool {
+	return now.Sub(failedAt) < p.cfg.ReadyTimeout
+}
+
+// avoided reports whether a job should rather wait for another target than use this
+// one. The time doubles with each failure in a row. A machine that probably fails
+// counts as one to come, so a target that never works would otherwise keep jobs
+// from getting the next free place on one that works, again and again.
+func (p *Pool) avoided(t *target, now time.Time) bool {
+	return t.failures > 0 && now.Sub(t.failedAt) < p.cfg.ReadyTimeout<<min(t.failures-1, maxDoublings)
+}
+
+// fail records that a machine of a target did not work. Failures while the target
+// is avoided, such as those of machines that were created together, count as one.
+//
+// The attempt used up the turn of the queues that wait, unless there is a good
+// target for which they can wait. Broken targets would otherwise keep the first
+// place in the line, and all others could never use the place that they share.
+func (p *Pool) fail(s *set, t *target, now time.Time) {
+	if !p.avoided(t, now) {
+		t.failures++
+	}
+	t.failedAt = now
+	s.failedAt = now
+	if good, _, _ := p.usable(s, now); len(good) > 0 {
+		return
+	}
+	for _, q := range p.line() {
+		if q.set == s {
+			p.places++
+			q.place = p.places
+		}
+	}
+}
+
+// down reports whether nobody can rely on the machines of a service, because
+// what happened to them was not seen for a while.
+func (p *Pool) down(s *service, now time.Time) bool {
+	return !s.failingSince.IsZero() && now.Sub(s.failingSince) >= p.cfg.RetireAfter
+}
+
+// held reports whether a runner set must wait after a restart, because one of its
+// queues may already have a machine for its job, or because the set may already
+// have as many machines as it can.
+func (p *Pool) held(s *set) bool {
+	for _, service := range s.services {
+		switch {
+		case !service.listed && service.failingSince.IsZero():
+			return true // The first List has not ended.
+		case !service.listed && s.max > 0:
+			return true
+		}
+	}
+	// The first check of a machine that List found settles whether it runs the job
+	// that a queue seems to wait for, or sets retryAt if it could not tell.
+	return slices.ContainsFunc(p.machines, func(m *machine) bool {
+		return m.set == s && m.phase == unknown && m.canCheck() && m.retryAt.IsZero()
+	})
+}
+
+// usable returns the targets on which a machine may be created if there is room,
+// in the order in which to try them: those that have not failed, those that failed
+// a while ago, and those that failed recently. The one that failed longest ago is
+// the first of its kind, so that they take turns and each of them is tried.
+//
+// Targets that are avoided are left out if there is any other, even if that is
+// full. Those that failed recently are also left out if there is any other.
+func (p *Pool) usable(s *set, now time.Time) (good, old, recent []*target) {
+	var avoided []*target
+	for _, t := range s.targets {
+		switch {
+		case !t.service.listed, !t.service.failingSince.IsZero(), p.resting(t, now):
+		case t.failedAt.IsZero():
+			good = append(good, t)
+		case p.recent(t.failedAt, now):
+			recent = append(recent, t)
+		case p.avoided(t, now):
+			avoided = append(avoided, t)
+		default:
+			old = append(old, t)
+		}
+	}
+	if len(good)+len(old) == 0 {
+		old = avoided
+	}
+	if len(good)+len(old) > 0 {
+		recent = nil
+	}
+	byAge := func(a, b *target) int { return a.failedAt.Compare(b.failedAt) }
+	slices.SortStableFunc(old, byAge)
+	slices.SortStableFunc(recent, byAge)
+	return good, old, recent
+}
+
+// resting keeps a creation or a build that always fails from being repeated at
+// once. A machine that cannot be deleted for long does not hold up a job.
+func (p *Pool) resting(t *target, now time.Time) bool {
+	return now.Before(t.restUntil) || slices.ContainsFunc(p.machines, func(m *machine) bool {
+		return m.target == t && m.failed && m.phase == deleting &&
+			now.Sub(m.since) < p.cfg.ReadyTimeout
+	})
+}
+
+// succeeded forgets that the target of a machine failed, once a runner started on
+// it. A machine that is only ready does not prove that it works. The set can also
+// afford to prefer its other targets again that are not avoided anymore. Without a
+// success they keep their order, so that all of them get a turn.
+//
+// A target still rests after a creation that failed. A machine that was created
+// before does not prove that another one can be.
+func (p *Pool) succeeded(m *machine, now time.Time) {
+	m.target.failures = 0
+	for _, t := range m.set.targets {
+		if !p.avoided(t, now) {
+			t.failedAt = time.Time{}
+		}
+	}
+}

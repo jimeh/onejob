@@ -2,49 +2,62 @@ package pool
 
 import (
 	"context"
-	"crypto/rand"
+	"errors"
 	"slices"
-	"strings"
 	"time"
 
-	"github.com/jimeh/onejob/internal/access"
 	"github.com/jimeh/onejob/internal/compute"
 	"github.com/jimeh/onejob/internal/jobs"
 )
 
-func (p *Pool) list(ctx context.Context) {
+func (p *Pool) list(ctx context.Context, s *service) {
 	began := time.Now()
-	clear(p.deleted)
+	clear(s.deleted)
 	var found []compute.Machine
 	var err error
-	p.call(ctx, &p.listing, func(ctx context.Context) {
-		found, err = p.compute.List(ctx)
+	p.call(ctx, p.cfg.CallTimeout, &s.listing, func(ctx context.Context) {
+		found, err = s.provider.List(ctx)
 	}, func() {
 		if err != nil {
-			p.log.Error("cannot list machines", "error", err)
+			p.log.Error("cannot list machines", "compute", s.name, "error", err)
+			if s.failingSince.IsZero() {
+				s.failingSince = time.Now()
+			}
 			return
 		}
-		p.applyList(found, began)
+		s.listed = true
+		s.failingSince = time.Time{}
+		p.applyList(s, found, began)
+		p.logDrained(s, began)
 	})
 }
 
-// applyList updates the machines. Other calls may have ended since the List
-// began, so what it says can be older than what the pool already knows.
-func (p *Pool) applyList(found []compute.Machine, began time.Time) {
+// logDrained says once that a compute config is not needed anymore. A machine
+// that an earlier process requested right before it was killed can appear late.
+func (p *Pool) logDrained(s *service, began time.Time) {
+	if s.used || s.drained || p.count(at(s)) > 0 || began.Sub(p.started) < p.cfg.ReadyTimeout {
+		return
+	}
+	s.drained = true
+	p.log.Info("no runner set uses this compute config, and it has no machine left, "+
+		"so it can be removed", "compute", s.name)
+}
+
+// applyList updates the machines of a service. Other calls may have ended since
+// the List began, so what it says can be older than what the pool already knows.
+func (p *Pool) applyList(s *service, found []compute.Machine, began time.Time) {
 	now := time.Now()
-	p.listed = true
 
 	listed := make(map[*machine]bool, len(found))
 	for _, f := range found {
-		if p.deleted[f.ID] {
+		if s.deleted[f.ID] {
 			continue
 		}
-		m := p.find(f)
+		m := p.find(s, f)
 		if m == nil {
-			m = &machine{Machine: f, phase: unknown}
+			m = p.newMachine(f, unknown, s, p.setOf(f.Name))
 			m.setDefaultAge(now)
-			p.machines = append(p.machines, m)
-			p.log.Info("found machine", "machine", m.Name, "state", m.State)
+			m.log.Info("found machine", "state", m.State)
 		}
 		listed[m] = true
 
@@ -54,16 +67,16 @@ func (p *Pool) applyList(found []compute.Machine, began time.Time) {
 		case lost:
 			m.Machine = f
 			m.failed = true
-			p.discard(m, "its creation failed")
+			m.discard("its creation failed")
 		case booting, unknown, idle, starting, assigned:
 			m.State = f.State
-			m.Address = f.Address
+			m.Handle = f.Handle
 		}
 	}
 
 	p.machines = slices.DeleteFunc(p.machines, func(m *machine) bool {
 		switch {
-		case listed[m], m.phase == creating, m.phase == deleting:
+		case m.service != s, listed[m], m.phase == creating, m.phase == deleting:
 			return false
 		case m.phase == starting:
 			// Forgetting it now and finding it again could give it a second runner
@@ -73,19 +86,37 @@ func (p *Pool) applyList(found []compute.Machine, began time.Time) {
 			// A new machine may not be visible yet, and must keep its slot.
 			return false
 		}
-		p.log.Info("machine is gone", "machine", m.Name, "phase", m.phase, "queue", m.queue)
+		m.log.Info("machine is gone", "phase", m.phase, "queue", m.queue)
+		if m.phase == booting {
+			p.fail(m.set, m.target, now)
+		}
 		return true
 	})
 }
 
 // find returns the machine that List found, or nil if it is new.
-func (p *Pool) find(f compute.Machine) *machine {
+func (p *Pool) find(s *service, f compute.Machine) *machine {
 	for _, m := range p.machines {
+		if m.service != s {
+			continue
+		}
 		if m.ID == f.ID {
 			return m
 		}
 		if (m.phase == creating || m.phase == lost) && m.Name == f.Name {
 			return m
+		}
+	}
+	return nil
+}
+
+// setOf returns the runner set that a machine was created for, or nil if there is
+// none with that name anymore. A job cannot change the name of its machine.
+func (p *Pool) setOf(machine string) *set {
+	_, tag, _ := compute.ParseName(machine)
+	for _, s := range p.sets {
+		if s.tag == tag {
+			return s
 		}
 	}
 	return nil
@@ -99,28 +130,30 @@ func (m *machine) setDefaultAge(now time.Time) {
 	}
 }
 
-func (p *Pool) create(ctx context.Context) {
-	name := "onejob-" + strings.ToLower(rand.Text()[:12])
-	m := &machine{Machine: compute.Machine{Name: name}, phase: creating}
-	p.machines = append(p.machines, m)
+func (p *Pool) create(ctx context.Context, s *set, t *target) {
+	name := compute.NewName(t.service.tag, s.tag)
+	m := p.newMachine(compute.Machine{Name: name}, creating, t.service, s)
+	m.target = t
 
 	var got compute.Machine
 	var err error
-	p.call(ctx, &m.busy, func(ctx context.Context) {
-		var userData string
-		userData, err = p.access.UserData(name, p.jobs.SetupScript())
-		if err != nil {
-			return
-		}
-		got, err = p.compute.Create(ctx, compute.CreateRequest{Name: name, UserData: userData})
+	p.call(ctx, t.service.createTimeout, &m.busy, func(ctx context.Context) {
+		got, err = t.service.provider.Create(ctx, compute.CreateRequest{
+			Name: name, Variant: t.variant, SetupScript: s.jobs.SetupScript(s.name),
+		})
 	}, func() {
 		m.since = time.Now()
 		if err != nil {
-			p.log.Error("cannot create machine", "machine", name, "error", err)
+			m.log.Error("cannot create machine", "variant", t.variant, "error", err)
+			p.fail(s, t, m.since)
+			t.restUntil = m.since.Add(p.cfg.CreateGrace)
 			m.phase = lost
+			if errors.Is(err, compute.ErrNotCreated) {
+				p.forget(m)
+			}
 			return
 		}
-		p.log.Info("created machine", "machine", name)
+		m.log.Info("created machine", "variant", t.variant)
 		m.Machine = got
 		m.Name = name
 		m.setDefaultAge(m.since)
@@ -130,26 +163,26 @@ func (p *Pool) create(ctx context.Context) {
 
 func (p *Pool) check(ctx context.Context, m *machine) {
 	target := m.Machine
-	var status access.Status
+	var status compute.Status
 	var err error
-	p.call(ctx, &m.busy, func(ctx context.Context) {
-		status, err = p.access.Check(ctx, target)
+	p.call(ctx, p.cfg.CallTimeout, &m.busy, func(ctx context.Context) {
+		status, err = m.service.provider.Check(ctx, target)
 	}, func() {
 		switch {
 		case err != nil:
-			p.log.Warn("cannot check machine", "machine", m.Name, "error", err)
+			m.log.Warn("cannot check machine", "error", err)
 			m.retryAt = p.pause()
 		case !status.Ready:
 			m.retryAt = p.pause()
 		case status.Queue == "" && m.phase == unknown:
 			// A job with root access can remove the record of its queue, so this
 			// machine may have run one.
-			p.discard(m, "found without a queue")
+			m.discard("found without a queue")
 		case status.Queue == "":
-			p.log.Info("machine is idle", "machine", m.Name)
+			m.log.Info("machine is idle")
 			m.phase = idle
 		default:
-			p.log.Info("machine has a runner", "machine", m.Name, "queue", status.Queue)
+			m.log.Info("machine has a runner", "queue", status.Queue)
 			m.phase = assigned
 			m.queue = status.Queue
 			// The machine does not know whether its runner was removed or ever
@@ -163,21 +196,32 @@ func (p *Pool) check(ctx context.Context, m *machine) {
 func (p *Pool) newRunner(ctx context.Context, m *machine, q *queue) {
 	var runner jobs.Runner
 	var err error
-	p.call(ctx, &m.busy, func(ctx context.Context) {
-		runner, err = p.jobs.NewRunner(ctx, q.name, m.Name)
+	id := jobs.Queue{RunnerSet: q.set.name, Name: q.name}
+	p.call(ctx, p.cfg.CallTimeout, &m.busy, func(ctx context.Context) {
+		runner, err = q.set.jobs.NewRunner(ctx, id, m.Name)
 	}, func() {
+		if m.State == compute.StateStopped {
+			p.fail(m.set, m.target, time.Now())
+		}
 		if err != nil {
-			// The machine was not touched, so another queue can have it.
-			p.log.Error("cannot prepare runner",
-				"machine", m.Name, "queue", q.name, "error", err)
+			// The machine was not touched, so another queue of its runner
+			// set can have it.
+			m.log.Error("cannot prepare runner", "queue", q.name, "error", err)
 			m.phase = idle
 			m.queue = ""
+			q.failedAt = time.Now()
 			q.retryAt = p.pause()
 			return
 		}
-		// This took a while, and the machine was not looked at since.
-		if reason := p.unusable(m, time.Now()); reason != "" {
-			p.discard(m, reason)
+		q.failedAt = time.Time{}
+		// This took a while. The machine was not looked at since, and a List may
+		// have found others that have a job.
+		reason := p.unusable(m, time.Now())
+		if p.taken(at(m.service)) > m.service.max || m.set.max > 0 && p.taken(of(m.set)) > m.set.max {
+			reason = "other machines already have the maximum number of jobs"
+		}
+		if reason != "" {
+			m.discard(reason)
 			return
 		}
 		p.startRunner(ctx, m, runner)
@@ -187,37 +231,38 @@ func (p *Pool) newRunner(ctx context.Context, m *machine, q *queue) {
 func (p *Pool) startRunner(ctx context.Context, m *machine, runner jobs.Runner) {
 	target, queue := m.Machine, m.queue
 	var err error
-	p.call(ctx, &m.busy, func(ctx context.Context) {
-		err = p.access.Start(ctx, target, queue, runner)
+	p.call(ctx, p.cfg.CallTimeout, &m.busy, func(ctx context.Context) {
+		err = m.service.provider.Start(ctx, target, queue, runner)
 	}, func() {
 		m.phase = assigned
+		m.askedAt = time.Now()
 		if err != nil {
-			p.log.Error("cannot start runner",
-				"machine", m.Name, "queue", queue, "error", err)
+			m.log.Error("cannot start runner", "queue", queue, "error", err)
+			p.fail(m.set, m.target, m.askedAt)
 			m.doubtful = true
 			m.retryAt = p.pause()
 			return
 		}
-		p.log.Info("started runner", "machine", m.Name, "queue", queue)
+		m.log.Info("started runner", "queue", queue)
+		p.succeeded(m, m.askedAt)
 	})
 }
 
 func (p *Pool) removeRunner(ctx context.Context, m *machine, now time.Time) {
 	m.askedAt = now
-	queue := m.queue
+	queue := jobs.Queue{RunnerSet: m.set.name, Name: m.queue}
 	var removed bool
 	var err error
-	p.call(ctx, &m.busy, func(ctx context.Context) {
-		removed, err = p.jobs.RemoveRunner(ctx, queue, m.Name)
+	p.call(ctx, p.cfg.CallTimeout, &m.busy, func(ctx context.Context) {
+		removed, err = m.set.jobs.RemoveRunner(ctx, queue, m.Name)
 	}, func() {
 		m.doubtful = err != nil
 		switch {
 		case err != nil:
-			p.log.Error("cannot remove runner",
-				"machine", m.Name, "queue", queue, "error", err)
+			m.log.Error("cannot remove runner", "queue", queue.Name, "error", err)
 			m.retryAt = p.pause()
 		case removed:
-			p.discard(m, "its runner is not needed")
+			m.discard("its runner was removed")
 		default:
 			m.retryAt = p.pause()
 		}
@@ -226,22 +271,16 @@ func (p *Pool) removeRunner(ctx context.Context, m *machine, now time.Time) {
 
 func (p *Pool) delete(ctx context.Context, m *machine) {
 	var err error
-	p.call(ctx, &m.busy, func(ctx context.Context) {
-		err = p.compute.Delete(ctx, m.ID)
+	p.call(ctx, p.cfg.CallTimeout, &m.busy, func(ctx context.Context) {
+		err = m.service.provider.Delete(ctx, m.ID)
 	}, func() {
 		if err != nil {
-			p.log.Error("cannot delete machine", "machine", m.Name, "error", err)
+			m.log.Error("cannot delete machine", "error", err)
 			m.retryAt = p.pause()
 			return
 		}
-		p.log.Info("deleted machine", "machine", m.Name)
-		p.deleted[m.ID] = true
-		if m.failed {
-			m.Machine = compute.Machine{Name: m.Name}
-			m.phase = lost
-			m.since = time.Now()
-			return
-		}
+		m.log.Info("deleted machine")
+		m.service.deleted[m.ID] = true
 		p.forget(m)
 	})
 }

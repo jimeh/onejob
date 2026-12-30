@@ -1,77 +1,235 @@
 # Design
 
-This describes the intended design. The pool, the provider interfaces and access
-over SSH exist, but no jobs or compute provider does yet. The interfaces may
-change once the first ones use them.
+This describes the intended design. The pool, the provider interfaces, access
+over SSH and the layer for virtual machines exist, but no jobs provider and no
+driver for a compute service does yet. The interfaces may change once the first
+ones use them.
 
 ## Overview
 
 ```text
-GitHub repo A ─┐                                               ┌─ VM
-GitHub repo B ─┼─ jobs.Provider ─── pool ─── compute.Provider ─┼─ VM
-GitHub repo C ─┘                                               └─ VM
+GitHub repo A ──┬─ jobs.Provider ─┐        ┌─ compute.Provider ─┬─ machine
+GitHub repo B ──┘                 ├─ pool ─┤                    └─ machine
+GitLab project ─── jobs.Provider ─┘        └─ compute.Provider ─── machine
 ```
 
-- A **queue** is the smallest scope that a runner can be registered for. For a
-  personal GitHub account that is one repository.
-- A **jobs provider** reports how many jobs each queue has, and prepares runners
-  that take exactly one job.
-- A **compute provider** creates, lists and deletes machines.
-- An **access provider** looks at a machine from the inside and starts a runner
-  on it. The first one uses SSH.
-- The **pool** decides how many machines exist and which queue gets one. It
-  contains nothing specific to a CI system or compute service.
+- A **jobs provider** connects onejob to a CI system. It offers runner sets,
+  reports how many jobs each queue has, and prepares runners that take exactly
+  one job.
+- A **runner set** is a kind of runner that a workflow can ask for by its name.
+  It says where its machines are created.
+- A **queue** is the smallest scope that a runner can be registered for, in one
+  runner set. For a personal GitHub account that is one repository.
+- A **compute config** is a named place where machines are created, such as one
+  account at a cloud. There can be several, also of the same service. Each has
+  its own **compute provider**, which creates, lists and deletes its machines,
+  looks at them from the inside and starts runners on them.
+- A **variant** is a kind of machine that a compute config offers. Variants
+  differ in size, operating system or architecture. The pool only knows their
+  names. What they contain is up to the provider.
+- A **target** of a runner set is a compute config and one of its variants.
+- A **machine** is whatever runs one runner and is then deleted. At first that
+  is always a virtual machine.
+- The **pool** decides how many machines exist, where they are created and which
+  queue gets one. It contains nothing specific to a CI system or compute
+  service.
+
+There is one pool for everything, because the limits and the order of the
+waiting queues apply across all runner sets and jobs providers.
+
+### Virtual machines
+
+A compute provider for virtual machines has two parts, which
+`internal/compute/vm` combines:
+
+```text
+                          ┌─ vm.Driver ────── creates, lists and deletes machines
+compute.Provider ── vm ───┤
+                          └─ access.Provider ─ prepares, checks and starts a runner
+```
+
+- A **driver** is specific to a cloud. It creates a machine with cloud-init user
+  data and reports its address.
+- An **access provider** makes the user data and reaches the machine at its
+  address. The first one uses SSH.
+
+The pool knows nothing about user data, addresses or SSH. A provider that needs
+something to reach a machine returns it with the machine as a handle, which the
+pool passes back without looking at it. A running machine that has no address
+yet is reported as pending.
 
 ## Life of a machine
 
-1. The pool creates a machine. Its cloud-init user data gives onejob access over
-   SSH, and runs the **setup script** of the jobs provider. For GitHub, that
-   script installs Docker and pulls the image of the runner.
+1. The pool creates a machine for a runner set, on one of its targets. The
+   machine runs the **setup script** that the jobs provider has for the runner
+   set. For GitHub, that script installs Docker and pulls the image of the
+   runner.
 2. The pool checks the machine until the setup succeeded. Then the machine is
-   idle. The CI system does not know about it, so it can still serve any queue.
+   idle. The CI system does not know about it, so it can still serve any queue
+   of its runner set. It never serves another set, because the setup script and
+   the variant can differ.
 3. The pool gives the machine to a queue, and asks the jobs provider for a
-   runner. In one step over SSH, the machine records the queue and then starts
-   the script of the runner.
-4. The runner takes one job. It runs detached from the SSH connection, so that
-   onejob can restart without interrupting the job.
+   runner. In one step, the machine records the queue and then starts the script
+   of the runner.
+4. The runner takes one job. It runs detached from the connection to onejob, so
+   that onejob can restart without interrupting the job.
 5. The machine powers off when the runner exits, and the pool deletes it.
 
 ## Pool size
 
-- `min` is the number of idle machines to keep waiting. The default is 0.
-- `max` is the number of machines that may exist in total, and so the number of
-  jobs that can run at the same time.
+There are two kinds of limits:
+
+- Each compute config has a `max`. It is the number of its machines that may
+  exist in total.
+- A runner set can have a `max` too, over all its targets. Without one, only the
+  compute configs limit it.
+
+The number of machines is also the number of jobs that can run at the same time.
+A runner set also has a `min`, the number of idle machines to keep waiting. The
+default is 0. The pool wants this many machines for each runner set, as far as
+the limits allow:
 
 ```text
-target = min(max, demand of all queues + min idle)
+target = demand of all its queues + min
 ```
 
-Idle machines count towards `max`, but are used first, so they do not reduce the
-number of concurrent jobs. At full load there are fewer than `min` idle
-machines. Machines that are not needed are deleted, those that still boot first.
+Idle machines count towards every `max`, but are used first, so they do not
+reduce the number of concurrent jobs. At full load there are fewer than `min`
+idle machines. Machines that are not needed are deleted, those that still boot
+first.
 
 A machine **covers** one job of the queue that it was given to. A queue with
-more jobs than machines waits in line:
+more jobs than machines waits in line. There is one line for all runner sets:
 
-- The queue that has waited longest gets the next machine.
+- The queue that has waited longest gets the next machine of its runner set.
 - It then goes to the end of the line if it still waits. A queue with many jobs
   does not take two machines in a row while others wait.
-- If the jobs provider cannot prepare a runner for a queue, the next queue gets
-  the machine. The failed queue is tried again after 10 seconds.
+- A failed attempt also uses up the turn. If a machine fails and its runner set
+  has no target that works at the moment and has not failed, all waiting queues
+  of the set go to the end of the line. Otherwise broken targets would keep the
+  first place, and nobody else could use the compute config that they share.
+- A queue that cannot get a machine, because its targets are full or do not
+  work, keeps its place but does not block the queues behind it.
+- If the jobs provider cannot prepare a runner for a queue, the next queue of
+  the runner set gets the machine. The failed queue is tried again after 10
+  seconds.
 
-If a machine could not be created, it is not known whether it exists. It keeps
-its place in `max` until 2 minutes passed without a sign of it. If it is found,
-it is deleted. A machine that stops before it was ever ready failed to build or
-to run its setup script, and is deleted too. Both keep their place for 2 minutes
-after the deletion. This limits how often a creation or a build that always
-fails is repeated. If the machine cannot be deleted, another one is created
-after 10 minutes if `max` allows it. A machine that ran a job is replaced at
-once.
+Machines are created in the same order, one for each queue and round. A job
+takes precedence over the `min` of other runner sets. If a compute config is
+full, the pool makes room: it deletes one machine there that its own runner set
+does not need for a job, and then creates one for the job that waits. Of the
+machines to come, a job needs the one that is ready first. The pool does this
+once for each place that is missing, and not if a machine there is being deleted
+anyway or if the runner set of the job is at its own `max`. If that deletion
+fails, the pool gives up another machine.
+
+Something that keeps failing must not take places from what works again and
+again. This applies to a queue for which no runner could be prepared, and to a
+target of a runner set that does not work. For 10 minutes after the failure:
+
+- They only get a place that is free and that no other job can use. The pool
+  makes no room for them.
+- A queue that failed keeps the idle machines of its runner set, but they can be
+  deleted to make room for the job of another queue.
+
+After 10 minutes, the queue or the target has its normal turn again, however
+busy the others are. If it fails once more, the next 10 minutes begin. For a
+queue, they end early once a runner could be prepared. A target can have to wait
+longer if its runner set has a better one, as described below.
+
+### Choosing a target
+
+The targets of a runner set are tried in order. The next one is used if a target
+is full or does not work. A target does not work if
+
+- its compute service cannot list its machines at the moment, or
+- it failed: a machine could not be created there, disappeared or stopped before
+  it was ready or while its runner was prepared, was not ready in time, or did
+  not start its runner.
+
+The pool remembers failures for each runner set, because the setup script can be
+the cause. For each job, it does the first of these that is possible:
+
+1. Use a target that has not failed and has room.
+2. Make room on a target that has not failed.
+3. Try the targets that failed but are not avoided anymore, the one that failed
+   longest ago first. Use it if it has room, or else make room on it. A free
+   place on another one does not come first, because the target that failed
+   longest ago might then never get its turn.
+
+After a failure, the runner set **avoids** the target for 10 minutes. This time
+doubles with each failure in a row, up to 160 minutes. Failures while it is
+avoided do not count for that. While the set has another target that works at
+the moment, it does not use an avoided one, even if the other one is full.
+Otherwise a job could always have a machine to come on a target that never
+works, and not get the next free place on the one that works.
+
+If all targets are avoided, those that failed more than 10 minutes ago are used
+as in step 3. If there is none, a job can use a free place on a target that
+failed more recently. After these jobs, the queues that failed recently can use
+a free place in the same way. Machines for `min` come last. They also only use
+free places: first on the good targets of all runner sets, then on those that
+step 3 allows, and last on those that failed recently. The runner set whose last
+failure is the oldest comes first.
+
+A target works again once a runner was started on it. A machine that is ready
+does not prove that, because the start can still fail. The success ends the row
+of failures of the target. The other targets of the runner set that are not
+avoided anymore then count as good again, so that the preferred target is used
+again after a while. If it still does not work, it is avoided for longer.
+
+A creation or a build that fails usually fails again. Such a target also rests
+for 2 minutes after the failure, and until the failed machine is deleted. If
+that machine cannot be deleted, the target can be used again 10 minutes after
+its creation. A runner that starts on an older machine does not end the rest,
+because it does not prove that another machine can be created. After all other
+failures, the target can be used again at once if it has a free place that no
+other job can use.
+
+If a machine could not be created, it is usually not known whether it exists.
+Creating another one at once could make two for one job. The machine therefore
+counts as one to come for 2 minutes, and only then does the job get another one.
+It keeps its place in every `max` until a list that began at least 2 minutes
+after the failure does not have it. If it is found, it is deleted and never
+used, and the job gets another machine at once. If the provider is certain that
+there is no machine, for example because the service refused the request, the
+next target is used at once.
+
+A machine that stops before it was ever ready failed to build or to run its
+setup script, and is deleted too.
+
+### When a compute service is down
+
+One service that does not work must not hold up runner sets that can use another
+one. Nothing new is created on a service whose last list failed, and existing
+machines there stay as they are. After the list has failed for 1 minute, the
+pool stops relying on what it knew:
+
+- A machine that still boots there does not count as one to come. The job gets a
+  machine on another target. Once the service works again, the pool deletes the
+  one that is not needed.
+- A job that ended there does not show, because the machine still seems to run.
+  If the demand stays the same, another job waits for nothing. The pool
+  therefore asks the jobs provider about each runner there once a minute, as
+  described below. A runner that is done or has no job is removed, and its job
+  gets another machine. A runner that has a job is left alone.
+
+An idle machine there is still used, because it can work although the service
+does not answer. If its runner does not start, the job gets another machine. All
+these machines count towards the limits until they are gone.
+
+### Capacity
 
 The pool also tells the jobs provider the **capacity** of each queue: how many
-jobs it may have, given the machines that other queues hold. Machines that are
-being deleted count as free, because a deletion usually ends before the next
-poll does. If it keeps failing, the capacity is too high until it succeeds.
+jobs it may have, given the machines that other queues hold. This is the number
+of machines that the queue has, plus the places that are free on the compute
+configs of its runner set, up to the `max` of the set. A compute config that was
+never listed since onejob started does not count. Several queues can count on
+the same free place, so it is a hint and not a reservation.
+
+Machines that are being deleted count as free, because a deletion usually ends
+before the next poll does. If it keeps failing, the capacity is too high until
+it succeeds.
 
 ## Retiring a runner
 
@@ -114,33 +272,41 @@ How a provider can answer depends on the CI system:
 
 ## Rules
 
-- **Never more than `max` machines.** Only the pool creates and deletes
-  machines, and it makes those decisions one at a time. Machines count until
-  they are deleted, including those that are still being built. After a restart
-  with a lower `max` there can be more. Jobs that run already are left to
-  finish, and nothing is created until there is room. There is one other
-  exception. If onejob is killed while it creates a machine, that machine may
-  appear only after the next process has looked. Then there can be one too many
-  for a short time for each such call. It is deleted once it was checked.
-  Preventing this needs a database or a pause at every start.
-- **Never start more than `max` jobs.** This follows from the limit on machines,
-  because the pool only uses machines that it created below `max`. It also gives
-  no machine to a queue while `max` others have a runner or may have one,
-  without those that are being deleted. This matters if the compute provider
-  does not list a machine for a while.
+- **Never more than `max` machines,** in a compute config or a runner set. Only
+  the pool creates and deletes machines, and it makes those decisions one at a
+  time. Machines count until they are deleted, including those that are still
+  being built. After a restart with a lower `max` there can be more. Jobs that
+  run already are left to finish, and nothing is created until there is room.
+  There are two other exceptions. If onejob is killed while it creates a
+  machine, that machine may appear only after the next process has looked. Then
+  there can be one too many for a short time for each such call. It is deleted
+  once it was checked. Preventing this needs a database or a pause at every
+  start. And if a restart takes a target away from a runner set with a `max`, a
+  machine of the set that still runs there may be found late, and the set has
+  one too many until it is gone.
+- **Never start more than `max` jobs,** in a compute config or a runner set.
+  This follows from the limits on machines, because the pool only uses machines
+  that it created below them. It also gives no machine to a queue while `max`
+  others have a runner or may have one, without those that are being deleted.
+  This matters if a compute provider does not list a machine for a while. The
+  pool checks it again right before it starts a runner, because it can find such
+  a machine while the runner is prepared.
 - **Never reuse a machine.** One that was given to a queue is only ever deleted,
   even if its runner did not start.
+- **Never use a machine for another runner set.** The set is decided when the
+  machine is created, and is part of its name.
 - **Never use a machine of an earlier process.** The pool gives a machine to a
   queue only if the running process created it. A job with root access can
   change or remove the record of the queue on its machine. Without this rule,
   that machine could get the runner credential of another repository. A machine
   that the pool finds without a queue is therefore deleted once it is ready. A
   job that removes the record only loses its own machine. One that records
-  another queue gains nothing: that queue has no runner of this name, so the
-  machine is deleted. The cost is that idle and booting machines are replaced
-  after a restart. It is small, because `min` is 0 by default.
+  another queue gains nothing: it can only name one of the same runner set,
+  which has no runner of this name, so the machine is deleted. The cost is that
+  idle and booting machines are replaced after a restart. It is small, because
+  `min` is 0 by default.
 - **Never leak a machine.** At startup and every 10 seconds, the pool lists the
-  machines of the compute provider. It deletes those that are stopped, and those
+  machines of every compute config. It deletes those that are stopped, and those
   older than the maximum lifetime of 12 hours. A failed deletion is repeated
   until it succeeds.
 - **Never delete a machine that may have a job.** The pool deletes a machine
@@ -160,43 +326,132 @@ How a provider can answer depends on the CI system:
   becomes ready keeps its place until the maximum lifetime, unless someone
   deletes it at the compute service.
 - **Never interrupt a job by restarting.** Before a machine starts a runner, it
-  records locally which queue it was given to. After a restart, the pool checks
-  this over SSH. A machine with a queue covers one job of that queue, and is
-  left to finish if its runner has a job. One without is deleted. Until the
-  check succeeds, the machine is left alone and counts towards `max`, because it
-  may have a runner. No machine is created or given to a queue until every
-  running machine that was found has been checked once, because the job of the
-  queue may already run on one of them. A check that hangs is given up after 1
-  minute and does not hold this up again. When onejob stops, it first waits for
-  the calls in progress, so that no start is cut in half.
+  records locally which queue it was given to. After a restart, the pool finds
+  the machine again and reads that record. A machine with a queue covers one job
+  of that queue, and is left to finish if its runner has a job. One without is
+  deleted. Until the check succeeds, the machine is left alone and counts
+  towards every `max`, because it may have a runner. See [Restart](#restart) for
+  what waits for it. When onejob stops, it first waits for the calls in
+  progress, so that no start is cut in half.
 - **Never trust an old answer.** A list of machines can be older than a creation
   or deletion that ended meanwhile. A machine that is missing from it is only
   forgotten if the list began at least 2 minutes after the machine was created.
   While a runner is being started, its machine is never forgotten.
 - **Never delete what onejob did not create.** Compute providers only list
-  machines of their own installation, such as those in a dedicated group.
+  machines of their own compute config, such as those in a dedicated group. Two
+  compute configs must never cover the same machines, because each of them would
+  count and delete those of the other.
 - **Keep credentials off the machines.** They never get the API token of the
   compute service or the key of the GitHub App, only a runner credential that is
   valid for one job.
 
 The times above are defaults of the pool.
 
+## Restart
+
 The compute service is the source of truth for which machines exist, and each
 machine for the queue that it was given to, so there is no database. The SSH key
 must survive a restart. Only one onejob process may run per installation.
 
-If a repository is removed while onejob is down, its runners are treated like
-all others that are found. If the jobs provider no longer serves the queue or
-cannot reach the repository, it returns an error. Then the machine stays until
-it powers off or reaches the maximum lifetime.
+**Names.** A machine is called `onejob-<config tag>-<set tag>-<random>`. The
+first tag is made from the name of the compute config, the second one from the
+names of the jobs provider and the runner set. Both have 8 characters, and the
+random part has 12. A tag is a hash, so names of any length and with any
+characters fit into the name of a machine. onejob does not start if two tags are
+the same. `internal/compute` defines the format, and it must stay compatible.
+
+The name tells the pool which jobs provider and which runner set a machine
+belongs to. It comes from the compute service, so a job cannot change it. The
+record on the machine only has the name of the queue. A job can forge that
+record, but only name another queue of the same runner set.
+
+**Waiting.** A job that seems to wait may already run on a machine that the pool
+does not know yet. After a restart, a runner set therefore gets no machine, and
+none is created for it, until
+
+- the first list of every compute config that it uses has ended, successfully or
+  not,
+- every running machine of the set that was found has been checked once, and
+- every compute config that it uses was listed successfully, if the set has a
+  `max`. Its machines there could already reach the limit.
+
+Other runner sets do not wait for this. A list or a check that hangs is given up
+after 1 minute. An unreachable service therefore delays a runner set without a
+`max` by at most 1 minute, and so does a machine that does not answer. If a
+machine with a job of the set is found later, the queue has one too many for a
+while, and the pool retires it. A runner set with a `max` waits until all of its
+services have answered.
+
+**What is not configured anymore.** If a repository is removed while onejob is
+down, its runners are treated like all others that are found. If the jobs
+provider no longer serves the queue or cannot reach the repository, it returns
+an error. Then the machine stays until it powers off or reaches the maximum
+lifetime.
+
+If a runner set or a jobs provider was removed or renamed, its machines belong
+to no runner set. One without a queue is deleted. Nobody can be asked about the
+runner of the others, so they are left alone until they power off or reach the
+maximum lifetime. They count towards the `max` of their compute config. A runner
+that still waits for a job holds its machine for that long, so it saves money to
+delete such machines at the compute service.
+
+### Removing a compute config
+
+Nothing lists the machines of a compute config that is not configured anymore.
+They would run and cost money until someone notices. Renaming a config is the
+same as removing it. To do this safely:
+
+1. Remove the config from all runner sets, but keep the config itself. The pool
+   creates nothing there, and goes on deleting machines that are done.
+2. Wait until the log says that the config can be removed. This happens once no
+   machine is left, and not earlier than 10 minutes after the start.
+3. If an earlier process was killed while it created a machine, look at the
+   compute service. That machine may still appear later.
+4. Remove the config.
+
+A variant can be removed as soon as no runner set uses it, because the pool does
+not need it for machines that exist.
+
+### Known limits
+
+- Machines that wait for their deletion at a service that is down hold places in
+  their runner set too, if that has a `max`.
+- A machine that boots when its service goes down holds its places until it was
+  not ready for 10 minutes, and then until it can be deleted.
+- If it is unclear whether a creation failed, the job waits for as long as the
+  call may take and 2 minutes more, even if another target is free. If the
+  runner set has a `max`, the machine that may exist also holds a place in it
+  until its service can be listed again. A set that is full waits for that.
+- If a service goes down, its idle machines are tried one after another. Each
+  attempt can take more than a minute to fail, so a job waits longer the more
+  idle machines there are.
+- While the pool prepares a runner for a queue, the machine for it does not
+  count as one to come. If this fails, another queue of the runner set gets that
+  machine. If the pool already made room for the other queue, the queue that
+  failed can get that place. This can cost another runner set an idle machine
+  each time, and its next job then waits for a new one.
+- A job can wait very long if the target that works is always full with jobs
+  that take hours, and another target of its runner set never works. When a
+  place is free, it can have a machine to come on the broken target, or just
+  have lost its place in the line there.
+- If a compute config is full for days and the preferred target of a runner set
+  never works, the same queue of the set can get the machine there each time
+  that the target is tried again. The jobs of that queue then hardly run, while
+  the other queues of the set are not affected.
+- If the list of a service fails for a minute and works again, over and over, a
+  machine that boots there is replaced each time and then used again. Another
+  runner set can lose an idle machine each time.
+- A runner that ends at once without a job looks like one that worked. Its
+  target does not count as failed, and the next one is not tried.
 
 ## Access over SSH
 
-A machine needs Linux with systemd, cloud-init, OpenSSH, Bash, coreutils and
-util-linux. This is tested on Ubuntu 24.04. onejob logs in as root and sends a
-small Bash program with every call, so nothing of onejob is installed that could
-have another version after an upgrade. The machine keeps its state in
-`/var/lib/onejob`. Only the format of those files must stay compatible.
+This is how onejob reaches virtual machines. A machine needs Linux with systemd,
+cloud-init, OpenSSH, Bash, coreutils and util-linux. This is tested on Ubuntu
+24.04. onejob logs in as root and sends a small Bash program with every call, so
+nothing of onejob is installed that could have another version after an upgrade.
+The machine keeps its state in `/var/lib/onejob`. Only the format of those files
+must stay compatible.
 
 **Identity.** onejob has one Ed25519 key, in a file that it creates if there is
 none. The host key of each machine is derived from that key and the name of the
@@ -213,10 +468,10 @@ lifetime.
 **Setup.** The setup script runs once, as root, and the machine records its exit
 status. The machine is not ready before that status is 0. If the script fails,
 the check returns an error with the status, which the pool logs. The machine
-powers off 30 seconds later, and the pool waits before it creates another one,
-as for a failed build. It also powers off if the status cannot be recorded, such
-as when the script filled the disk. The output of the script stays on the
-machine, in `/var/lib/onejob/setup.log`.
+powers off 30 seconds later, and its target rests as after a failed build. It
+also powers off if the status cannot be recorded, such as when the script filled
+the disk. The output of the script stays on the machine, in
+`/var/lib/onejob/setup.log`.
 
 **Claim.** A start that was sent before a restart can still be on its way.
 Checking a machine that has no queue therefore also claims it for the new
@@ -250,8 +505,9 @@ was interrupted.
 Uses [actions/scaleset](https://github.com/actions/scaleset), the scale set
 client of GitHub. It long-polls, so onejob needs no webhooks or public endpoint.
 
-- Each repository gets its own scale set, all with the same name. Workflows use
-  that name in `runs-on`.
+- A runner set is a scale set with its name in each repository. Workflows use
+  that name in `runs-on`. A queue is therefore one repository and one scale set
+  in it.
 - One GitHub App covers all repositories. Installing it on a repository enables
   onejob for it. The App needs read and write access to the administration of
   the repository. GitHub adds read access to its metadata.
@@ -329,8 +585,11 @@ the runner was removed, so it says nothing about the job.
 
 Uses [go-katapult](https://github.com/krystal/go-katapult).
 
-- Machines belong to a dedicated virtual machine group, which is how `List`
-  recognizes them.
+The provider implements the driver for virtual machines. The package and the
+disk template of a machine belong to the variant.
+
+- Each compute config has a dedicated virtual machine group, which is how `List`
+  recognizes its machines.
 - API tokens cannot be limited to a group, so onejob should have its own Krystal
   organization.
 - User data can have at most 102,400 characters. The setup script is part of it,
@@ -347,10 +606,9 @@ not until it boots. It returns an error if the build fails. A request whose
 answer was lost is never repeated. The machine that it may have created appears
 in the list under its name.
 
-`Create` needs a time limit of 90 seconds, because the machine took up to 51
-seconds to appear in tests. 60 seconds are enough for `Delete`, because the pool
-repeats it. The pool still gives up on every call after 1 minute, which has to
-change for this provider.
+`CreateTimeout` returns 90 seconds, because the machine took up to 51 seconds to
+appear in tests. The pool gives up on all other calls after 1 minute. That is
+enough for `Delete`, because the pool repeats it.
 
 A machine that is still being built has the state `stopped`, like one that
 powered itself off. If the provider reported that, the pool would delete the
@@ -365,19 +623,20 @@ The provider reports it as stopped.
 Machines start from a standard Ubuntu template, and the setup script does the
 rest. A new machine is ready for a runner after about 3 minutes. A disk template
 that already contains Docker and the image would save an estimated 45 seconds,
-but the API cannot create one. The template may become a setting later.
+but the API cannot create one.
 
 ### Listing machines
 
 The list of the organization has neither the state nor the group of a machine,
 so each machine needs one more request. `List` returns a machine only if that
-answer names the group of onejob. To avoid requests for other machines, onejob
-gives its machines an annotation, by which the API can filter the list. The
-annotation does not prove anything by itself. A machine that is gone by the time
-of the second request is left out.
+answer names the group of the compute config. To avoid requests for other
+machines, onejob gives its machines an annotation, by which the API can filter
+the list. The annotation does not prove anything by itself. A machine that is
+gone by the time of the second request is left out.
 
 With a list every 10 seconds, the limit of requests is enough for about 20
-machines, with some room for creating and deleting them.
+machines, with some room for creating and deleting them. Compute configs that
+share the limit also share this number.
 
 ### Deleting a machine
 
@@ -400,10 +659,11 @@ result, and repeats the purge until it succeeds.
 `List` includes machines in the trash as stopped, so that a deletion that was
 interrupted by a restart is completed. The API shows neither the name nor the
 group of a machine in the trash, but the list of disks still has its host name.
-The provider uses the name of the machine as its host name, and accepts only the
-complete format of the names that the pool generates. The prefix `onejob-` is
-not enough, because the machine that runs onejob may have it too. All other
-machines stay in the trash, which Krystal keeps for 3 days.
+The provider uses the name of the machine as its host name, and accepts only
+names for which `compute.IsName` confirms the complete format and the compute
+config. The prefix `onejob-` is not enough, because the machine that runs onejob
+may have it too. All other machines stay in the trash, which Krystal keeps for 3
+days.
 
 ### Network
 
@@ -424,32 +684,62 @@ operator.
 
 ## Adding a provider
 
-A compute provider must run cloud-init with the user data that it gets, and must
-not read or log it. Its machines must be reachable by the access provider. Its
-list must include every machine whose creation has returned, with the name that
-was requested. It must also include machines whose deletion has not finished,
-and those that powered themselves off, as stopped.
+A **compute provider** creates a machine for a variant and runs the setup script
+on it. Its list must include every machine whose creation has returned, with the
+name that was requested. The name must come from the service and not from inside
+the machine. The list must also include machines whose deletion has not
+finished, and those that stopped by themselves, as stopped. A provider can ask
+for more time to create a machine than the pool gives to other calls. It should
+say if it is certain that a creation failed, because the pool can then use
+another target at once.
 
-A jobs provider needs a setup script, which may be empty. The script is the same
-for all machines and contains no credentials, because the compute service and
-every job can read it. It should be small, because services limit the size of
-user data. The provider also needs a way to count the jobs of a queue, a runner
-that exits after one job, and a safe way to remove a runner that has no job.
-After a restart, the name of the queue comes from the machine, where a job could
-have changed it. The provider must not trust it, and returns an error if it does
-not serve that queue.
+It must recognize a machine before it sends a credential, and a machine whose
+setup failed must stop. It must record the queue on the machine before it starts
+the runner, refuse a second start, and make sure that the machine stops when the
+runner exits or cannot be started. Checking a machine that has no queue must
+make every earlier start fail that is still on its way.
 
-An access provider supplies the user data that prepares a machine for it and
-runs the setup script. It must recognize the machine before it sends a
-credential, and a machine whose setup failed must power off. It must record the
-queue on the machine before it starts the runner, refuse a second start, and
-make sure that the machine powers off when the runner exits or cannot be
-started. Checking a machine that has no queue must make every earlier start fail
-that is still on its way.
+For virtual machines, `internal/compute/vm` meets most of these rules together
+with an access provider, so that only a **driver** is needed. The driver must
+run cloud-init with the user data that it gets, and must not read or log it. Its
+machines must be reachable by the access provider.
+
+An **access provider** supplies the user data that prepares a machine for it and
+runs the setup script. The rules for checking and starting above are up to it.
+
+A **jobs provider** needs a setup script for each runner set, which may be
+empty. The script is the same for all machines of the set and contains no
+credentials, because the compute service and every job can read it. It should be
+small, because services limit the size of user data. The provider also needs a
+way to count the jobs of a queue, a runner that exits after one job, and a safe
+way to remove a runner that has no job. After a restart, the name of the queue
+comes from the machine, where a job could have changed it. The provider must not
+trust it, and returns an error if it does not serve that queue.
 
 Calls must end when they are told to, because onejob waits for them before it
 stops. Settings that only one provider has stay in the configuration of that
 provider.
+
+### Containers instead of virtual machines
+
+A machine does not have to be virtual hardware. A provider for Kubernetes could
+create a pod for each machine. It would implement the compute provider directly,
+without a driver, user data, an address or SSH:
+
+- `Create` creates a pod that waits, and `Check` reports whether it does.
+- `Start` hands the script over through the API of Kubernetes. The queue can be
+  recorded outside of the pod, such as in an annotation, where a job cannot even
+  change it.
+- The pod ends with its runner and is not restarted, and `List` then reports it
+  as stopped.
+
+The scripts of a jobs provider assume a machine with Docker today. The script of
+the GitHub provider starts the image of the runner as a container. A pod would
+run that image directly. To support both, a jobs provider could describe the
+same runner in two ways later: as a script for a machine with Docker, and as an
+image with its command for a compute provider that runs images. There is nothing
+for this in the interfaces yet. The pool would not change, because it only
+passes the runner on.
 
 ## Open questions
 

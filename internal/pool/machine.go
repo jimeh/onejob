@@ -1,23 +1,22 @@
 package pool
 
 import (
+	"log/slog"
 	"slices"
 	"time"
 
 	"github.com/jimeh/onejob/internal/compute"
 )
 
-// phase is what the pool knows about a machine. Machines count towards the
+// phase is what the pool knows about a machine. Machines count towards every
 // maximum in every phase.
 type phase string
 
 const (
 	// creating is a machine whose Create is in progress.
 	creating phase = "creating"
-	// lost is a machine whose Create failed, so that it may exist anyway, or one
-	// that was deleted because its creation or build failed. It keeps its slot for
-	// a while, so that a failure that repeats does not lead to one creation after
-	// another.
+	// lost is a machine whose Create failed, so that it may exist anyway. It keeps
+	// its slot until a List would show it.
 	lost phase = "lost"
 	// booting is a machine that this process created and that was never ready.
 	// It has no runner.
@@ -42,9 +41,17 @@ type machine struct {
 	// while the machine is creating or lost.
 	compute.Machine
 
+	log     *slog.Logger // names the machine
+	service *service
+	// set is the runner set that the machine was created for. It is nil if that is
+	// not configured anymore.
+	set *set
+	// target is nil if this process did not create the machine.
+	target *target
+
 	phase phase
-	// since is when Create ended, or when a failed machine was deleted. It is
-	// zero if this process did not create the machine.
+	// since is when Create ended. It is zero if this process did not create the
+	// machine.
 	since time.Time
 
 	// queue is the queue of a machine that is starting or assigned.
@@ -56,7 +63,7 @@ type machine struct {
 	// failed is set if Create failed but made the machine anyway, or if the
 	// machine stopped before it was ever ready.
 	failed bool
-	// askedAt is when RemoveRunner was last called.
+	// askedAt is when RemoveRunner was last called, or when the runner started.
 	askedAt time.Time
 
 	// busy is set while a call is in progress. A machine has one at a time.
@@ -73,14 +80,53 @@ func (m *machine) due(now time.Time) bool {
 // canCheck reports whether the machine is up as far as the compute provider
 // knows.
 func (m *machine) canCheck() bool {
-	return m.State == compute.StateRunning && m.Address.IsValid()
+	return m.State == compute.StateRunning
 }
 
-// count returns the number of machines in any of the phases.
-func (p *Pool) count(phases ...phase) int {
+// discard marks the machine for deletion.
+func (m *machine) discard(reason string) {
+	m.log.Info("deleting machine", "phase", m.phase, "queue", m.queue, "reason", reason)
+	m.phase = deleting
+	m.retryAt = time.Time{}
+}
+
+// newMachine adds a machine. The runner set is nil if it is not known.
+func (p *Pool) newMachine(m compute.Machine, ph phase, at *service, of *set) *machine {
+	log := p.log.With("machine", m.Name, "compute", at.name)
+	if of != nil {
+		log = log.With("jobs", of.provider, "runner_set", of.name)
+	}
+	added := &machine{Machine: m, log: log, service: at, set: of, phase: ph}
+	p.machines = append(p.machines, added)
+	return added
+}
+
+// filter selects machines.
+type filter func(*machine) bool
+
+// at selects the machines of a service.
+func at(s *service) filter { return func(m *machine) bool { return m.service == s } }
+
+// of selects the machines of a runner set.
+func of(s *set) filter { return func(m *machine) bool { return m.set == s } }
+
+// reliable selects the machines of a runner set without those that may never
+// become ready: one that boots while its service is down, and one whose creation
+// failed long enough ago for another attempt.
+func (p *Pool) reliable(s *set, now time.Time) filter {
+	return func(m *machine) bool {
+		doubtful := m.phase == booting && p.down(m.service, now) ||
+			m.phase == lost && now.Sub(m.since) >= p.cfg.CreateGrace
+		return m.set == s && !doubtful
+	}
+}
+
+// count returns the number of machines that match, in any of the phases. Without
+// phases, it is all of them.
+func (p *Pool) count(match filter, phases ...phase) int {
 	n := 0
 	for _, m := range p.machines {
-		if slices.Contains(phases, m.phase) {
+		if match(m) && (len(phases) == 0 || slices.Contains(phases, m.phase)) {
 			n++
 		}
 	}
@@ -89,26 +135,47 @@ func (p *Pool) count(phases ...phase) int {
 
 // taken returns the number of machines that have a runner or may have one,
 // without those that are being deleted.
-func (p *Pool) taken() int {
-	return p.count(starting, assigned, unknown)
+func (p *Pool) taken(match filter) int {
+	return p.count(match, starting, assigned, unknown)
+}
+
+// unused returns the machines that wait for a queue, in the order in which they
+// are given up: those that still boot first, and then the newest.
+func (p *Pool) unused(match filter) []*machine {
+	var machines []*machine
+	for _, ph := range []phase{booting, idle} {
+		for _, m := range slices.Backward(p.machines) {
+			if m.phase == ph && match(m) {
+				machines = append(machines, m)
+			}
+		}
+	}
+	return machines
 }
 
 // covered returns how many jobs of the queue have a machine.
-func (p *Pool) covered(queue string) int {
-	n := 0
-	for _, m := range p.machines {
-		// Only machines that are starting or assigned cover a job. The others
-		// may still name the queue they had.
-		if (m.phase == starting || m.phase == assigned) && m.queue == queue {
-			n++
-		}
-	}
-	return n
+func (p *Pool) covered(s *set, queue string) int {
+	// Only machines that are starting or assigned cover a job. The others may
+	// still name the queue they had.
+	return p.count(func(m *machine) bool {
+		return m.set == s && m.queue == queue
+	}, starting, assigned)
 }
 
 // waiting returns how many jobs of the queue have no machine yet.
 func (p *Pool) waiting(q *queue) int {
-	return max(0, q.demand-p.covered(q.name))
+	return max(0, q.demand-p.covered(q.set, q.name))
+}
+
+// waitingIn returns how many jobs of the runner set have no machine yet.
+func (p *Pool) waitingIn(s *set) int {
+	n := 0
+	for _, q := range p.queues {
+		if q.set == s {
+			n += p.waiting(q)
+		}
+	}
+	return n
 }
 
 func (p *Pool) forget(m *machine) {

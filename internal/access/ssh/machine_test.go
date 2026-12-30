@@ -67,7 +67,7 @@ var errBuild = errors.New("cannot build the image")
 // machine is a container that behaves like a new machine. It is removed when it
 // powers off, or at the end of the test.
 type machine struct {
-	compute.Machine
+	access.Machine
 	t       *testing.T
 	config  Config
 	console output
@@ -104,7 +104,7 @@ func boot(t *testing.T, setup string) *machine {
 	}
 
 	m := &machine{
-		Machine: compute.Machine{
+		Machine: access.Machine{
 			Name:    "onejob-test-" + strings.ToLower(rand.Text()[:12]),
 			Address: netip.MustParseAddr("127.0.0.1"),
 		},
@@ -256,7 +256,7 @@ func (m *machine) finishRunner() {
 	}
 }
 
-func (m *machine) wantCheck(p *Provider, want access.Status, wantErr error) {
+func (m *machine) wantCheck(p *Provider, want compute.Status, wantErr error) {
 	m.t.Helper()
 	got, err := p.Check(m.t.Context(), m.Machine)
 	if got != want || !errors.Is(err, wantErr) {
@@ -395,10 +395,10 @@ until [[ -e /run/finish-setup ]]; do sleep 0.1; done
 				_, err := p.run(t.Context(), m.Machine, "true", "")
 				return err
 			})
-			m.wantCheck(p, access.Status{}, nil)
+			m.wantCheck(p, compute.Status{}, nil)
 			m.mustExec("touch /run/finish-setup")
 			m.waitIdle(p)
-			m.wantCheck(p, access.Status{Ready: true}, nil)
+			m.wantCheck(p, compute.Status{Ready: true}, nil)
 
 			m.mustStart(p, "queue", `[[ $HOME == /root && $(umask) == 0022 && $PWD == / ]] || exit
 `+runner+"exit "+exit+"\n")
@@ -453,7 +453,7 @@ func TestLateStart(t *testing.T) {
 	m.waitIdle(earlier)
 
 	release, result := m.startHeld(t.Context(), earlier)
-	m.wantCheck(current, access.Status{Ready: true}, nil)
+	m.wantCheck(current, compute.Status{Ready: true}, nil)
 	close(release)
 	if err := <-result; !errors.Is(err, exitSuperseded) {
 		t.Errorf("late Start: error = %v, want %v", err, exitSuperseded)
@@ -462,14 +462,14 @@ func TestLateStart(t *testing.T) {
 	m.wantUntouched()
 
 	// A Check that was delayed as well must not bring it back.
-	m.wantCheck(earlier, access.Status{}, exitSuperseded)
+	m.wantCheck(earlier, compute.Status{}, exitSuperseded)
 	if err := m.start(earlier, "old", runner); !errors.Is(err, exitSuperseded) {
 		t.Errorf("Start after a late Check: error = %v, want %v", err, exitSuperseded)
 	}
 	m.wantUntouched()
 
 	m.mustStart(current, "new", runner)
-	m.wantCheck(m.provider(), access.Status{Ready: true, Queue: "new"}, nil)
+	m.wantCheck(m.provider(), compute.Status{Ready: true, Queue: "new"}, nil)
 	m.finishRunner()
 }
 
@@ -532,7 +532,7 @@ func TestRunningJob(t *testing.T) {
 		t.Errorf("second Start: error = %v, want %v", err, exitStarted)
 	}
 	next := m.provider()
-	m.wantCheck(next, access.Status{Ready: true, Queue: queue}, nil)
+	m.wantCheck(next, compute.Status{Ready: true, Queue: queue}, nil)
 	if err := m.start(next, "other", runner); !errors.Is(err, exitStarted) {
 		t.Errorf("Start of the next process: error = %v, want %v", err, exitStarted)
 	}
@@ -542,7 +542,7 @@ func TestRunningJob(t *testing.T) {
 	if after := m.mustExec(invocation); after != before {
 		t.Errorf("unit = %s, want %s", after, before)
 	}
-	m.wantCheck(p, access.Status{Ready: true, Queue: queue}, nil)
+	m.wantCheck(p, compute.Status{Ready: true, Queue: queue}, nil)
 	m.finishRunner()
 }
 
@@ -559,7 +559,7 @@ func TestTruncatedScript(t *testing.T) {
 	}
 	m.waitEnded(p)
 	m.wantUntouched()
-	m.wantCheck(p, access.Status{Ready: true}, nil)
+	m.wantCheck(p, compute.Status{Ready: true}, nil)
 }
 
 // startHeldUnit calls Start on a machine with the setup script holdUnit. It
@@ -607,7 +607,7 @@ func TestConnectionLostAfterStart(t *testing.T) {
 	}
 
 	next := m.provider()
-	var status access.Status
+	var status compute.Status
 	checked := make(chan error, 1)
 	go func() {
 		var err error
@@ -623,7 +623,7 @@ func TestConnectionLostAfterStart(t *testing.T) {
 		return m.blocked(next)
 	})
 	m.mustExec("touch /run/release")
-	if err := <-checked; err != nil || status != (access.Status{Ready: true, Queue: "queue"}) {
+	if err := <-checked; err != nil || status != (compute.Status{Ready: true, Queue: "queue"}) {
 		t.Errorf("Check = %+v, %v, want the queue", status, err)
 	}
 	m.waitConsole("runner-began")

@@ -35,7 +35,7 @@ func newProvider(t *testing.T) *Provider {
 
 // listen passes every connection to serve. It returns a machine at that address,
 // and makes the provider use its port.
-func listen(t *testing.T, p *Provider, serve func(net.Conn)) compute.Machine {
+func listen(t *testing.T, p *Provider, serve func(net.Conn)) access.Machine {
 	t.Helper()
 	l, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -56,7 +56,7 @@ func listen(t *testing.T, p *Provider, serve func(net.Conn)) compute.Machine {
 	}()
 	address := netip.MustParseAddrPort(l.Addr().String())
 	p.port = address.Port()
-	return compute.Machine{Name: "machine", Address: address.Addr()}
+	return access.Machine{Name: "machine", Address: address.Addr()}
 }
 
 // server is an SSH server that answers every command in the same way.
@@ -182,14 +182,14 @@ func TestAnswers(t *testing.T) {
 	const secret = "remote-output"
 	for name, tt := range map[string]struct {
 		server *server
-		status access.Status
+		status compute.Status
 		want   error
 	}{
-		"idle":    {server: &server{answer: "idle\n"}, status: access.Status{Ready: true}},
+		"idle":    {server: &server{answer: "idle\n"}, status: compute.Status{Ready: true}},
 		"booting": {server: &server{answer: "booting\n"}},
 		"queue": {
 			server: &server{answer: "queue\na\n b\n\x00"},
-			status: access.Status{Ready: true, Queue: "a\n b\n"},
+			status: compute.Status{Ready: true, Queue: "a\n b\n"},
 		},
 		"queue after idle":     {server: &server{answer: "idle\nqueue\nname"}, want: errAnswer},
 		"queue after booting":  {server: &server{answer: "booting\nqueue\nname"}, want: errAnswer},
@@ -205,7 +205,7 @@ func TestAnswers(t *testing.T) {
 		},
 		"as much as allowed on stderr": {
 			server: &server{answer: "idle\n", stderr: strings.Repeat("x", maxOutput)},
-			status: access.Status{Ready: true},
+			status: compute.Status{Ready: true},
 		},
 		"refused":               {server: &server{answer: secret, exit: 14}, want: exitSuperseded},
 		"unknown exit code":     {server: &server{answer: secret, exit: 1}, want: exitError(1)},
@@ -257,7 +257,7 @@ func TestTooMuchOutputBeforeScript(t *testing.T) {
 
 // A machine that boots can fail in many ways before it proves who it is.
 func TestNotReachable(t *testing.T) {
-	check := func(t *testing.T, p *Provider, m compute.Machine) {
+	check := func(t *testing.T, p *Provider, m access.Machine) {
 		t.Helper()
 		status, err := p.Check(t.Context(), m)
 		if err != nil || status.Ready {
@@ -295,7 +295,7 @@ func TestNotReachable(t *testing.T) {
 		}
 		p := newProvider(t)
 		p.port = address.Port()
-		check(t, p, compute.Machine{Name: "machine", Address: address.Addr()})
+		check(t, p, access.Machine{Name: "machine", Address: address.Addr()})
 	})
 
 	t.Run("silent", func(t *testing.T) {
@@ -307,7 +307,7 @@ func TestNotReachable(t *testing.T) {
 				return client, nil
 			}
 			began := time.Now()
-			check(t, p, compute.Machine{Name: "machine"})
+			check(t, p, access.Machine{Name: "machine"})
 			if got := time.Since(began); got != 2*connectTimeout {
 				t.Errorf("two calls took %s, want %s", got, 2*connectTimeout)
 			}
@@ -316,22 +316,22 @@ func TestNotReachable(t *testing.T) {
 }
 
 func TestCancel(t *testing.T) {
-	for name, prepare := range map[string]func(t *testing.T, p *Provider, reached func()) compute.Machine{
-		"dial": func(t *testing.T, p *Provider, reached func()) compute.Machine {
+	for name, prepare := range map[string]func(t *testing.T, p *Provider, reached func()) access.Machine{
+		"dial": func(t *testing.T, p *Provider, reached func()) access.Machine {
 			p.dial = func(ctx context.Context, _, _ string) (net.Conn, error) {
 				reached()
 				<-ctx.Done()
 				return nil, ctx.Err()
 			}
-			return compute.Machine{Name: "machine"}
+			return access.Machine{Name: "machine"}
 		},
-		"handshake": func(t *testing.T, p *Provider, reached func()) compute.Machine {
+		"handshake": func(t *testing.T, p *Provider, reached func()) access.Machine {
 			return listen(t, p, func(conn net.Conn) {
 				reached()
 				_, _ = io.Copy(io.Discard, conn) // until the client gives up
 			})
 		},
-		"command": func(t *testing.T, p *Provider, reached func()) compute.Machine {
+		"command": func(t *testing.T, p *Provider, reached func()) access.Machine {
 			s := &server{command: func() {
 				reached()
 				<-t.Context().Done()
@@ -382,7 +382,7 @@ func TestCancelStuckConnection(t *testing.T) {
 		ctx, cancel := context.WithCancel(t.Context())
 		result := make(chan error, 1)
 		go func() {
-			_, err := p.Check(ctx, compute.Machine{Name: "machine"})
+			_, err := p.Check(ctx, access.Machine{Name: "machine"})
 			result <- err
 		}()
 
@@ -410,7 +410,7 @@ func TestQueueName(t *testing.T) {
 	for name, queue := range map[string]string{
 		"empty": "", "too long": strings.Repeat("x", maxQueue+1), "NUL byte": "a\x00b",
 	} {
-		if err := p.Start(t.Context(), compute.Machine{}, queue, jobs.Runner{}); err == nil {
+		if err := p.Start(t.Context(), access.Machine{}, queue, jobs.Runner{}); err == nil {
 			t.Errorf("%s: error = %v", name, err)
 		}
 	}
