@@ -3,8 +3,8 @@
 Every VM has one job. onejob is a small daemon that creates a fresh virtual
 machine for each CI job, and deletes it when the job is done.
 
-> **Status:** design stage. The provider interfaces exist, but there is no
-> daemon to run yet.
+> **Status:** early development. The machine pool and the provider interfaces
+> exist, but there are no providers and no daemon to run yet.
 
 ## Goals
 
@@ -18,12 +18,14 @@ machine for each CI job, and deletes it when the job is done.
 
 ## Providers
 
-onejob separates where jobs come from and where they run:
+onejob separates where jobs come from, where they run, and how it reaches the
+machines:
 
 | Kind    | First provider                       | Interface                                         |
 | ------- | ------------------------------------ | ------------------------------------------------- |
 | Jobs    | GitHub Actions, as runner scale sets | [`jobs.Provider`](internal/jobs/jobs.go)          |
 | Compute | Krystal Cloud                        | [`compute.Provider`](internal/compute/compute.go) |
+| Access  | SSH                                  | [`access.Provider`](internal/access/access.go)    |
 
 See [docs/design.md](docs/design.md) for how they work together.
 

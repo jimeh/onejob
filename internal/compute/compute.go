@@ -12,7 +12,8 @@ import (
 // Size, image, network and credentials are specific to a service, so they belong
 // to the configuration of an implementation and not to this interface.
 //
-// Methods must be safe for concurrent use.
+// Methods must be safe for concurrent use. They must return soon after their
+// context is canceled, because the pool waits for them.
 type Provider interface {
 	// Create requests a new machine and returns without waiting for it to boot.
 	//
@@ -24,6 +25,11 @@ type Provider interface {
 	// List returns every machine that belongs to this onejob installation,
 	// including those created before a restart. It must never return a machine
 	// that onejob did not create, because callers may delete any of them.
+	//
+	// It includes machines whose deletion has not finished, as StateStopped, so
+	// that it can be completed after a restart. It also includes every machine
+	// whose Create returned before List was called. An implementation whose
+	// service shows machines later must hide that delay.
 	List(ctx context.Context) ([]Machine, error)
 
 	// Delete permanently removes a machine and everything billed with it, such
@@ -43,10 +49,12 @@ type CreateRequest struct {
 
 // Machine is a machine as last reported by its provider.
 type Machine struct {
-	// ID identifies the machine to its provider.
-	ID        string
-	Name      string
-	State     State
+	// ID identifies the machine to its provider. It is the same in the results of
+	// Create and List.
+	ID    string
+	Name  string
+	State State
+	// CreatedAt is always set, because the pool deletes machines by age.
 	CreatedAt time.Time
 	// Address is where onejob reaches the machine over SSH. It is the zero Addr
 	// until the provider has assigned one.

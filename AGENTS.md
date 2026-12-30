@@ -6,9 +6,9 @@ it in the same change when behavior or a provider interface changes.
 
 ## Boundaries
 
-- `internal/jobs` and `internal/compute` define the provider interfaces. Nothing
-  specific to GitHub, Krystal or another service belongs in them, or in the
-  pool.
+- `internal/jobs`, `internal/compute` and `internal/access` define the provider
+  interfaces. Nothing specific to GitHub, Krystal or another service belongs in
+  them, or in `internal/pool`.
 - A provider implementation gets its own package below the interface it
   implements, such as `internal/compute/krystal`. Providers never import each
   other.
