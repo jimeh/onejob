@@ -137,13 +137,13 @@ func (e exitError) Error() string {
 }
 
 // Check implements access.Provider.
-func (p *Provider) Check(ctx context.Context, m compute.Machine) (access.Status, error) {
+func (p *Provider) Check(ctx context.Context, m access.Machine) (compute.Status, error) {
 	out, err := p.run(ctx, m, commonProgram+checkProgram, "", p.token)
 	if errors.Is(err, errUnreachable) {
-		return access.Status{}, nil
+		return compute.Status{}, nil
 	}
 	if err != nil {
-		return access.Status{}, err
+		return compute.Status{}, err
 	}
 
 	word, rest, _ := strings.Cut(out, "\n")
@@ -151,24 +151,24 @@ func (p *Provider) Check(ctx context.Context, m compute.Machine) (access.Status,
 	// Nothing may follow these two. It could be a queue, after something that a
 	// startup file of the shell printed.
 	case out == "booting\n":
-		return access.Status{}, nil
+		return compute.Status{}, nil
 	case out == "idle\n":
-		return access.Status{Ready: true}, nil
+		return compute.Status{Ready: true}, nil
 	case word == "queue":
 		// If the connection was lost, the start of the name could be another queue.
 		if queue, ok := strings.CutSuffix(rest, "\x00"); ok && queue != "" {
-			return access.Status{Ready: true, Queue: queue}, nil
+			return compute.Status{Ready: true, Queue: queue}, nil
 		}
 	case word == "failed":
 		if status, err := strconv.Atoi(rest); err == nil {
-			return access.Status{}, fmt.Errorf("ssh: the setup script failed with exit status %d", status)
+			return compute.Status{}, fmt.Errorf("ssh: the setup script failed with exit status %d", status)
 		}
 	}
-	return access.Status{}, errAnswer
+	return compute.Status{}, errAnswer
 }
 
 // Start implements access.Provider.
-func (p *Provider) Start(ctx context.Context, m compute.Machine, queue string, r jobs.Runner) error {
+func (p *Provider) Start(ctx context.Context, m access.Machine, queue string, r jobs.Runner) error {
 	if queue == "" || len(queue) > maxQueue || strings.Contains(queue, "\x00") {
 		return errors.New("ssh: the name of the queue is empty, too long or has a NUL byte")
 	}
@@ -181,7 +181,7 @@ func (p *Provider) Start(ctx context.Context, m compute.Machine, queue string, r
 // errUnreachable if it failed before the host key was verified.
 func (p *Provider) run(
 	ctx context.Context,
-	m compute.Machine,
+	m access.Machine,
 	program, stdin string,
 	args ...string,
 ) (out string, err error) {

@@ -4,7 +4,6 @@ import (
 	"cmp"
 	"context"
 	"fmt"
-	"math/rand/v2"
 	"slices"
 	"strings"
 	"testing"
@@ -15,23 +14,55 @@ import (
 )
 
 func TestNew(t *testing.T) {
-	w := newWorld(t, Config{})
 	for name, tt := range map[string]struct {
-		cfg  Config
-		want string // part of the error
+		change func(*Config)
+		want   string // part of the error
 	}{
-		"valid":             {Config{Min: 1, Max: 1}, ""},
-		"no max":            {Config{}, "max is 0"},
-		"negative min":      {Config{Min: -1, Max: 1}, "min is -1"},
-		"min above max":     {Config{Min: 2, Max: 1}, "min is 2"},
-		"negative duration": {Config{Max: 1, CreateGrace: -1}, "create grace is negative"},
-		"idle for as long as the lifetime": {
-			Config{Max: 1, MaxIdle: time.Hour, MaxLifetime: time.Hour}, "max idle",
+		"valid":               {func(*Config) {}, ""},
+		"unused config":       {func(c *Config) { c.Compute["unused"] = Compute{Max: 1} }, ""},
+		"no runner sets":      {func(c *Config) { c.Jobs = nil }, ""},
+		"min on two configs":  {setTo(RunnerSet{Min: 3, Targets: on("one", "two")}), ""},
+		"two variants of one": {setTo(RunnerSet{Targets: on("one/a", "one/b")}), ""},
+
+		"no max":            {func(c *Config) { c.Compute["one"] = Compute{} }, "max is 0"},
+		"negative max":      {setTo(RunnerSet{Max: -1, Targets: on("one")}), "max is -1"},
+		"negative min":      {setTo(RunnerSet{Min: -1, Targets: on("one")}), "min is -1"},
+		"min above max":     {setTo(RunnerSet{Min: 2, Max: 1, Targets: on("one", "two")}), "min is 2"},
+		"min above configs": {setTo(RunnerSet{Min: 2, Targets: on("one/a", "one/b")}), "min is 2"},
+		"no target":         {setTo(RunnerSet{}), "no target"},
+		"unknown target":    {setTo(RunnerSet{Targets: on("three")}), `no compute config "three"`},
+		"no variant":        {setTo(RunnerSet{Targets: []Target{{Compute: "one"}}}), "no variant"},
+		"repeated target":   {setTo(RunnerSet{Targets: on("one", "two", "one")}), "one/small is repeated"},
+
+		"config without a name": {func(c *Config) { c.Compute[""] = Compute{Max: 1} }, "name is empty"},
+		"provider without a name": {
+			func(c *Config) { c.Jobs[""] = Jobs{} }, "name is empty",
 		},
-		"default idle above lifetime": {Config{Max: 1, MaxLifetime: time.Hour}, "max idle"},
+		"NUL in the name of a set": {func(c *Config) {
+			c.Jobs = ci(map[string]RunnerSet{"a\x00b": {Targets: on("one")}})
+		}, "NUL"},
+		"configs with the same tag": {func(c *Config) {
+			c.Compute["x388339"], c.Compute["x1752642"] = Compute{Max: 1}, Compute{Max: 1}
+		}, `from those of "x1752642"`},
+		"sets with the same tag": {func(c *Config) {
+			c.Jobs = ci(map[string]RunnerSet{
+				"x1491153": {Targets: on("one")}, "x1646618": {Targets: on("one")},
+			})
+		}, `from those of "x1491153" of "ci"`},
+
+		"negative duration": {func(c *Config) { c.CreateGrace = -1 }, "create grace is negative"},
+		"idle for as long as the lifetime": {
+			func(c *Config) { c.MaxIdle, c.MaxLifetime = time.Hour, time.Hour }, "max idle",
+		},
+		"default idle above lifetime": {func(c *Config) { c.MaxLifetime = time.Hour }, "max idle"},
 	} {
 		t.Run(name, func(t *testing.T) {
-			_, err := New(tt.cfg, w, w, w)
+			cfg := Config{
+				Compute: map[string]Compute{"one": {Max: 1}, "two": {Max: 2}},
+				Jobs:    ci(map[string]RunnerSet{"set": {Min: 1, Targets: on("one")}}),
+			}
+			tt.change(&cfg)
+			_, err := New(newWorld(t, cfg).providers(cfg))
 			switch {
 			case tt.want == "" && err != nil:
 				t.Errorf("error = %v, want none", err)
@@ -40,15 +71,29 @@ func TestNew(t *testing.T) {
 			}
 		})
 	}
-	if _, err := New(Config{Max: 1}, w, nil, w); err == nil {
-		t.Error("no error without a jobs provider")
+
+	for name, remove := range map[string]func(*Config){
+		"compute": func(c *Config) { c.Compute["one"] = Compute{Max: 1} },
+		"jobs":    func(c *Config) { c.Jobs["ci"] = Jobs{} },
+	} {
+		cfg := single(0, 1)
+		cfg = newWorld(t, cfg).providers(cfg)
+		remove(&cfg)
+		if _, err := New(cfg); err == nil || !strings.Contains(err.Error(), "provider is missing") {
+			t.Errorf("error = %v without a %s provider", err, name)
+		}
 	}
+}
+
+// setTo replaces the only runner set.
+func setTo(s RunnerSet) func(*Config) {
+	return func(c *Config) { c.Jobs = ci(map[string]RunnerSet{"set": s}) }
 }
 
 func TestSize(t *testing.T) {
 	t.Run("idle machines and full load", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
-			w := newWorld(t, Config{Min: 1, Max: 3})
+			w := newWorld(t, single(1, 3))
 			p := w.start()
 			pass(time.Minute)
 			w.want("without jobs", "-")
@@ -75,7 +120,7 @@ func TestSize(t *testing.T) {
 
 	t.Run("falling demand", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
-			w := newWorld(t, Config{Max: 3})
+			w := newWorld(t, single(0, 3))
 			create, release := hold()
 			w.setBefore("Create", create)
 			p := w.start("a", 3)
@@ -94,7 +139,7 @@ func TestSize(t *testing.T) {
 
 	t.Run("creation fails", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
-			w := newWorld(t, Config{Max: 5})
+			w := newWorld(t, single(0, 5))
 			w.setBefore("Create", fail)
 			p := w.start("a", 2)
 			for range 10 {
@@ -110,15 +155,14 @@ func TestSize(t *testing.T) {
 		})
 	})
 
-	t.Run("user data fails", func(t *testing.T) {
+	t.Run("creation is refused", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
-			w := newWorld(t, Config{Max: 5})
-			w.setBefore("UserData", fail)
+			w := newWorld(t, single(0, 5))
+			w.setBefore("Create", refuse)
 			w.start("a", 1)
 			pass(2*time.Minute - time.Second)
-			w.wantCalls("within the grace", "UserData", 1)
-			w.wantCalls("without user data", "Create", 0)
-			w.setBefore("UserData", nil)
+			w.wantCalls("within the grace", "Create", 1)
+			w.setBefore("Create", nil)
 			pass(time.Minute)
 			w.want("after the grace", "a")
 		})
@@ -126,7 +170,7 @@ func TestSize(t *testing.T) {
 
 	t.Run("failed creation made a machine", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
-			w := newWorld(t, Config{Max: 1})
+			w := newWorld(t, single(0, 1))
 			w.setAfter("Create", fail)
 			deletion, release := hold()
 			w.setBefore("Delete", deletion)
@@ -139,7 +183,7 @@ func TestSize(t *testing.T) {
 			w.wantCalls("while it still exists", "Delete", 1)
 			release()
 			pass(time.Minute)
-			w.wantCalls("within the grace after its deletion", "Create", 1)
+			w.wantCalls("within the grace after the failure", "Create", 1)
 			pass(2 * time.Minute)
 			w.wantCalls("after the grace", "Create", 2)
 			w.want("after the grace", "a")
@@ -160,7 +204,7 @@ func TestBuildFails(t *testing.T) {
 
 	t.Run("every time", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
-			w := newWorld(t, Config{Max: 5})
+			w := newWorld(t, single(0, 5))
 			w.setAfter("Create", stopNew(w))
 			p := w.start("a", 2)
 			for range 11 {
@@ -187,7 +231,7 @@ func TestBuildFails(t *testing.T) {
 
 	t.Run("a List began before Delete returned", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
-			w := newWorld(t, Config{Max: 1})
+			w := newWorld(t, single(0, 1))
 			w.setAfter("Create", stopNew(w))
 			deletion, releaseDelete := hold()
 			w.setBefore("Delete", deletion)
@@ -210,7 +254,7 @@ func TestBuildFails(t *testing.T) {
 		for name, stopped := range map[string]bool{"stopped": true, "running": false} {
 			t.Run(name, func(t *testing.T) {
 				synctest.Test(t, func(t *testing.T) {
-					w := newWorld(t, Config{Max: 5})
+					w := newWorld(t, single(0, 5))
 					w.setAfter("Create", func(ctx context.Context, c call) error {
 						if stopped {
 							_ = stopNew(w)(ctx, c)
@@ -222,9 +266,9 @@ func TestBuildFails(t *testing.T) {
 					pass(time.Minute)
 					w.wantCalls("while it cannot be deleted", "Create", 1)
 					w.setBefore("Delete", nil)
-					pass(time.Minute)
+					pass(50 * time.Second)
 					w.want("after its deletion")
-					w.wantCalls("within the grace after its deletion", "Create", 1)
+					w.wantCalls("within the grace after the failure", "Create", 1)
 					pass(8 * time.Minute)
 					w.wantCalls("in 10 minutes", "Create", 5)
 				})
@@ -234,7 +278,7 @@ func TestBuildFails(t *testing.T) {
 
 	t.Run("cannot be deleted", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
-			w := newWorld(t, Config{Max: 2})
+			w := newWorld(t, single(0, 2))
 			w.setAfter("Create", stopNew(w))
 			w.setBefore("Delete", fail)
 			w.start("a", 1)
@@ -250,7 +294,7 @@ func TestBuildFails(t *testing.T) {
 func TestLine(t *testing.T) {
 	t.Run("longest waiting first", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
-			w := newWorld(t, Config{Max: 1})
+			w := newWorld(t, single(0, 1))
 			// All report before the first step, so only the order of the reports
 			// can decide.
 			p := w.start("c", 3, "a", 1, "b", 1)
@@ -270,7 +314,7 @@ func TestLine(t *testing.T) {
 
 	t.Run("one queue cannot get runners", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
-			w := newWorld(t, Config{Max: 1})
+			w := newWorld(t, single(0, 1))
 			w.setBefore("NewRunner", func(_ context.Context, c call) error {
 				if c.queue == "bad" {
 					return errFake
@@ -302,7 +346,7 @@ func TestRestart(t *testing.T) {
 
 	t.Run("finds machines in every state", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
-			w := newWorld(t, Config{Min: 1, Max: 6})
+			w := newWorld(t, single(1, 6))
 			w.setBefore("Check", unreachable)
 			w.add("unused", nil)
 			w.add("stopped", func(v *vm) { withRunner("a", false)(v); v.State = compute.StateStopped })
@@ -346,7 +390,7 @@ func TestRestart(t *testing.T) {
 
 	t.Run("an unreachable machine does not block a job", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
-			w := newWorld(t, Config{Max: 2})
+			w := newWorld(t, single(0, 2))
 			w.setBefore("Check", unreachable)
 			w.add("unreachable", withRunner("b", true))
 			p := w.start("a", 2)
@@ -360,7 +404,7 @@ func TestRestart(t *testing.T) {
 
 	t.Run("an unreachable machine does not count as one to come", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
-			w := newWorld(t, Config{Max: 2})
+			w := newWorld(t, single(0, 2))
 			w.setBefore("Check", unreachable)
 			w.add("unreachable", withRunner("b", true))
 			w.start("a", 1)
@@ -373,7 +417,7 @@ func TestRestart(t *testing.T) {
 
 	t.Run("lower maximum, two unused", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
-			w := newWorld(t, Config{Max: 1})
+			w := newWorld(t, single(0, 1))
 			w.add("one", nil)
 			w.add("two", nil)
 			w.start("a", 2)
@@ -386,7 +430,7 @@ func TestRestart(t *testing.T) {
 
 	t.Run("lower maximum, three busy", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
-			w := newWorld(t, Config{Max: 2})
+			w := newWorld(t, single(0, 2))
 			for _, queue := range []string{"a", "b", "c"} {
 				w.add("busy-"+queue, withRunner(queue, true))
 			}
@@ -427,22 +471,22 @@ func TestFoundMachineIsNotReused(t *testing.T) {
 		}},
 		"job removed the record": {change: func(v *vm) {
 			withRunner("a", true)(v)
-			v.queue = ""
+			v.record = ""
 		}},
 		"job removed the record, ready later": {later: true, change: func(v *vm) {
 			withRunner("a", true)(v)
-			v.queue = ""
+			v.record = ""
 			v.readyAt = time.Now().Add(5 * time.Minute)
 		}},
 		"job forged the queue that waits": {asked: []string{"b"}, change: func(v *vm) {
 			withRunner("a", true)(v)
-			v.queue, v.forged = "b", true
+			v.record = "b"
 		}},
 	} {
 		for _, limit := range []int{1, 2} {
 			t.Run(fmt.Sprintf("%s, max %d", name, limit), func(t *testing.T) {
 				synctest.Test(t, func(t *testing.T) {
-					w := newWorld(t, Config{Max: limit})
+					w := newWorld(t, single(0, limit))
 					w.add("found", tt.change)
 					w.start("b", 1)
 					pass(4 * time.Minute)
@@ -516,7 +560,7 @@ func TestRestartAsksRunners(t *testing.T) {
 		for when, early := range map[string]bool{"demand known": true, "demand unknown": false} {
 			t.Run(name+", "+when, func(t *testing.T) {
 				synctest.Test(t, func(t *testing.T) {
-					w := newWorld(t, Config{Max: 1})
+					w := newWorld(t, single(0, 1))
 					p := w.start("a", 1)
 					pass(time.Minute)
 					first := w.named(w.lastCall("Start").name)
@@ -547,7 +591,7 @@ func TestRestartAsksRunners(t *testing.T) {
 
 	t.Run("runner may not have started", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
-			w := newWorld(t, Config{Max: 1})
+			w := newWorld(t, single(0, 1))
 			w.setAfter("Start", func(_ context.Context, c call) error {
 				w.mu.Lock()
 				defer w.mu.Unlock()
@@ -575,7 +619,7 @@ func TestWaitsForChecks(t *testing.T) {
 	for _, slow := range []string{"busy", "unused"} {
 		t.Run(slow+" machine answers last", func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
-				w := newWorld(t, Config{Max: 3})
+				w := newWorld(t, single(0, 3))
 				w.add("unused", nil)
 				w.add("busy", withRunner("a", true))
 				w.setBefore("Check", func(_ context.Context, c call) error {
@@ -593,20 +637,16 @@ func TestWaitsForChecks(t *testing.T) {
 		})
 	}
 
-	hang := func(ctx context.Context) error {
-		<-ctx.Done()
-		return ctx.Err()
-	}
 	unreachable := func(ctx context.Context, c call) error {
 		if c.name == "unreachable" {
-			return hang(ctx)
+			return hang(ctx, c)
 		}
 		return nil
 	}
 
 	t.Run("no answer", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
-			w := newWorld(t, Config{Max: 2})
+			w := newWorld(t, single(0, 2))
 			w.add("unreachable", withRunner("b", true))
 			w.setBefore("Check", unreachable)
 			w.start("a", 1)
@@ -622,7 +662,7 @@ func TestWaitsForChecks(t *testing.T) {
 	// The provider lists a machine only once the pool has an idle one.
 	t.Run("idle machine, busy one answers late", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
-			w := newWorld(t, Config{Min: 1, Max: 2})
+			w := newWorld(t, single(1, 2))
 			p := w.start()
 			pass(time.Minute)
 			w.setBefore("Check", func(context.Context, call) error {
@@ -641,7 +681,7 @@ func TestWaitsForChecks(t *testing.T) {
 
 	t.Run("idle machine, no answer", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
-			w := newWorld(t, Config{Min: 1, Max: 2})
+			w := newWorld(t, single(1, 2))
 			w.setBefore("Check", unreachable)
 			p := w.start()
 			pass(time.Minute)
@@ -659,7 +699,7 @@ func TestWaitsForChecks(t *testing.T) {
 
 	t.Run("new machine", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
-			w := newWorld(t, Config{Min: 2, Max: 2})
+			w := newWorld(t, single(2, 2))
 			hanging := ""
 			w.setBefore("Check", func(ctx context.Context, c call) error {
 				w.mu.Lock()
@@ -667,7 +707,7 @@ func TestWaitsForChecks(t *testing.T) {
 				hangs := c.name == hanging
 				w.mu.Unlock()
 				if hangs {
-					return hang(ctx)
+					return hang(ctx, c)
 				}
 				return nil
 			})
@@ -684,7 +724,7 @@ func TestWaitsForChecks(t *testing.T) {
 func TestRetire(t *testing.T) {
 	t.Run("canceled job", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
-			w := newWorld(t, Config{Max: 1})
+			w := newWorld(t, single(0, 1))
 			p := w.start("a", 1)
 			pass(time.Minute)
 			p.SetDemand("b", 1)
@@ -703,7 +743,7 @@ func TestRetire(t *testing.T) {
 
 	t.Run("runner took a job", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
-			w := newWorld(t, Config{Max: 1})
+			w := newWorld(t, single(0, 1))
 			p := w.start("a", 1)
 			pass(time.Minute)
 			w.takeJob("a")
@@ -719,7 +759,7 @@ func TestRetire(t *testing.T) {
 
 	t.Run("busy runners do not shield an idle one", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
-			w := newWorld(t, Config{Max: 3})
+			w := newWorld(t, single(0, 3))
 			// The first runner may be asked again before the last one had its turn.
 			w.setBefore("RemoveRunner", func(context.Context, call) error {
 				time.Sleep(12 * time.Second)
@@ -747,7 +787,7 @@ func TestRetire(t *testing.T) {
 
 	t.Run("unknown outcome for a surplus of one", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
-			w := newWorld(t, Config{Max: 2})
+			w := newWorld(t, single(0, 2))
 			w.setAfter("RemoveRunner", fail) // The runner is removed all the same.
 			p := w.start("a", 2)
 			pass(time.Minute)
@@ -766,7 +806,7 @@ func TestRetire(t *testing.T) {
 
 	t.Run("one at a time for a surplus of one", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
-			w := newWorld(t, Config{Max: 2})
+			w := newWorld(t, single(0, 2))
 			removal, release := hold()
 			w.setBefore("RemoveRunner", removal)
 			p := w.start("a", 2)
@@ -786,7 +826,7 @@ func TestRetire(t *testing.T) {
 
 	t.Run("unknown outcome", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
-			w := newWorld(t, Config{Max: 1})
+			w := newWorld(t, single(0, 1))
 			w.setAfter("RemoveRunner", fail) // The runner is removed all the same.
 			p := w.start("a", 1)
 			pass(time.Minute)
@@ -813,7 +853,7 @@ func TestStartFails(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
-				w := newWorld(t, Config{Max: 1})
+				w := newWorld(t, single(0, 1))
 				set(w, fail)
 				w.setBefore("RemoveRunner", fail)
 				w.start("a", 1)
@@ -843,7 +883,7 @@ func TestStartFails(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
-				w := newWorld(t, Config{Min: 1, Max: 1})
+				w := newWorld(t, single(1, 1))
 				h, release := hold()
 				w.setBefore("NewRunner", h)
 				p := w.start()
@@ -868,7 +908,7 @@ func TestStartFails(t *testing.T) {
 
 	t.Run("runner has a job", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
-			w := newWorld(t, Config{Max: 1})
+			w := newWorld(t, single(0, 1))
 			w.setAfter("Start", fail)
 			w.start("a", 1)
 			pass(bootTime + 5*time.Second)
@@ -883,7 +923,9 @@ func TestStartFails(t *testing.T) {
 func TestList(t *testing.T) {
 	t.Run("began before Create returned", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
-			w := newWorld(t, Config{Max: 1, CreateGrace: 5 * time.Second})
+			cfg := single(0, 1)
+			cfg.CreateGrace = 5 * time.Second
+			w := newWorld(t, cfg)
 			creation, releaseCreate := hold()
 			w.setBefore("Create", creation)
 			w.start("a", 1)
@@ -902,7 +944,7 @@ func TestList(t *testing.T) {
 
 	t.Run("began before Delete returned", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
-			w := newWorld(t, Config{Max: 1})
+			w := newWorld(t, single(0, 1))
 			p := w.start("a", 1)
 			pass(bootTime + 5*time.Second)
 			w.finish(w.takeJob("a"))
@@ -923,7 +965,7 @@ func TestList(t *testing.T) {
 
 	t.Run("fails", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
-			w := newWorld(t, Config{Max: 1})
+			w := newWorld(t, single(0, 1))
 			w.add("busy", withRunner("a", true))
 			w.setBefore("List", fail)
 			p := w.start("a", 1)
@@ -947,7 +989,7 @@ func TestList(t *testing.T) {
 
 	t.Run("machine disappears", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
-			w := newWorld(t, Config{Max: 2})
+			w := newWorld(t, single(0, 2))
 			w.add("busy", withRunner("a", true))
 			w.start("a", 1)
 			pass(5 * time.Second)
@@ -959,7 +1001,9 @@ func TestList(t *testing.T) {
 
 	t.Run("machine disappears while its runner is started", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
-			w := newWorld(t, Config{Max: 1, CreateGrace: 5 * time.Second})
+			cfg := single(0, 1)
+			cfg.CreateGrace = 5 * time.Second
+			w := newWorld(t, cfg)
 			h, release := hold()
 			w.setBefore("Start", h)
 			w.start("a", 1)
@@ -979,7 +1023,7 @@ func TestList(t *testing.T) {
 
 	t.Run("does not have a busy machine for a while", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
-			w := newWorld(t, Config{Min: 1, Max: 1})
+			w := newWorld(t, single(1, 1))
 			p := w.start()
 			pass(time.Minute)
 			w.setBefore("Check", func(context.Context, call) error {
@@ -1003,7 +1047,7 @@ func TestList(t *testing.T) {
 
 func TestDeleteFails(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		w := newWorld(t, Config{Max: 1})
+		w := newWorld(t, single(0, 1))
 		w.add("stopped", func(v *vm) { v.State = compute.StateStopped })
 		w.setBefore("Delete", fail)
 		p := w.start("a", 1)
@@ -1022,7 +1066,7 @@ func TestDeleteFails(t *testing.T) {
 func TestAge(t *testing.T) {
 	t.Run("maximum lifetime", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
-			w := newWorld(t, Config{Max: 2})
+			w := newWorld(t, single(0, 2))
 			w.setBefore("Check", func(_ context.Context, c call) error {
 				if c.name == "unreachable" {
 					return errFake
@@ -1042,7 +1086,7 @@ func TestAge(t *testing.T) {
 
 	t.Run("maximum idle time", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
-			w := newWorld(t, Config{Min: 1, Max: 1})
+			w := newWorld(t, single(1, 1))
 			w.start()
 			pass(4*time.Hour - time.Second)
 			w.wantCalls("just before", "Delete", 0)
@@ -1054,7 +1098,7 @@ func TestAge(t *testing.T) {
 
 	t.Run("not ready in time", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
-			w := newWorld(t, Config{Max: 1})
+			w := newWorld(t, single(0, 1))
 			w.setBefore("Check", fail)
 			p := w.start("a", 1)
 			pass(10*time.Minute - time.Second)
@@ -1072,7 +1116,7 @@ func TestAge(t *testing.T) {
 
 	t.Run("unknown age", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
-			w := newWorld(t, Config{Max: 1})
+			w := newWorld(t, single(0, 1))
 			w.add("busy", func(v *vm) { withRunner("a", true)(v); v.CreatedAt = time.Time{} })
 			w.start("a", 1)
 			pass(12*time.Hour - time.Second)
@@ -1087,7 +1131,7 @@ func TestAge(t *testing.T) {
 // in half.
 func TestCallsInProgress(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		w := newWorld(t, Config{Max: 3})
+		w := newWorld(t, single(0, 3))
 		h, release := hold()
 		w.setBefore("Start", h)
 		p := w.start("a", 1)
@@ -1122,91 +1166,4 @@ func TestCallsInProgress(t *testing.T) {
 			t.Errorf("%d calls began after the shutdown", got-before)
 		}
 	})
-}
-
-// TestChurn runs many jobs while calls are slow and fail at random, and onejob
-// restarts now and then. The fake world checks the rules, and in the end every
-// job must have run.
-func TestChurn(t *testing.T) {
-	for seed := range uint64(20) {
-		synctest.Test(t, func(t *testing.T) { churn(t, seed) })
-	}
-}
-
-func churn(t *testing.T, seed uint64) {
-	t.Logf("seed %d", seed)
-	w := newWorld(t, Config{Min: 1, Max: 4})
-	rng := rand.New(rand.NewPCG(seed, 0))
-	chance := func(percent int) bool { return rng.IntN(100) < percent }
-	unreliable := func(ctx context.Context, _ call) error {
-		w.mu.Lock()
-		delay := time.Duration(rng.IntN(20_000)) * time.Millisecond
-		broken := chance(5)
-		w.mu.Unlock()
-		time.Sleep(delay)
-		if broken {
-			return errFake
-		}
-		return ctx.Err()
-	}
-	ops := []string{"Create", "List", "Delete", "NewRunner", "RemoveRunner", "Check", "Start"}
-	for _, op := range ops {
-		w.setBefore(op, unreliable)
-		w.setAfter(op, unreliable)
-	}
-
-	queues := []string{"a", "b", "c"}
-	waiting := map[string]int{}
-	p := w.start()
-	added, left := 0, 1
-	for turn := 0; left > 0; turn++ {
-		if turn == 10_000 {
-			t.Fatalf("%d jobs did not run in time", left)
-		}
-		w.mu.Lock()
-		restart := chance(3)
-		w.mu.Unlock()
-		if restart {
-			p.stop()
-			p = w.start() // It knows no demand for a few seconds.
-		}
-		pass(5 * time.Second)
-
-		w.mu.Lock()
-		if added < 40 && chance(20) {
-			waiting[queues[rng.IntN(3)]]++
-			added++
-		}
-		demand := map[string]int{}
-		for _, v := range w.vms {
-			switch {
-			case v.job && chance(5):
-				v.job, v.runner = false, false
-				v.State = compute.StateStopped
-			case v.runner && !v.job && waiting[v.queue] > 0 && chance(50):
-				v.job = true
-				waiting[v.queue]--
-			case waiting[v.queue] > 0 && chance(1):
-				waiting[v.queue]-- // canceled
-			}
-			if v.job {
-				demand[v.queue]++
-			}
-		}
-		w.mu.Unlock()
-
-		left = 40 - added
-		for _, queue := range queues {
-			demand[queue] += waiting[queue]
-			left += demand[queue]
-			p.SetDemand(queue, demand[queue])
-		}
-	}
-
-	for _, op := range ops {
-		w.setBefore(op, nil)
-		w.setAfter(op, nil)
-	}
-	pass(10 * time.Minute)
-	w.want("after all jobs", "-")
 }

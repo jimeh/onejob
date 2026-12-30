@@ -4,8 +4,8 @@ Every VM has one job. onejob is a small daemon that creates a fresh virtual
 machine for each CI job, and deletes it when the job is done.
 
 > **Status:** early development. The machine pool, the provider interfaces and
-> access over SSH exist, but there are no jobs or compute providers and no
-> daemon to run yet.
+> access over SSH exist, but there are no jobs providers, no drivers for a cloud
+> and no daemon to run yet.
 
 ## Goals
 
@@ -22,11 +22,16 @@ machine for each CI job, and deletes it when the job is done.
 onejob separates where jobs come from, where they run, and how it reaches the
 machines:
 
-| Kind    | First provider                       | Interface                                         |
-| ------- | ------------------------------------ | ------------------------------------------------- |
-| Jobs    | GitHub Actions, as runner scale sets | [`jobs.Provider`](internal/jobs/jobs.go)          |
-| Compute | Krystal Cloud                        | [`compute.Provider`](internal/compute/compute.go) |
-| Access  | SSH                                  | [`access.Provider`](internal/access/access.go)    |
+| Kind    | First provider                       | Interface                                      |
+| ------- | ------------------------------------ | ---------------------------------------------- |
+| Jobs    | GitHub Actions, as runner scale sets | [`jobs.Provider`](internal/jobs/jobs.go)       |
+| Compute | Krystal Cloud, as virtual machines   | [`vm.Driver`](internal/compute/vm/vm.go)       |
+| Access  | SSH                                  | [`access.Provider`](internal/access/access.go) |
+
+There can be several compute services at once. If one is full or does not work,
+jobs run on the next one. A driver and an access provider together make a
+[`compute.Provider`](internal/compute/compute.go), which other kinds of machines
+can implement directly.
 
 See [docs/design.md](docs/design.md) for how they work together.
 

@@ -9,11 +9,14 @@ it in the same change when behavior or a provider interface changes.
 - `internal/jobs`, `internal/compute` and `internal/access` define the provider
   interfaces. Nothing specific to GitHub, Krystal or another service belongs in
   them, or in `internal/pool`.
-- A provider implementation gets its own package below the interface it
-  implements, such as `internal/compute/krystal`. Providers never import each
-  other.
+- `internal/compute/vm` is the layer for virtual machines. User data, addresses
+  and SSH belong there and in `internal/access`, never in `internal/pool` or the
+  interface in `internal/compute`.
+- An implementation gets its own package below the interface it implements, such
+  as `internal/compute/vm/krystal` for a driver of virtual machines. They never
+  import each other.
 - Before changing an interface, check that a CI system that is polled, such as
-  GitLab, or another cloud could still implement it.
+  GitLab, another cloud, or Kubernetes pods could still implement it.
 
 ## Hazards
 
@@ -26,8 +29,9 @@ it in the same change when behavior or a provider interface changes.
 - The test machines in `internal/access/ssh` are containers with systemd. Never
   run them with `--privileged`, and never use `/proc/sysrq-trigger` in code that
   runs on a machine. Either one can affect the host.
-- `/var/lib/onejob` on a machine and the way its host key is derived must stay
-  compatible, because a new version finds machines of an older one.
+- `/var/lib/onejob` on a machine, the way its host key is derived and the format
+  of its name in `internal/compute/name.go` must stay compatible, because a new
+  version finds machines of an older one.
 - CI for this repository stays on GitHub-hosted runners.
 
 ## Commands

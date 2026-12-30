@@ -1,6 +1,7 @@
 package pool
 
 import (
+	"cmp"
 	"context"
 	"slices"
 	"time"
@@ -11,20 +12,17 @@ import (
 // step is the only place that decides what happens to machines. It starts calls
 // but does not wait for them. The result of a call leads to another step.
 func (p *Pool) step(ctx context.Context, now time.Time) {
-	if !p.listed {
-		// Machines of an earlier process may exist.
-		return
-	}
-
 	p.expire(now)
 	for _, q := range p.queues {
 		p.track(q, now)
 	}
+	p.queues = slices.DeleteFunc(p.queues, func(q *queue) bool {
+		return q.demand == 0 && p.covered(q.set, q.name) == 0 && !now.Before(q.retryAt)
+	})
 	p.retire(ctx, now)
-	if !p.recovering() {
-		p.assign(ctx, now)
-		p.resize(ctx, now)
-	}
+	p.assign(ctx, now)
+	p.shrink(now)
+	p.grow(ctx, now)
 
 	for _, m := range p.machines {
 		if !m.due(now) {
@@ -49,12 +47,16 @@ func (p *Pool) expire(now time.Time) {
 			continue
 		}
 		if reason := p.unusable(m, now); reason != "" {
-			m.failed = m.phase == booting && m.State == compute.StateStopped
 			if m.phase == booting {
 				// The setup may be broken, or the machine cannot be reached.
-				p.log.Warn("machine was never ready", "machine", m.Name, "reason", reason)
+				m.log.Warn("machine was never ready", "reason", reason)
+				m.target.failedAt = now
+				if m.State == compute.StateStopped {
+					m.failed = true
+					m.target.restUntil = now.Add(p.cfg.CreateGrace)
+				}
 			}
-			p.discard(m, reason)
+			m.discard(reason)
 		}
 	}
 }
@@ -78,7 +80,7 @@ func (p *Pool) unusable(m *machine, now time.Time) string {
 // track updates the place of a queue in the line, and since when it has more
 // runners than jobs.
 func (p *Pool) track(q *queue, now time.Time) {
-	covered := p.covered(q.name)
+	covered := p.covered(q.set, q.name)
 
 	if q.demand <= covered {
 		q.place = 0
@@ -97,10 +99,16 @@ func (p *Pool) track(q *queue, now time.Time) {
 // retire takes back machines from queues that have more runners than jobs. Such
 // a runner would wait for a job until its machine is too old.
 func (p *Pool) retire(ctx context.Context, now time.Time) {
-	// A doubtful runner may be removed already, so its queue cannot rely on it
-	// even if it has enough jobs again.
 	for _, m := range p.machines {
-		if m.phase == assigned && m.doubtful && m.due(now) {
+		// Without a runner set there is nobody to ask, so the machine is left alone
+		// until it stops.
+		if m.phase != assigned || m.set == nil || !m.due(now) {
+			continue
+		}
+		// A doubtful runner may be removed already, so its queue cannot rely on it
+		// even if it has enough jobs again. While the service is down, nothing else
+		// shows that a runner is done.
+		if m.doubtful || p.down(m.service, now) && now.Sub(m.askedAt) >= p.cfg.RetireAfter {
 			p.removeRunner(ctx, m, now)
 		}
 	}
@@ -109,10 +117,10 @@ func (p *Pool) retire(ctx context.Context, now time.Time) {
 		if q.surplusSince.IsZero() || now.Sub(q.surplusSince) < p.cfg.RetireAfter {
 			continue
 		}
-		surplus := p.covered(q.name) - q.demand
+		surplus := p.covered(q.set, q.name) - q.demand
 		var candidates []*machine
 		for _, m := range p.machines {
-			if m.phase != assigned || m.queue != q.name {
+			if m.phase != assigned || m.set != q.set || m.queue != q.name {
 				continue
 			}
 			if m.busy || m.doubtful {
@@ -134,22 +142,30 @@ func (p *Pool) retire(ctx context.Context, now time.Time) {
 	}
 }
 
-// recovering reports whether a machine that List found was not checked yet. It
-// may already run the job that a queue seems to wait for. The first check settles
-// that, or sets retryAt if it could not tell.
-func (p *Pool) recovering() bool {
-	return slices.ContainsFunc(p.machines, func(m *machine) bool {
-		return m.phase == unknown && m.canCheck() && m.retryAt.IsZero()
-	})
+// line returns the queues that wait for a machine and may get one, those that
+// have waited longest first. Queues that cannot get a runner at the moment are
+// separate, because they must not hold up others.
+func (p *Pool) line(now time.Time) (ready, paused []*queue) {
+	for _, q := range p.queues {
+		switch {
+		case q.place == 0 || p.held(q.set):
+		case now.Before(q.retryAt):
+			paused = append(paused, q)
+		default:
+			ready = append(ready, q)
+		}
+	}
+	byPlace := func(a, b *queue) int { return cmp.Compare(a.place, b.place) }
+	slices.SortFunc(ready, byPlace)
+	slices.SortFunc(paused, byPlace)
+	return ready, paused
 }
 
 // assign gives idle machines to the queues that have waited longest.
 func (p *Pool) assign(ctx context.Context, now time.Time) {
-	// Idle machines are only created below the maximum. The limit here matters if
-	// the provider does not list a machine for a while, and it shows up again.
-	for p.taken() < p.cfg.Max {
-		q, m := p.nextQueue(now), p.oldestIdle()
-		if q == nil || m == nil {
+	for {
+		q, m := p.nextStart(now)
+		if q == nil {
 			return
 		}
 		m.phase = starting
@@ -160,69 +176,182 @@ func (p *Pool) assign(ctx context.Context, now time.Time) {
 	}
 }
 
-func (p *Pool) nextQueue(now time.Time) *queue {
-	var next *queue
-	for _, q := range p.queues {
-		if q.place == 0 || now.Before(q.retryAt) {
+// nextStart returns the first queue in the line that can have a machine, and the
+// oldest machine for it.
+func (p *Pool) nextStart(now time.Time) (*queue, *machine) {
+	ready, _ := p.line(now)
+	for _, q := range ready {
+		// Idle machines are only created below the maximum. The limits here matter
+		// if a provider does not list a machine for a while, and it shows up again.
+		if q.set.max > 0 && p.taken(of(q.set)) >= q.set.max {
 			continue
 		}
-		if next == nil || q.place < next.place {
-			next = q
+		var oldest *machine
+		for _, m := range p.machines {
+			if m.set == q.set && m.phase == idle && p.taken(at(m.service)) < m.service.max &&
+				(oldest == nil || m.CreatedAt.Before(oldest.CreatedAt)) {
+				oldest = m
+			}
+		}
+		if oldest != nil {
+			return q, oldest
 		}
 	}
-	return next
+	return nil, nil
 }
 
-func (p *Pool) oldestIdle() *machine {
-	var oldest *machine
-	for _, m := range p.machines {
-		if m.phase == idle && (oldest == nil || m.CreatedAt.Before(oldest.CreatedAt)) {
-			oldest = m
+// shrink deletes machines without a queue that are above a limit, or that nobody
+// needs.
+func (p *Pool) shrink(now time.Time) {
+	for _, s := range p.services {
+		p.trim(at(s), s.max-p.taken(at(s)))
+	}
+	for _, s := range p.sets {
+		if s.max > 0 {
+			p.trim(of(s), s.max-p.taken(of(s)))
+		}
+		if !p.held(s) {
+			p.trim(p.reliable(s, now), p.waitingIn(s)+s.min)
 		}
 	}
-	return oldest
 }
 
-// resize deletes machines that nobody needs, and creates those that are missing.
-func (p *Pool) resize(ctx context.Context, now time.Time) {
-	need := p.cfg.Min
-	for _, q := range p.queues {
-		need += p.waiting(q)
+// trim deletes machines without a queue until only so many are left.
+func (p *Pool) trim(match filter, keep int) {
+	machines := p.unused(match)
+	for _, m := range machines[:max(0, len(machines)-max(0, keep))] {
+		if !m.busy { // Otherwise it goes once its check ended.
+			m.discard("not needed")
+		}
 	}
+}
 
-	keep := max(0, min(need, p.cfg.Max-p.taken()))
-	excess := p.count(booting, idle) - keep
-	for _, ph := range []phase{booting, idle} {
-		for _, m := range slices.Backward(p.machines) {
-			if m.phase != ph || excess <= 0 {
+// want is a number of machines that a runner set should have for one purpose.
+type want struct {
+	set *set
+	n   int
+}
+
+// grow creates machines that are missing.
+func (p *Pool) grow(ctx context.Context, now time.Time) {
+	createOn := func(targets func(*set) []*target) func(*set) bool {
+		return func(s *set) bool {
+			if s.max > 0 && p.count(of(s)) >= s.max {
+				return false
+			}
+			for _, t := range targets(s) {
+				if p.count(at(t.service)) < t.service.max {
+					p.create(ctx, s, t)
+					return true
+				}
+			}
+			return false
+		}
+	}
+	// A failed target comes after the good ones of all sets. Otherwise a set that
+	// always fails could take a shared place again and again.
+	onGood := createOn(func(s *set) []*target { good, _ := p.usable(s, now); return good })
+	onFailed := createOn(func(s *set) []*target { _, failed := p.usable(s, now); return failed })
+
+	ready, paused := p.line(now)
+	var waiting []want
+	for _, q := range slices.Concat(ready, paused) {
+		waiting = append(waiting, want{q.set, p.waiting(q)})
+	}
+	p.fill(waiting, now, onGood)
+	p.fill(waiting, now, onFailed)
+	p.fill(waiting[:len(ready)], now, p.roomMaker(now))
+
+	// Jobs come first, so what is left can wait for them.
+	var spare []want
+	for _, s := range p.sets {
+		if s.min > 0 && !p.held(s) {
+			spare = append(spare, want{s, p.waitingIn(s) + s.min})
+		}
+	}
+	p.fill(spare, now, onGood)
+	p.fill(spare, now, onFailed)
+}
+
+// fill calls get for the machines that are wanted and not to come yet, one for
+// each want and round. A want for which get does nothing is given up, so it
+// neither blocks the others nor costs more the larger it is.
+func (p *Pool) fill(wants []want, now time.Time, get func(*set) bool) {
+	coming := map[*set]int{}
+	for _, w := range wants {
+		coming[w.set] = p.count(p.reliable(w.set, now), idle, booting, creating, lost)
+	}
+	for len(wants) > 0 {
+		var next []want
+		for _, w := range wants {
+			if w.n == 0 {
 				continue
 			}
-			excess--
-			if !m.busy { // Otherwise it goes once its check ended.
-				p.discard(m, "not needed")
+			if coming[w.set] > 0 {
+				coming[w.set]--
+			} else if !get(w.set) {
+				continue
 			}
+			next = append(next, want{w.set, w.n - 1})
 		}
-	}
-
-	// A lost machine counts as one to come, so that a Create that always fails is
-	// not repeated until the maximum is reached.
-	coming := p.count(idle, booting, creating, lost)
-	for _, m := range p.machines {
-		// A failed machine will be lost once it is deleted. One that cannot be
-		// deleted for long must not hold up a job.
-		if m.phase == deleting && m.failed && now.Sub(m.since) < p.cfg.ReadyTimeout {
-			coming++
-		}
-	}
-	for range min(need-coming, p.cfg.Max-len(p.machines)) {
-		p.create(ctx)
+		wants = next
 	}
 }
 
-// discard marks a machine for deletion.
-func (p *Pool) discard(m *machine, reason string) {
-	p.log.Info("deleting machine",
-		"machine", m.Name, "phase", m.phase, "queue", m.queue, "reason", reason)
-	m.phase = deleting
-	m.retryAt = time.Time{}
+// roomMaker returns a function that finds a place for a job on a service that is
+// full. The machine for the job is created in a later step, once the place is
+// free. Until then every step finds the same place again.
+func (p *Pool) roomMaker(now time.Time) func(*set) bool {
+	plannedAt := map[*service]int{}
+	plannedFor := map[*set]int{}
+	return func(s *set) bool {
+		if s.max > 0 && p.count(of(s))+plannedFor[s] >= s.max {
+			return false
+		}
+		// All of them are full, because the job did not get a machine.
+		good, failed := p.usable(s, now)
+		targets := slices.Concat(good, failed)
+
+		i := slices.IndexFunc(targets, func(t *target) bool {
+			return p.count(func(m *machine) bool {
+				// A place may not become free soon if the deletion failed before.
+				return m.service == t.service && m.retryAt.IsZero()
+			}, deleting) > plannedAt[t.service]
+		})
+		if i < 0 {
+			i = slices.IndexFunc(targets, func(t *target) bool {
+				m := p.dispensable(t.service, now)
+				if m != nil {
+					m.discard("a job of another runner set needs its place")
+				}
+				return m != nil
+			})
+		}
+		if i < 0 {
+			return false
+		}
+		plannedAt[targets[i].service]++
+		plannedFor[s]++
+		return true
+	}
+}
+
+// dispensable returns a machine that can be deleted at a service without a job
+// having to wait for it, or nil if there is none.
+func (p *Pool) dispensable(s *service, now time.Time) *machine {
+	for _, m := range p.unused(at(s)) {
+		if m.busy {
+			continue
+		}
+		needed := 0
+		for _, q := range p.queues {
+			if q.set == m.set && !now.Before(q.retryAt) {
+				needed += p.waiting(q)
+			}
+		}
+		if p.count(p.reliable(m.set, now), idle, booting) > needed {
+			return m
+		}
+	}
+	return nil
 }
