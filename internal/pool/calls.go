@@ -88,7 +88,7 @@ func (p *Pool) applyList(s *service, found []compute.Machine, began time.Time) {
 		}
 		m.log.Info("machine is gone", "phase", m.phase, "queue", m.queue)
 		if m.phase == booting {
-			m.target.failedAt = now
+			p.fail(m.target, now)
 		}
 		return true
 	})
@@ -145,7 +145,7 @@ func (p *Pool) create(ctx context.Context, s *set, t *target) {
 		m.since = time.Now()
 		if err != nil {
 			m.log.Error("cannot create machine", "variant", t.variant, "error", err)
-			t.failedAt = m.since
+			p.fail(t, m.since)
 			t.restUntil = m.since.Add(p.cfg.CreateGrace)
 			m.phase = lost
 			if errors.Is(err, compute.ErrNotCreated) {
@@ -192,8 +192,9 @@ func (p *Pool) check(ctx context.Context, m *machine) {
 	})
 }
 
-// newRunner prepares a runner for the machine and then starts it.
-func (p *Pool) newRunner(ctx context.Context, m *machine, q *queue) {
+// newRunner prepares a runner for the machine and then starts it. The place is the
+// one that the queue had in the line.
+func (p *Pool) newRunner(ctx context.Context, m *machine, q *queue, place int) {
 	var runner jobs.Runner
 	var err error
 	id := jobs.Queue{RunnerSet: q.set.name, Name: q.name}
@@ -221,11 +222,11 @@ func (p *Pool) newRunner(ctx context.Context, m *machine, q *queue) {
 			m.discard(reason)
 			return
 		}
-		p.startRunner(ctx, m, runner)
+		p.startRunner(ctx, m, q, place, runner)
 	})
 }
 
-func (p *Pool) startRunner(ctx context.Context, m *machine, runner jobs.Runner) {
+func (p *Pool) startRunner(ctx context.Context, m *machine, q *queue, place int, runner jobs.Runner) {
 	target, queue := m.Machine, m.queue
 	var err error
 	p.call(ctx, p.cfg.CallTimeout, &m.busy, func(ctx context.Context) {
@@ -235,13 +236,16 @@ func (p *Pool) startRunner(ctx context.Context, m *machine, runner jobs.Runner) 
 		m.askedAt = time.Now()
 		if err != nil {
 			m.log.Error("cannot start runner", "queue", queue, "error", err)
-			m.target.failedAt = m.askedAt
+			p.fail(m.target, m.askedAt)
+			if q.oldPlace == 0 || place < q.oldPlace {
+				q.oldPlace = place
+			}
 			m.doubtful = true
 			m.retryAt = p.pause()
 			return
 		}
 		m.log.Info("started runner", "queue", queue)
-		m.succeeded(m.askedAt)
+		p.succeeded(m, m.askedAt)
 	})
 }
 

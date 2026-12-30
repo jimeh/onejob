@@ -89,9 +89,10 @@ type vm struct {
 	record  string // the name of the queue that is recorded on the machine
 	runner  bool   // the runner can still take a job
 	job     bool
-	removed bool // RemoveRunner told the pool that the runner is gone
-	hidden  bool // List does not return the machine
-	old     bool // the running pool did not create the machine
+	jobEnds time.Time // set by work
+	removed bool      // RemoveRunner told the pool that the runner is gone
+	hidden  bool      // List does not return the machine
+	old     bool      // the running pool did not create the machine
 }
 
 // world is some compute services, some CI systems and the machines themselves. It
@@ -661,16 +662,20 @@ func (w *world) finish(v *vm) {
 
 // work lets time go by in which every runner that waits gets a job, which takes a
 // minute. The demand stays the same, as if there always were another job.
-func (w *world) work(d time.Duration) {
+func (w *world) work(d time.Duration) { w.workWith(d, time.Minute) }
+
+// workWith is like work with jobs that take longer.
+func (w *world) workWith(d, job time.Duration) {
 	for end := time.Now().Add(d); time.Now().Before(end); {
 		w.mu.Lock()
 		for _, v := range w.vms {
 			switch {
-			case v.job:
+			case v.job && !time.Now().Before(v.jobEnds):
 				v.job, v.runner = false, false
 				v.State = compute.StateStopped
-			case v.runner:
+			case v.runner && !v.job:
 				v.job = true
+				v.jobEnds = time.Now().Add(job)
 			}
 		}
 		w.mu.Unlock()

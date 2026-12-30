@@ -50,7 +50,7 @@ func (p *Pool) expire(now time.Time) {
 			if m.phase == booting {
 				// The setup may be broken, or the machine cannot be reached.
 				m.log.Warn("machine was never ready", "reason", reason)
-				m.target.failedAt = now
+				p.fail(m.target, now)
 				if m.State == compute.StateStopped {
 					m.failed = true
 					m.target.restUntil = now.Add(p.cfg.CreateGrace)
@@ -84,6 +84,8 @@ func (p *Pool) track(q *queue, now time.Time) {
 
 	if q.demand <= covered {
 		q.place = 0
+	} else if q.oldPlace != 0 {
+		q.place, q.oldPlace = q.oldPlace, 0
 	} else if q.place == 0 {
 		p.places++
 		q.place = p.places
@@ -164,9 +166,10 @@ func (p *Pool) assign(ctx context.Context, now time.Time) {
 		}
 		m.phase = starting
 		m.queue = q.name
+		place := q.place
 		q.place = 0 // It joins the end of the line if it still waits.
 		p.track(q, now)
-		p.newRunner(ctx, m, q)
+		p.newRunner(ctx, m, q, place)
 	}
 }
 

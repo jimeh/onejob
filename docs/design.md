@@ -103,7 +103,8 @@ more jobs than machines waits in line. There is one line for all runner sets:
 
 - The queue that has waited longest gets the next machine of its runner set.
 - It then goes to the end of the line if it still waits. A queue with many jobs
-  does not take two machines in a row while others wait.
+  does not take two machines in a row while others wait. If the runner does not
+  start on the machine, the queue gets its old place back.
 - A queue that cannot get a machine, because its targets are full or do not
   work, keeps its place but does not block the queues behind it.
 - If the jobs provider cannot prepare a runner for a queue, the next queue of
@@ -130,7 +131,8 @@ target of a runner set that does not work. For 10 minutes after the failure:
 
 After 10 minutes, the queue or the target has its normal turn again, however
 busy the others are. If it fails once more, the next 10 minutes begin. For a
-queue, they end early once a runner could be prepared.
+queue, they end early once a runner could be prepared. A target can have to wait
+longer if its runner set has a better one, as described below.
 
 ### Choosing a target
 
@@ -146,28 +148,29 @@ the cause. For each job, it does the first of these that is possible:
 
 1. Use a target that has not failed and has room.
 2. Make room on a target that has not failed.
-3. Try the targets that failed more than 10 minutes ago, the one that failed
+3. Try the targets that failed but are not avoided anymore, the one that failed
    longest ago first. Use it if it has room, or else make room on it. A free
    place on another one does not come first, because the target that failed
    longest ago might then never get its turn.
 
-For 10 minutes after any target of the runner set failed, only the best ones are
-used: those that have not failed, or else the one that failed longest ago. If
-they are full, the job waits. Otherwise it could always have a machine to come
-on one broken target after another, and never get a free place on the target
-that works. If all targets that work at the moment failed recently, a job that
-gets nothing else can use a free place on one of them. After these jobs, the
-queues that failed recently can use a free place in the same way. Machines for
-`min` come last. They also only use free places: first on the good targets of
-all runner sets, then on those that failed more than 10 minutes ago, and last on
-those that failed recently. Several targets that failed take turns, the one that
-failed longest ago first.
+After a failure, the runner set **avoids** the target for 10 minutes. This time
+doubles with each failure in a row, up to 160 minutes. While the set has another
+target that works at the moment, it does not use an avoided one, even if the
+other one is full. Otherwise a job could always have a machine to come on a
+target that never works, and not get the next free place on the one that works.
+
+If all targets are avoided, those that failed more than 10 minutes ago are used
+as in step 3. If there is none, a job can use a free place on a target that
+failed more recently. After these jobs, the queues that failed recently can use
+a free place in the same way. Machines for `min` come last. They also only use
+free places: first on the good targets of all runner sets, then on those that
+step 3 allows, and last on those that failed recently.
 
 A target works again once a runner was started on it. A machine that is ready
-does not prove that, because the start can still fail. The success clears the
-failure of the target. It also clears failures of the other targets of the
-runner set that are more than 30 minutes old, so that the preferred target is
-used again after a while.
+does not prove that, because the start can still fail. The success ends the row
+of failures of the target. The other targets of the runner set that are not
+avoided anymore then count as good again, so that the preferred target is used
+again after a while. If it still does not work, it is avoided for longer.
 
 A creation or a build that fails usually fails again. Such a target also rests
 for 2 minutes after the failure, and until the failed machine is deleted. If
@@ -420,6 +423,10 @@ not need it for machines that exist.
   machine. If the pool already made room for the other queue, the queue that
   failed can get that place. This can cost another runner set an idle machine
   each time, and its next job then waits for a new one.
+- A job can wait very long if the target that works is always full with jobs
+  that take hours, and several other targets of its runner set never work. It
+  has a machine to come on one of those when a place is free, and misses that
+  place.
 
 ## Access over SSH
 

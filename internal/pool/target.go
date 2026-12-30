@@ -5,14 +5,30 @@ import (
 	"time"
 )
 
-// forgetAfter is how old the failure of a target must be before the success of
-// another one makes the pool prefer it again.
-const forgetAfter = 30 * time.Minute
+// maxDoublings limits for how long a target that keeps failing is avoided.
+const maxDoublings = 4
 
 // recent reports whether something failed so short a time ago that it probably
 // still does not work. It may then not take places from others.
 func (p *Pool) recent(failedAt, now time.Time) bool {
 	return now.Sub(failedAt) < p.cfg.ReadyTimeout
+}
+
+// avoided reports whether a job should rather wait for another target than use this
+// one. The time doubles with each failure in a row. A machine that probably fails
+// counts as one to come, so a target that never works would otherwise keep jobs
+// from getting the next free place on one that works, again and again.
+func (p *Pool) avoided(t *target, now time.Time) bool {
+	return t.failures > 0 && now.Sub(t.failedAt) < p.cfg.ReadyTimeout<<min(t.failures-1, maxDoublings)
+}
+
+// fail records that a machine of a target did not work. Failures while the target
+// is avoided, such as those of machines that were created together, count as one.
+func (p *Pool) fail(t *target, now time.Time) {
+	if !p.avoided(t, now) {
+		t.failures++
+	}
+	t.failedAt = now
 }
 
 // down reports whether nobody can rely on the machines of a service, because
@@ -45,35 +61,32 @@ func (p *Pool) held(s *set) bool {
 // a while ago, and those that failed recently. The one that failed longest ago is
 // the first of its kind, so that they take turns and each of them is tried.
 //
-// After a failure, only the best ones are returned for a while, even if they are
-// full: the good ones, or else the one that failed longest ago. A machine that
-// probably fails counts as one to come. If there always were such a machine, on one
-// broken target after another, the job would never get a free place on the target
-// that works.
+// Targets that are avoided are left out if there is any other, even if that is
+// full. Those that failed recently are also left out if there is any other.
 func (p *Pool) usable(s *set, now time.Time) (good, old, recent []*target) {
-	failing := false // whether any target failed recently
+	var avoided []*target
 	for _, t := range s.targets {
-		failing = failing || p.recent(t.failedAt, now)
 		switch {
 		case !t.service.listed, !t.service.failingSince.IsZero(), p.resting(t, now):
 		case t.failedAt.IsZero():
 			good = append(good, t)
 		case p.recent(t.failedAt, now):
 			recent = append(recent, t)
+		case p.avoided(t, now):
+			avoided = append(avoided, t)
 		default:
 			old = append(old, t)
 		}
 	}
+	if len(good)+len(old) == 0 {
+		old = avoided
+	}
+	if len(good)+len(old) > 0 {
+		recent = nil
+	}
 	byAge := func(a, b *target) int { return a.failedAt.Compare(b.failedAt) }
 	slices.SortStableFunc(old, byAge)
 	slices.SortStableFunc(recent, byAge)
-	switch {
-	case !failing:
-	case len(good) > 0:
-		old, recent = nil, nil
-	case len(old) > 0:
-		old, recent = old[:1], nil
-	}
 	return good, old, recent
 }
 
@@ -86,16 +99,17 @@ func (p *Pool) resting(t *target, now time.Time) bool {
 	})
 }
 
-// succeeded forgets why the target of a machine was avoided, once a runner started
-// on it. A machine that is only ready does not prove that. The set can also afford
-// to try its other targets again. Without a success they keep their order, so that
-// all of them get a turn.
+// succeeded forgets that the target of a machine failed, once a runner started on
+// it. A machine that is only ready does not prove that it works. The set can also
+// afford to prefer its other targets again that are not avoided anymore. Without a
+// success they keep their order, so that all of them get a turn.
 //
 // A target still rests after a creation that failed. A machine that was created
 // before does not prove that another one can be.
-func (m *machine) succeeded(now time.Time) {
+func (p *Pool) succeeded(m *machine, now time.Time) {
+	m.target.failures = 0
 	for _, t := range m.set.targets {
-		if t == m.target || now.Sub(t.failedAt) > forgetAfter {
+		if !p.avoided(t, now) {
 			t.failedAt = time.Time{}
 		}
 	}

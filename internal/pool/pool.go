@@ -71,6 +71,9 @@ type target struct {
 	// failedAt is when a machine of this target last failed to work. It is zero if
 	// none did, or if the failure was forgotten.
 	failedAt time.Time
+	// failures is how often in a row the target failed after it was not avoided
+	// anymore. Only a runner that starts on it ends the row.
+	failures int
 	// restUntil is when the target can be used again after a failure that would
 	// otherwise repeat at once.
 	restUntil time.Time
@@ -84,6 +87,9 @@ type queue struct {
 	// place is the position in the line of queues that wait for a machine. The
 	// lowest one is next, and 0 is a queue that does not wait.
 	place int
+	// oldPlace is the place that the queue gets back if a job still waits, because
+	// no runner started on a machine that it got. It is 0 if there is none.
+	oldPlace int
 	// failedAt is when NewRunner last failed. It is zero if it succeeded since.
 	failedAt time.Time
 	// retryAt is when NewRunner may be called again after it failed.
