@@ -254,7 +254,7 @@ client of GitHub. It long-polls, so onejob needs no webhooks or public endpoint.
   that name in `runs-on`.
 - One GitHub App covers all repositories. Installing it on a repository enables
   onejob for it. The App needs read and write access to the administration of
-  the repository, and nothing else.
+  the repository. GitHub adds read access to its metadata.
 - Demand is `TotalAssignedJobs` from the statistics of the scale set. Counting
   individual job messages is unreliable, because GitHub truncates them.
 - Scale sets are kept when onejob stops, unlike in the example of GitHub.
@@ -270,8 +270,8 @@ client of GitHub. It long-polls, so onejob needs no webhooks or public endpoint.
   gets another one from the same queue. GitHub refuses to register a name twice,
   so the provider removes the old runner first.
 - GitHub allows one session per scale set. If onejob is killed, GitHub refuses a
-  new session until the old one expires, which takes up to about a minute. The
-  provider keeps trying.
+  new session until the old one expires. That took less than a minute in a test.
+  The provider keeps trying.
 
 ### Capacity and waiting jobs
 
@@ -285,10 +285,11 @@ only sent with the next poll.
 
 GitHub does not know that scale sets share machines, so it assigns jobs that
 have to wait for one. If no runner takes such a job within 5 minutes, GitHub
-cancels the assignment and assigns the job again. After the third assignment it
-stops doing so. The job then stays assigned, and starts as soon as there is a
-runner. `TotalAssignedJobs` counts it all the time, so waiting for a machine
-does not lose a job or its place in the line.
+cancels the assignment and assigns the job again. If the capacity is 0 by then,
+it does not, and the job is hidden again. After the third assignment, GitHub
+stops canceling. The job then stays assigned, and started at once in a test when
+a runner appeared about half an hour later. `TotalAssignedJobs` counts it all
+the time, so the queue keeps its place in the line.
 
 ### Removing a runner
 
@@ -297,9 +298,9 @@ removes it, the runner never gets one, although its process keeps running until
 the machine is deleted. A removed runner that starts later exits at once. Both
 answers are definite. All other answers, such as a timeout, are errors.
 
-A runner that finished its job no longer exists, so removing it succeeds. The
-provider only removes a runner that belongs to its own scale set, because the
-name is looked up in the whole repository.
+A runner that finished its job no longer exists, and counts as removed. The name
+is looked up in the whole repository. If the runner that is found belongs to
+another scale set, the provider leaves it alone and returns an error.
 
 ### Runner in a container
 
@@ -324,33 +325,44 @@ the runner was removed, so it says nothing about the job.
 
 Uses [go-katapult](https://github.com/krystal/go-katapult).
 
-- Machines belong to a dedicated virtual machine group. They also get an
-  annotation with the name of the installation, because the API can filter the
-  list of machines by annotation but not by group.
+- Machines belong to a dedicated virtual machine group, which is how `List`
+  recognizes them.
 - API tokens cannot be limited to a group, so onejob should have its own Krystal
   organization.
 - User data can have at most 102,400 characters. Everyone who can read the
   machine through the API can read it.
+- The API allows 200 requests per minute. If it rejects a request because of
+  that, the provider waits and repeats it.
 
 ### Creating a machine
 
 The API answers a request with a build. The machine and its ID appear later,
-usually within a minute. `Create` waits for that, but not for the boot. The
-machine appears in the list under its name at the same time, so a request whose
-answer was lost can be found there. The name is also the host name, which must
-be unique in the organization. The API rejects a second machine of that name.
+usually within a minute. `Create` waits until the machine is in the list, but
+not until it boots. It returns an error if the build fails. A request whose
+answer was lost is never repeated. The machine that it may have created appears
+in the list under its name.
 
 A machine that is still being built has the state `stopped`, like one that
-powered itself off. Reporting that would make the pool delete it. The provider
-reports it as pending until its build is complete. It does not know the build of
-a machine that an earlier process created, and reports such a machine as pending
-until it is 5 minutes old.
+powered itself off. If the provider reported that, the pool would delete the
+machine. It therefore reports a `stopped` machine as pending until it has seen
+it in another state, or until the machine is 5 minutes old. All other states are
+reported as they are, also for machines of an earlier process. The state of the
+build does not help, because it can be complete before the machine starts.
+
+According to the API documentation, a machine can also have the state `failed`.
+The provider reports it as stopped.
 
 ### Listing machines
 
-The list has no state, so each machine needs one more request. The API allows
-200 requests per minute. With a list every 10 seconds, this is enough for about
-25 machines.
+The list of the organization has neither the state nor the group of a machine,
+so each machine needs one more request. `List` returns a machine only if that
+answer names the group of onejob. To avoid requests for other machines, onejob
+gives its machines an annotation, by which the API can filter the list. The
+annotation does not prove anything by itself. A machine that is gone by the time
+of the second request is left out.
+
+With a list every 10 seconds, the limit of requests is enough for about 20
+machines, with some room for creating and deleting them.
 
 ### Deleting a machine
 
@@ -358,31 +370,39 @@ Deleting a machine stops it and moves it to the trash, so `Delete` also purges
 that one trash object. It never purges the whole trash. Purging also deletes the
 disk and releases the IP addresses.
 
+Deleting a machine that is still being built leaves its disk and an IP address
+behind, which cost money and do not show whose they were. As long as the
+provider reports a `stopped` machine as pending, `Delete` therefore returns an
+error, and the pool tries again.
+
 The API accepts a purge while the machine is still stopping, but the task then
 fails and the machine stays in the trash. `Delete` therefore waits for the
-result, and repeats the purge until it succeeds. Krystal empties the trash
-itself after 3 days.
+result, and repeats the purge until it succeeds.
 
 `List` includes machines in the trash as stopped, so that a deletion that was
 interrupted by a restart is completed. The API shows neither the name nor the
-group of a machine in the trash. The list of disks still has its host name,
-which shows whether onejob created it.
+group of a machine in the trash, but the list of disks still has its host name.
+The provider uses the name of the machine as its host name, and accepts only the
+complete format of the names that the pool generates. The prefix `onejob-` is
+not enough, because the machine that runs onejob may have it too. All other
+machines stay in the trash, which Krystal keeps for 3 days.
 
 ### Network
 
-onejob reaches the machines on their public addresses. A security group on the
-virtual machine group protects them. It has one rule for incoming traffic, which
-allows SSH from the machine that runs onejob, and it allows all outgoing
+onejob reaches the machines on their public IPv4 addresses. A security group on
+the virtual machine group protects them. It has one rule for incoming traffic,
+which allows SSH from the machine that runs onejob, and it allows all outgoing
 traffic. If onejob runs on a Krystal machine, the rule names that machine
-instead of an address, and covers both IPv4 and IPv6.
+instead of an address.
 
-The group covers a new machine from its first boot, and blocks other runner
-machines too. Only IPv6 ping gets through. Changes to a group take up to about
-half a minute to apply.
+The group covers a new machine from its first boot, for IPv4 and IPv6, and
+blocks other runner machines too. IPv6 ping is not blocked. Changes to a group
+take up to about half a minute to apply.
 
 A machine without any security group is open to the internet. The provider
-therefore checks at startup that the virtual machine group has one, and returns
-an error if not. It does not check the rules.
+therefore checks before each creation that the virtual machine group has one,
+and returns an error if not. It does not check the rules, which are up to the
+operator.
 
 ## Adding a provider
 
@@ -417,8 +437,10 @@ provider.
 
 - The pool gives up on each call after 1 minute. Creating a machine at Krystal
   can take almost that long. Should `Create` get a longer limit?
+- How long does GitHub keep a job that waits for a machine? Half an hour was
+  tested. Machines can be busy for up to 12 hours.
 - Should the disk template already contain Docker and the image of the runner? A
   new machine is ready for a runner after about 3 minutes, and a template would
-  save about 45 seconds. It can only be made in the web console of Krystal, and
-  must be kept up to date. GitHub stops giving jobs to runners more than 63 days
-  behind a new version.
+  save an estimated 45 seconds. It can only be made in the web console of
+  Krystal, and must be kept up to date. GitHub stops giving jobs to runners more
+  than 63 days behind a new version.
