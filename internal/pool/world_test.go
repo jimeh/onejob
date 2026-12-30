@@ -101,6 +101,10 @@ type world struct {
 	cfg Config
 	// createTimeout is what the compute providers ask for.
 	createTimeout time.Duration
+	// boot is how long a new machine needs until it is ready, and takes is how long
+	// calls need before they have an effect.
+	boot  time.Duration
+	takes map[string]time.Duration
 
 	mu     sync.Mutex
 	vms    []*vm
@@ -150,9 +154,15 @@ func (l *logs) String() string {
 
 func newWorld(t *testing.T, cfg Config) *world {
 	return &world{
-		t: t, cfg: cfg, nextID: map[string]int{},
+		t: t, cfg: cfg, boot: bootTime, nextID: map[string]int{},
 		before: map[string]hook{}, after: map[string]hook{},
 	}
+}
+
+// realistic makes the machines about as slow as real ones.
+func (w *world) realistic() {
+	w.boot = 3 * time.Minute
+	w.takes = map[string]time.Duration{"Create": 5 * time.Second, "Delete": 5 * time.Second}
 }
 
 // providers returns the configuration with the fake providers.
@@ -275,6 +285,7 @@ func (w *world) begin(ctx context.Context, c call) (call, error) {
 	w.calls = append(w.calls, c)
 	h := w.before[op]
 	w.mu.Unlock()
+	time.Sleep(w.takes[op])
 	if h == nil {
 		return c, nil
 	}
@@ -377,7 +388,7 @@ func (w fakeCompute) Create(ctx context.Context, req compute.CreateRequest) (com
 	w.nextID[w.service]++
 	v.ID = fmt.Sprint(w.nextID[w.service])
 	v.CreatedAt = time.Now()
-	v.readyAt = v.CreatedAt.Add(bootTime)
+	v.readyAt = v.CreatedAt.Add(w.boot)
 	w.vms = append(w.vms, v)
 	got := v.Machine
 	w.mu.Unlock()
@@ -648,9 +659,42 @@ func (w *world) finish(v *vm) {
 	v.State = compute.StateStopped
 }
 
+// work lets time go by in which every runner that waits gets a job, which takes a
+// minute. The demand stays the same, as if there always were another job.
+func (w *world) work(d time.Duration) {
+	for end := time.Now().Add(d); time.Now().Before(end); {
+		w.mu.Lock()
+		for _, v := range w.vms {
+			switch {
+			case v.job:
+				v.job, v.runner = false, false
+				v.State = compute.StateStopped
+			case v.runner:
+				v.job = true
+			}
+		}
+		w.mu.Unlock()
+		pass(time.Minute)
+	}
+}
+
 // count returns how often an operation was called.
 func (w *world) count(op string) int {
 	return len(w.queuesOf(op))
+}
+
+// countIn returns how often an operation was called for the machines of a runner
+// set.
+func (w *world) countIn(set, op string) int {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	n := 0
+	for _, c := range w.calls {
+		if c.op == op && c.set == set {
+			n++
+		}
+	}
+	return n
 }
 
 // lastCall returns the last call of an operation.
@@ -747,6 +791,15 @@ func (w *world) wantCalls(when, op string, want int) {
 	w.t.Helper()
 	if got := w.count(op); got != want {
 		w.t.Errorf("%s: %d calls of %s, want %d", when, got, op, want)
+	}
+}
+
+// wantAtMost checks how often an operation was called for the machines of a runner
+// set, where the exact number does not matter.
+func (w *world) wantAtMost(when, set, op string, limit int) {
+	w.t.Helper()
+	if got := w.countIn(set, op); got > limit {
+		w.t.Errorf("%s: %d calls of %s for %s, want at most %d", when, got, op, set, limit)
 	}
 }
 

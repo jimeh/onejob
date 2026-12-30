@@ -87,6 +87,9 @@ func (p *Pool) applyList(s *service, found []compute.Machine, began time.Time) {
 			return false
 		}
 		m.log.Info("machine is gone", "phase", m.phase, "queue", m.queue)
+		if m.phase == booting {
+			m.target.failedAt = now
+		}
 		return true
 	})
 }
@@ -178,7 +181,6 @@ func (p *Pool) check(ctx context.Context, m *machine) {
 		case status.Queue == "":
 			m.log.Info("machine is idle")
 			m.phase = idle
-			m.succeeded(time.Now())
 		default:
 			m.log.Info("machine has a runner", "queue", status.Queue)
 			m.phase = assigned
@@ -204,11 +206,18 @@ func (p *Pool) newRunner(ctx context.Context, m *machine, q *queue) {
 			m.log.Error("cannot prepare runner", "queue", q.name, "error", err)
 			m.phase = idle
 			m.queue = ""
+			q.failedAt = time.Now()
 			q.retryAt = p.pause()
 			return
 		}
-		// This took a while, and the machine was not looked at since.
-		if reason := p.unusable(m, time.Now()); reason != "" {
+		q.failedAt = time.Time{}
+		// This took a while. The machine was not looked at since, and a List may
+		// have found others that have a job.
+		reason := p.unusable(m, time.Now())
+		if p.taken(at(m.service)) > m.service.max || m.set.max > 0 && p.taken(of(m.set)) > m.set.max {
+			reason = "other machines already have the maximum number of jobs"
+		}
+		if reason != "" {
 			m.discard(reason)
 			return
 		}
@@ -232,6 +241,7 @@ func (p *Pool) startRunner(ctx context.Context, m *machine, runner jobs.Runner) 
 			return
 		}
 		m.log.Info("started runner", "queue", queue)
+		m.succeeded(m.askedAt)
 	})
 }
 

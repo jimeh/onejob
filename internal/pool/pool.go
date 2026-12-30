@@ -11,6 +11,10 @@ import (
 	"github.com/jimeh/onejob/internal/jobs"
 )
 
+// maxDemand is far above any real number of machines. It keeps sums of demands
+// from overflowing.
+const maxDemand = 1_000_000
+
 // Pool decides how many machines exist and which queue gets one.
 type Pool struct {
 	cfg     Config
@@ -26,7 +30,7 @@ type Pool struct {
 	services []*service
 	sets     []*set
 	machines []*machine // in the order in which they became known
-	queues   []*queue   // only those that have jobs or a machine
+	queues   []*queue   // only those that have jobs or a machine, or failed recently
 	places   int        // the last place given out in the line of queues
 }
 
@@ -80,6 +84,8 @@ type queue struct {
 	// place is the position in the line of queues that wait for a machine. The
 	// lowest one is next, and 0 is a queue that does not wait.
 	place int
+	// failedAt is when NewRunner last failed. It is zero if it succeeded since.
+	failedAt time.Time
 	// retryAt is when NewRunner may be called again after it failed.
 	retryAt time.Time
 	// surplusSince is when the queue got more runners than jobs. It is zero if
@@ -181,7 +187,7 @@ func (p *Pool) setDemand(provider string, id jobs.Queue, demand int) {
 		q = &queue{set: s, name: id.Name}
 		p.queues = append(p.queues, q)
 	}
-	q.demand = max(0, demand)
+	q.demand = min(max(0, demand), maxDemand)
 	// Joining the line here and not in the next step keeps the order of two
 	// queues that report shortly after each other.
 	p.track(q, time.Now())

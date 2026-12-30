@@ -35,7 +35,8 @@ type Config struct {
 	// create or to build a machine. The default is 2 minutes.
 	CreateGrace time.Duration
 	// ReadyTimeout is how long a new machine may take to become ready before it
-	// is replaced. The default is 10 minutes.
+	// is replaced. It is also how long a queue or a target that failed may not take
+	// places from others. The default is 10 minutes.
 	ReadyTimeout time.Duration
 	// MaxIdle is the age at which a machine that no queue got is replaced. It
 	// leaves a job at least MaxLifetime - MaxIdle if it is picked up at once. The

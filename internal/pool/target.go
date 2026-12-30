@@ -6,8 +6,14 @@ import (
 )
 
 // forgetAfter is how old the failure of a target must be before the success of
-// another one makes the pool try it again.
+// another one makes the pool prefer it again.
 const forgetAfter = 30 * time.Minute
+
+// recent reports whether something failed so short a time ago that it probably
+// still does not work. It may then not take places from others.
+func (p *Pool) recent(failedAt, now time.Time) bool {
+	return now.Sub(failedAt) < p.cfg.ReadyTimeout
+}
 
 // down reports whether nobody can rely on the machines of a service, because
 // what happened to them was not seen for a while.
@@ -35,22 +41,32 @@ func (p *Pool) held(s *set) bool {
 }
 
 // usable returns the targets on which a machine may be created if there is room,
-// in the order in which to try them. Those that failed are only for when nothing
-// else is possible. They take turns, so that each of them is tried.
-func (p *Pool) usable(s *set, now time.Time) (good, failed []*target) {
+// in the order in which to try them: those that have not failed, those that failed
+// a while ago, and those that failed recently. The one that failed longest ago is
+// the first of its kind, so that they take turns and each of them is tried.
+//
+// Targets that failed recently are left out if there is a good one, even if that
+// is full. A machine that probably fails would count as one to come, and the job
+// would not get the next free place on the good target.
+func (p *Pool) usable(s *set, now time.Time) (good, old, recent []*target) {
 	for _, t := range s.targets {
 		switch {
 		case !t.service.listed, !t.service.failingSince.IsZero(), p.resting(t, now):
 		case t.failedAt.IsZero():
 			good = append(good, t)
+		case p.recent(t.failedAt, now):
+			recent = append(recent, t)
 		default:
-			failed = append(failed, t)
+			old = append(old, t)
 		}
 	}
-	slices.SortStableFunc(failed, func(a, b *target) int {
-		return a.failedAt.Compare(b.failedAt)
-	})
-	return good, failed
+	byAge := func(a, b *target) int { return a.failedAt.Compare(b.failedAt) }
+	slices.SortStableFunc(old, byAge)
+	slices.SortStableFunc(recent, byAge)
+	if len(good) > 0 {
+		recent = nil
+	}
+	return good, old, recent
 }
 
 // resting keeps a creation or a build that always fails from being repeated at
@@ -62,9 +78,10 @@ func (p *Pool) resting(t *target, now time.Time) bool {
 	})
 }
 
-// succeeded forgets why the target of a machine that is ready was avoided. The
-// set can also afford to try its other targets again. Without a success they keep
-// their order, so that all of them get a turn.
+// succeeded forgets why the target of a machine was avoided, once a runner started
+// on it. A machine that is only ready does not prove that. The set can also afford
+// to try its other targets again. Without a success they keep their order, so that
+// all of them get a turn.
 func (m *machine) succeeded(now time.Time) {
 	for _, t := range m.set.targets {
 		if t == m.target || now.Sub(t.failedAt) > forgetAfter {

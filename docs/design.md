@@ -108,15 +108,28 @@ more jobs than machines waits in line. There is one line for all runner sets:
   work, keeps its place but does not block the queues behind it.
 - If the jobs provider cannot prepare a runner for a queue, the next queue of
   the runner set gets the machine. The failed queue is tried again after 10
-  seconds. Until then the others also come first for new machines.
+  seconds.
 
 Machines are created in the same order, one for each queue and round. A job
 takes precedence over the `min` of other runner sets. If a compute config is
-full, the pool deletes one machine there that its own runner set does not need
-for a job, and then creates one for the job that waits. It does this once for
-each place that is missing, and not if a machine there is being deleted anyway
-or if the runner set of the job is at its own `max`. If that deletion fails, the
-pool gives up another machine.
+full, the pool makes room: it deletes one machine there that its own runner set
+does not need for a job, and then creates one for the job that waits. It does
+this once for each place that is missing, and not if a machine there is being
+deleted anyway or if the runner set of the job is at its own `max`. If that
+deletion fails, the pool gives up another machine.
+
+Something that keeps failing must not take places from what works again and
+again. This applies to a queue for which no runner could be prepared, and to a
+target of a runner set that does not work. For 10 minutes after the failure:
+
+- They only get a place that is free and that no other job can use. The pool
+  makes no room for them.
+- A queue that failed keeps the idle machines of its runner set, but they can be
+  deleted to make room for the job of another queue.
+
+After 10 minutes, the queue or the target has its normal turn again, however
+busy the others are. If it fails once more, the next 10 minutes begin. For a
+queue, they end early once a runner could be prepared.
 
 ### Choosing a target
 
@@ -124,25 +137,37 @@ The targets of a runner set are tried in order. The next one is used if a target
 is full or does not work. A target does not work if
 
 - its compute service cannot list its machines at the moment, or
-- it failed: a machine could not be created there, was never ready, or did not
-  start its runner.
+- it failed: a machine could not be created there, disappeared or stopped before
+  it was ready, was not ready in time, or did not start its runner.
 
 The pool remembers failures for each runner set, because the setup script can be
-the cause. It only uses a target that failed if nothing else is possible, and
-only after the good targets of all runner sets got their machines. Otherwise a
-broken runner set could take a shared place again and again. Several targets
-that failed take turns, so that each of them is tried, however slowly the others
-fail.
+the cause. For each job, it does the first of these that is possible:
 
-The success of a target clears its failure. It also clears failures of the other
-targets of the runner set that are more than 30 minutes old, so that the
-preferred target is used again after a while.
+1. Use a target that has not failed and has room.
+2. Make room on a target that has not failed.
+3. Use a target that failed more than 10 minutes ago and has room.
+4. Make room on such a target.
+
+Jobs that get nothing this way can use a free place on a target that failed
+recently, but only if the runner set has no good target. A good target that is
+full is worth waiting for. Otherwise the job would have a machine to come that
+probably fails, and would not get the next free place on the good target. After
+these jobs, the queues that failed recently can use a free place in the same
+way. Machines for `min` come last. They also only use free places, first on the
+good targets of all runner sets and then on those that failed. Several targets
+that failed take turns, the one that failed longest ago first.
+
+A target works again once a runner was started on it. A machine that is ready
+does not prove that, because the start can still fail. The success clears the
+failure of the target. It also clears failures of the other targets of the
+runner set that are more than 30 minutes old, so that the preferred target is
+used again after a while.
 
 A creation or a build that fails usually fails again. Such a target also rests
 for 2 minutes after the failure, and until the failed machine is deleted. If
 that machine cannot be deleted, the target can be used again 10 minutes after
-its creation. A machine that ran a job is replaced at once, and so is one that
-was not ready in time or did not start its runner.
+its creation. After all other failures, the target can be used again at once if
+it has a free place that no other job can use.
 
 If a machine could not be created, it is usually not known whether it exists.
 Creating another one at once could make two for one job. The machine therefore
@@ -180,8 +205,9 @@ these machines count towards the limits until they are gone.
 The pool also tells the jobs provider the **capacity** of each queue: how many
 jobs it may have, given the machines that other queues hold. This is the number
 of machines that the queue has, plus the places that are free on the compute
-configs of its runner set, up to the `max` of the set. Several queues can count
-on the same free place, so it is a hint and not a reservation.
+configs of its runner set, up to the `max` of the set. A compute config that was
+never listed since onejob started does not count. Several queues can count on
+the same free place, so it is a hint and not a reservation.
 
 Machines that are being deleted count as free, because a deletion usually ends
 before the next poll does. If it keeps failing, the capacity is too high until
@@ -244,7 +270,9 @@ How a provider can answer depends on the CI system:
   This follows from the limits on machines, because the pool only uses machines
   that it created below them. It also gives no machine to a queue while `max`
   others have a runner or may have one, without those that are being deleted.
-  This matters if a compute provider does not list a machine for a while.
+  This matters if a compute provider does not list a machine for a while. The
+  pool checks it again right before it starts a runner, because it can find such
+  a machine while the runner is prepared.
 - **Never reuse a machine.** One that was given to a queue is only ever deleted,
   even if its runner did not start.
 - **Never use a machine for another runner set.** The set is decided when the
@@ -373,7 +401,12 @@ not need it for machines that exist.
 - A machine that boots when its service goes down holds its places until it was
   not ready for 10 minutes, and then until it can be deleted.
 - If it is unclear whether a creation failed, the job waits for as long as the
-  call may take and 2 minutes more, even if another target is free.
+  call may take and 2 minutes more, even if another target is free. If the
+  runner set has a `max`, the machine that may exist also holds a place in it
+  until its service can be listed again. A set that is full waits for that.
+- If a service goes down, its idle machines are tried one after another. Each
+  attempt can take more than a minute to fail, so a job waits longer the more
+  idle machines there are.
 
 ## Access over SSH
 

@@ -2,6 +2,8 @@ package pool
 
 import (
 	"context"
+	"fmt"
+	"math"
 	"math/rand/v2"
 	"slices"
 	"strings"
@@ -202,12 +204,23 @@ func TestFallback(t *testing.T) {
 			return nil
 		}
 	}
+	vanish := func(w *world) hook {
+		return func(_ context.Context, c call) error {
+			w.mu.Lock()
+			defer w.mu.Unlock()
+			w.vms = slices.DeleteFunc(w.vms, func(v *vm) bool { return v.Name == c.name })
+			return nil
+		}
+	}
 	for name, tt := range map[string]struct {
 		set   func(w *world, h func(hook) hook)
 		after time.Duration
 	}{
 		"build fails": {after: 20 * time.Second, set: func(w *world, h func(hook) hook) {
 			w.setAfter("Create", h(stop(w)))
+		}},
+		"disappears": {after: 3 * time.Minute, set: func(w *world, h func(hook) hook) {
+			w.setAfter("Create", h(vanish(w)))
 		}},
 		"never ready": {after: 11 * time.Minute, set: func(w *world, h func(hook) hook) {
 			w.setBefore("Check", h(fail))
@@ -249,6 +262,29 @@ func TestFallback(t *testing.T) {
 		})
 	})
 
+	// Each machine takes so long that the first failure is old when the last target
+	// has its turn.
+	t.Run("every target gets a turn, starts fail", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			names := []string{"one", "two", "three", "four", "five", "six"}
+			cfg := Config{
+				Compute: map[string]Compute{},
+				Jobs:    ci(map[string]RunnerSet{"set": {Max: 1, Targets: on(names...)}}),
+			}
+			for _, name := range names {
+				cfg.Compute[name] = Compute{Max: 1}
+			}
+			w := newWorld(t, cfg)
+			w.realistic()
+			w.boot = 8 * time.Minute
+			w.setBefore("Start", only(atService(names[:5]...), fail))
+			w.start("a", 1)
+			pass(time.Hour)
+			w.wantCreated("one after the other", names...)
+			w.want("the last one works", "a")
+		})
+	})
+
 	t.Run("a failure is forgotten", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			w := newWorld(t, fallback(1, 1, 0))
@@ -268,7 +304,7 @@ func TestFallback(t *testing.T) {
 			run(10 * time.Minute)
 			w.wantCreated("it failed not long ago", "one", "two", "two")
 			run(30 * time.Minute)
-			w.wantCreated("no machine was ready since", "one", "two", "two", "two")
+			w.wantCreated("no runner started since", "one", "two", "two", "two")
 			run(0)
 			w.wantCreated("the preferred one again", "one", "two", "two", "two", "one")
 		})
@@ -418,44 +454,49 @@ func TestSharedConfig(t *testing.T) {
 		})
 	})
 
-	// A provider lists a machine only while the pool checks a new one.
+	// A provider lists a machine only while the pool prepares a new one.
 	for name, cfg := range map[string]Config{
 		"config": shared(1, RunnerSet{}, RunnerSet{}),
 		"set":    fallback(1, 1, 1),
 	} {
-		t.Run("a machine is found late, limit of the "+name, func(t *testing.T) {
-			synctest.Test(t, func(t *testing.T) {
-				w := newWorld(t, cfg)
-				w.setBefore("Check", func(_ context.Context, c call) error {
-					if c.name != "busy" {
-						time.Sleep(20 * time.Second)
+		for _, during := range []string{"Check", "NewRunner"} {
+			t.Run("a machine is found late, limit of the "+name+", during "+during, func(t *testing.T) {
+				synctest.Test(t, func(t *testing.T) {
+					w := newWorld(t, cfg)
+					w.setBefore(during, func(_ context.Context, c call) error {
+						if c.name != "busy" {
+							time.Sleep(20 * time.Second)
+						}
+						return nil
+					})
+					p := w.start("a", 1)
+					pass(bootTime + 5*time.Second)
+					w.wantCalls("in progress", during, 1)
+					busy := withRunner("other:b", true)
+					if name == "set" {
+						busy = onService("two", withRunner("b", true))
 					}
-					return nil
+					w.add("busy", busy)
+					p.SetDemand("a", 1)
+					pass(time.Minute)
+					w.wantCalls("while the job runs", "Start", 0)
+					w.finish(w.named("busy"))
+					pass(2 * time.Minute)
+					w.want("after the job", "a")
 				})
-				p := w.start("a", 1)
-				pass(bootTime + 5*time.Second)
-				w.wantCalls("in progress", "Check", 1)
-				busy := withRunner("other:b", true)
-				if name == "set" {
-					busy = onService("two", withRunner("b", true))
-				}
-				w.add("busy", busy)
-				p.SetDemand("a", 1)
-				pass(time.Minute)
-				w.wantCalls("while the job runs", "Start", 0)
-				w.finish(w.named("busy"))
-				pass(2 * time.Minute)
-				w.want("after the job", "a")
 			})
-		})
+		}
 	}
 
 	t.Run("huge demand", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			w := newWorld(t, shared(4, RunnerSet{Min: 1}, RunnerSet{}))
-			w.start("a", 1<<50, "other:a", 1<<50) // This never ends if the work grows with it.
-			pass(time.Minute)
-			w.want("as many as fit", "a", "a", "other:a", "other:a")
+			w.realistic()
+			// This never ends if the work grows with it.
+			w.start("a", math.MaxInt, "b", math.MaxInt, "other:a", math.MaxInt)
+			pass(5 * time.Minute)
+			w.want("as many as fit", "a", "a", "b", "other:a")
+			w.wantCalls("all are needed", "Delete", 0)
 		})
 	})
 }
@@ -530,6 +571,229 @@ func TestDisplaces(t *testing.T) {
 			p.SetDemand("other:a", 1)
 			pass(time.Minute)
 			w.want("the job has a machine", "-", "other:a")
+		})
+	})
+}
+
+// What keeps failing must not take places from the rest again and again, but gets
+// its normal turn after a while.
+func TestTurnAfterFailure(t *testing.T) {
+	ofQueue := func(name string, h hook) hook {
+		return only(func(c call) bool { return c.queue == name }, h)
+	}
+	once := func(h hook) hook {
+		failed := false
+		return func(ctx context.Context, c call) error {
+			if failed {
+				return nil
+			}
+			failed = true
+			return h(ctx, c)
+		}
+	}
+	// What can go wrong for queue "a", whose set is "ci/set".
+	failures := map[string]struct {
+		op string
+		h  func(hook) hook // limits a hook to what fails
+		do hook
+	}{
+		"Create":    {"Create", func(h hook) hook { return only(ofSet("ci/set"), h) }, refuse},
+		"Check":     {"Check", func(h hook) hook { return only(ofSet("ci/set"), h) }, fail},
+		"Start":     {"Start", func(h hook) hook { return only(ofSet("ci/set"), h) }, fail},
+		"NewRunner": {"NewRunner", func(h hook) hook { return ofQueue("a", h) }, fail},
+	}
+	// What the other set wants the only place for.
+	others := map[string]struct {
+		min    int
+		demand int
+		stuck  bool // its queue cannot get runners
+	}{
+		"idle machine": {min: 1},
+		"job":          {demand: 1},
+		"failed queue": {demand: 1, stuck: true},
+	}
+
+	for what, f := range failures {
+		for keeper, other := range others {
+			start := func(t *testing.T, h hook) (*world, testPool) {
+				w := newWorld(t, shared(1, RunnerSet{}, RunnerSet{Min: other.min}))
+				w.realistic()
+				both := func(ctx context.Context, c call) error {
+					if other.stuck && c.op == "NewRunner" && c.queue == "other:b" {
+						return errFake
+					}
+					if c.op == f.op {
+						return f.h(h)(ctx, c)
+					}
+					return nil
+				}
+				w.setBefore("NewRunner", both)
+				w.setBefore(f.op, both)
+				p := w.start("other:b", other.demand)
+				pass(5 * time.Minute)
+				return w, p
+			}
+
+			t.Run(what+" always fails, "+keeper, func(t *testing.T) {
+				synctest.Test(t, func(t *testing.T) {
+					w, p := start(t, f.do)
+					if keeper == "job" {
+						w.takeJob("other:b")
+					}
+					p.SetDemand("a", 1)
+					pass(2 * time.Hour)
+					limit := 12
+					if keeper == "job" {
+						limit = 0
+					}
+					w.wantAtMost("in 2 hours", "ci/other", "Delete", limit)
+
+					w.setBefore(f.op, nil)
+					w.setBefore("NewRunner", nil)
+					if keeper == "job" {
+						w.finish(w.named(w.lastCall("Start").name))
+					}
+					p.SetDemand("other:b", 0)
+					pass(20 * time.Minute)
+					if !slices.Contains(w.queuesOf("Start"), "a") {
+						t.Error("the job does not run although nothing fails anymore")
+					}
+				})
+			})
+
+			t.Run(what+" failed once, "+keeper, func(t *testing.T) {
+				synctest.Test(t, func(t *testing.T) {
+					w, p := start(t, once(f.do))
+					if keeper == "job" {
+						p.SetDemand("other:b", 2) // There is always another one.
+					}
+					p.SetDemand("a", 1)
+					w.work(30 * time.Minute)
+					if v := w.queuesOf("NewRunner"); !slices.Contains(v, "a") {
+						t.Errorf("no turn in 30 minutes, runners were made for %q", v)
+					}
+				})
+			})
+		}
+	}
+
+	t.Run("the good target has a machine that nobody needs", func(t *testing.T) {
+		for keeper, other := range others {
+			t.Run(keeper, func(t *testing.T) {
+				synctest.Test(t, func(t *testing.T) {
+					cfg := fallback(1, 1, 1)
+					cfg.Jobs["ci"].RunnerSets["other"] = RunnerSet{Min: other.min, Targets: on("two")}
+					w := newWorld(t, cfg)
+					w.realistic()
+					w.setBefore("Start", only(atService("one"), fail))
+					if other.stuck {
+						w.setBefore("NewRunner", ofQueue("other:b", fail))
+					}
+					p := w.start("other:b", other.demand)
+					pass(5 * time.Minute)
+					p.SetDemand("a", 1)
+					pass(10 * time.Minute)
+					if keeper == "job" {
+						w.wantAt("the job goes on", "two", "other:b")
+						w.finish(w.takeJob("other:b"))
+						p.SetDemand("other:b", 0)
+						pass(10 * time.Minute)
+					} else {
+						w.wantCreated("one failure is enough", "two", "one", "two")
+					}
+					w.wantAt("the job runs", "two", "a")
+					w.wantAtMost("one deletion", "ci/other", "Delete", 1)
+				})
+			})
+		}
+	})
+
+	t.Run("the good target is full", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			cfg := fallback(1, 1, 0)
+			cfg.Jobs["ci"].RunnerSets["other"] = RunnerSet{Targets: on("one")}
+			w := newWorld(t, cfg)
+			w.realistic()
+			w.setBefore("Start", only(atService("two"), fail))
+			p := w.start("other:b", 1)
+			pass(5 * time.Minute)
+			job := w.takeJob("other:b")
+			p.SetDemand("a", 1)
+			pass(5 * time.Minute)
+			w.wantCreated("the other target was tried once", "one", "two")
+			w.finish(job) // Another job of the same queue waits already.
+			pass(5 * time.Minute)
+			w.wantAt("the job got the next free place", "one", "a")
+		})
+	})
+
+	t.Run("a place is made for the queue that asked", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			w := newWorld(t, shared(10, RunnerSet{}, RunnerSet{}))
+			w.realistic()
+			w.setBefore("NewRunner", ofQueue("a", fail))
+			p := w.start("a", 5)
+			pass(5 * time.Minute)
+			p.SetDemand("other:b", 6)
+			pass(5 * time.Minute)
+			w.want("all jobs have a machine", "-", "-", "-", "-",
+				"other:b", "other:b", "other:b", "other:b", "other:b", "other:b")
+			w.wantCalls("all jobs have a machine", "Create", 5+6)
+			w.wantCalls("all jobs have a machine", "Delete", 1)
+		})
+	})
+
+	// The target of one set fails, and the runners of the other set.
+	t.Run("both fail", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			w := newWorld(t, shared(2, RunnerSet{}, RunnerSet{}))
+			w.realistic()
+			w.setBefore("NewRunner", ofQueue("a", fail))
+			w.setBefore("Start", only(ofSet("ci/other"), fail))
+			w.start("a", 2, "other:b", 1)
+			pass(2 * time.Hour)
+			w.wantAtMost("in 2 hours", "ci/set", "Delete", 12)
+			w.setBefore("Start", nil)
+			pass(20 * time.Minute)
+			w.want("its target works again", "-", "other:b")
+		})
+	})
+
+	for _, limit := range []int{1, 10} {
+		t.Run(fmt.Sprintf("no queue gets a runner, max %d", limit), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				w := newWorld(t, shared(limit, RunnerSet{}, RunnerSet{}))
+				w.realistic()
+				w.setBefore("NewRunner", fail)
+				w.start("a", limit, "other:b", limit)
+				pass(2 * time.Hour)
+				for _, set := range []string{"ci/set", "ci/other"} {
+					w.wantAtMost("in 2 hours", set, "Delete", 6*limit)
+				}
+				w.setBefore("NewRunner", nil)
+				w.work(20 * time.Minute)
+				for _, queue := range []string{"a", "other:b"} {
+					if !slices.Contains(w.queuesOf("Start"), queue) {
+						t.Errorf("the job of %q does not run after the failure", queue)
+					}
+				}
+			})
+		})
+	}
+
+	t.Run("the failed queue has no job for a while", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			w := newWorld(t, shared(1, RunnerSet{}, RunnerSet{Min: 1}))
+			w.setBefore("NewRunner", fail)
+			p := w.start()
+			for range 60 {
+				pass(30 * time.Second)
+				p.SetDemand("a", 1)
+				pass(90 * time.Second)
+				p.SetDemand("a", 0)
+			}
+			// Now and then, the job is gone before the call could fail again.
+			w.wantAtMost("in 2 hours", "ci/other", "Delete", 24)
 		})
 	})
 }
