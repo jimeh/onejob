@@ -276,20 +276,21 @@ client of GitHub. It long-polls, so onejob needs no webhooks or public endpoint.
 ### Capacity and waiting jobs
 
 Every poll reports the capacity of the scale set. GitHub assigns at most that
-many jobs to it, and does not show the others anywhere. With a capacity of 0, a
-queue that waits looks like one without jobs. The provider therefore reports at
-least 1, even if the pool has no machine for the queue. The pool then sees that
-the queue waits, but not how many jobs it has. The others appear when the
-capacity rises. That can take another 50 seconds, because the new capacity is
-only sent with the next poll.
+many jobs to it, and does not show the others anywhere. When all machines are
+taken, the capacity of a queue in the pool is the number of machines that it
+holds, so a job that waits would be hidden, and the queue would not get in line.
+The provider therefore reports one more than the capacity in the pool. The pool
+then sees that the queue waits, but not always how many jobs it has. The others
+appear when the capacity rises. That can take another 50 seconds, because the
+new capacity is only sent with the next poll.
 
 GitHub does not know that scale sets share machines, so it assigns jobs that
 have to wait for one. If no runner takes such a job within 5 minutes, GitHub
-cancels the assignment and assigns the job again. If the capacity is 0 by then,
-it does not, and the job is hidden again. After the third assignment, GitHub
-stops canceling. The job then stays assigned, and started at once in a test when
-a runner appeared about half an hour later. `TotalAssignedJobs` counts it all
-the time, so the queue keeps its place in the line.
+cancels the assignment and assigns the job again. If the capacity is too low by
+then, it does not, and the job is hidden again. After the third assignment,
+GitHub stops canceling. The job then stays assigned, and started at once in a
+test when a runner appeared about half an hour later. `TotalAssignedJobs` counts
+a job from its first assignment on, also between two of them.
 
 ### Removing a runner
 
@@ -371,9 +372,10 @@ that one trash object. It never purges the whole trash. Purging also deletes the
 disk and releases the IP addresses.
 
 Deleting a machine that is still being built leaves its disk and an IP address
-behind, which cost money and do not show whose they were. As long as the
-provider reports a `stopped` machine as pending, `Delete` therefore returns an
-error, and the pool tries again.
+behind, which may cost money and do not show whose they were. `Delete` therefore
+first waits until the provider no longer reports the machine as pending, and
+until its build has ended if the provider knows the build. If that takes too
+long, it returns an error, and the pool tries again.
 
 The API accepts a purge while the machine is still stopping, but the task then
 fails and the machine stays in the trash. `Delete` therefore waits for the
@@ -395,9 +397,9 @@ which allows SSH from the machine that runs onejob, and it allows all outgoing
 traffic. If onejob runs on a Krystal machine, the rule names that machine
 instead of an address.
 
-The group covers a new machine from its first boot, for IPv4 and IPv6, and
-blocks other runner machines too. IPv6 ping is not blocked. Changes to a group
-take up to about half a minute to apply.
+The group covers a new machine from its first boot, applies to IPv4 and IPv6,
+and blocks other runner machines too. IPv6 ping is not blocked. Changes to a
+group take up to about half a minute to apply.
 
 A machine without any security group is open to the internet. The provider
 therefore checks before each creation that the virtual machine group has one,
