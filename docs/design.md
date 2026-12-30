@@ -58,9 +58,9 @@ more jobs than machines waits in line:
   the machine. The failed queue is tried again after 10 seconds.
 
 If a machine could not be created, it is not known whether it exists. It keeps
-its place in `max` until it is found and deleted, or until 2 minutes passed
-without a sign of it. A machine that stops before it was ever ready failed to
-build. It is deleted, but also keeps its place for 2 minutes after that. This
+its place in `max` until 2 minutes passed without a sign of it. If it is found,
+it is deleted. A machine that stops before it was ever ready failed to build,
+and is deleted too. Both keep their place for 2 minutes after the deletion. This
 limits how often a creation or a build that always fails is repeated. If the
 machine cannot be deleted, another one is created after 10 minutes if `max`
 allows it. A machine that ran a job is replaced at once.
@@ -169,8 +169,9 @@ machine that has no queue therefore also claims it for the new process, so that
 the old start fails.
 
 If a repository is removed while onejob is down, its runners are treated like
-all others that are found. Those that wait for a job are removed, and those that
-have one finish it.
+all others that are found. If the jobs provider can no longer reach the
+repository, it returns an error. Then the machine stays until it powers off or
+reaches the maximum lifetime.
 
 ## GitHub Actions provider
 

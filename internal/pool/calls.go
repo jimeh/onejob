@@ -53,6 +53,7 @@ func (p *Pool) applyList(found []compute.Machine, began time.Time) {
 			// Create will report it.
 		case lost:
 			m.Machine = f
+			m.failed = true
 			p.discard(m, "its creation failed")
 		case booting, unknown, idle, starting, assigned, deleting:
 			m.State = f.State

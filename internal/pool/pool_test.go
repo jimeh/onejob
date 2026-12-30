@@ -124,8 +124,10 @@ func TestSize(t *testing.T) {
 			w.wantCalls("while it still exists", "Delete", 1)
 			release()
 			pass(time.Minute)
-			w.wantCalls("after it was deleted", "Create", 2)
-			w.want("after it was deleted", "a")
+			w.wantCalls("within the grace after its deletion", "Create", 1)
+			pass(2 * time.Minute)
+			w.wantCalls("after the grace", "Create", 2)
+			w.want("after the grace", "a")
 		})
 	})
 }
@@ -133,7 +135,10 @@ func TestSize(t *testing.T) {
 func TestBuildFails(t *testing.T) {
 	stopNew := func(w *world) hook {
 		return func(_ context.Context, c call) error {
-			w.finish(w.named(c.name))
+			w.mu.Lock()
+			v := w.named(c.name)
+			w.mu.Unlock()
+			w.finish(v)
 			return nil
 		}
 	}
@@ -181,6 +186,32 @@ func TestBuildFails(t *testing.T) {
 			w.wantCalls("it was not found again", "Delete", 1)
 			w.wantCalls("within the grace", "Create", 1)
 		})
+	})
+
+	t.Run("Create fails too, but makes the machine", func(t *testing.T) {
+		for name, stopped := range map[string]bool{"stopped": true, "running": false} {
+			t.Run(name, func(t *testing.T) {
+				synctest.Test(t, func(t *testing.T) {
+					w := newWorld(t, Config{Max: 5})
+					w.setAfter("Create", func(ctx context.Context, c call) error {
+						if stopped {
+							_ = stopNew(w)(ctx, c)
+						}
+						return errFake
+					})
+					w.setBefore("Delete", fail)
+					w.start("a", 1)
+					pass(time.Minute)
+					w.wantCalls("while it cannot be deleted", "Create", 1)
+					w.setBefore("Delete", nil)
+					pass(time.Minute)
+					w.want("after its deletion")
+					w.wantCalls("within the grace after its deletion", "Create", 1)
+					pass(8 * time.Minute)
+					w.wantCalls("in 10 minutes", "Create", 5)
+				})
+			})
+		}
 	})
 
 	t.Run("cannot be deleted", func(t *testing.T) {
@@ -539,18 +570,50 @@ func TestRetire(t *testing.T) {
 		})
 	})
 
-	t.Run("busy runner does not shield an idle one", func(t *testing.T) {
+	t.Run("busy runners do not shield an idle one", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			w := newWorld(t, Config{Max: 3})
+			// The first runner may be asked again before the last one had its turn.
+			w.setBefore("RemoveRunner", func(context.Context, call) error {
+				time.Sleep(12 * time.Second)
+				return nil
+			})
+			p := w.start()
+			var busy []string
+			for range 2 {
+				p.SetDemand("a", len(busy)+1)
+				pass(time.Minute)
+				busy = append(busy, w.takeJob("a").Name)
+			}
+			p.SetDemand("a", 3)
+			pass(time.Minute)
+			idle := w.lastCall("Start").name
+
+			p.SetDemand("a", 2)
+			pass(3 * time.Minute)
+			w.want("after 3 minutes", "a", "a")
+			if got, want := w.namesOf("RemoveRunner"), append(busy, idle); !slices.Equal(got, want) {
+				t.Errorf("asked about %q, want %q", got, want)
+			}
+		})
+	})
+
+	t.Run("unknown outcome for a surplus of one", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			w := newWorld(t, Config{Max: 2})
+			w.setAfter("RemoveRunner", fail) // The runner is removed all the same.
 			p := w.start("a", 2)
 			pass(time.Minute)
-			busy := w.takeJob("a")
 			p.SetDemand("a", 1)
-			pass(2 * time.Minute)
-			w.want("after 2 minutes", "a")
-			if w.named(busy.Name) == nil {
-				t.Error("the busy machine is gone")
+			for range 90 {
+				pass(time.Second)
+				p.SetDemand("other", 0)
 			}
+			asked := w.namesOf("RemoveRunner")
+			if len(asked) < 2 || len(slices.Compact(asked)) != 1 {
+				t.Errorf("asked about %q, want the same one several times", asked)
+			}
+			w.takeJob("a") // The other runner is still there.
 		})
 	})
 

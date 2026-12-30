@@ -396,6 +396,19 @@ func (w *world) lastCall(op string) call {
 	return last
 }
 
+// namesOf returns the machine of every call of an operation, in order.
+func (w *world) namesOf(op string) []string {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	names := []string{}
+	for _, c := range w.calls {
+		if c.op == op {
+			names = append(names, c.name)
+		}
+	}
+	return names
+}
+
 // queuesOf returns the queue of every call of an operation, in order.
 func (w *world) queuesOf(op string) []string {
 	w.mu.Lock()

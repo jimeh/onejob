@@ -203,9 +203,9 @@ func (p *Pool) resize(ctx context.Context, now time.Time) {
 	// not repeated until the maximum is reached.
 	coming := p.count(idle, booting, creating, lost)
 	for _, m := range p.machines {
-		// Many machines turn out to be idle after a restart, and one whose build
-		// failed will be lost. One that cannot be reached or deleted for long must
-		// not hold up a job.
+		// Many machines turn out to be idle after a restart, and a failed one will
+		// be lost once it is deleted. One that cannot be reached or deleted for long
+		// must not hold up a job.
 		if (m.phase == unknown || m.phase == deleting && m.failed) &&
 			now.Sub(m.since) < p.cfg.ReadyTimeout {
 			coming++

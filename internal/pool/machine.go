@@ -15,8 +15,9 @@ const (
 	// creating is a machine whose Create is in progress.
 	creating phase = "creating"
 	// lost is a machine whose Create failed, so that it may exist anyway, or one
-	// that was deleted because its build failed. It keeps its slot for a while, so
-	// that a failure that repeats does not lead to one creation after another.
+	// that was deleted because its creation or build failed. It keeps its slot for
+	// a while, so that a failure that repeats does not lead to one creation after
+	// another.
 	lost phase = "lost"
 	// booting is a machine that this process created and that was never ready.
 	// It has no runner.
@@ -44,7 +45,7 @@ type machine struct {
 	// created is true if this process created the machine.
 	created bool
 	// since is when Create ended, when List found a machine that this process did
-	// not create, or when a machine whose build failed was deleted.
+	// not create, or when a failed machine was deleted.
 	since time.Time
 
 	// queue is the queue of a machine that is starting or assigned.
@@ -54,7 +55,8 @@ type machine struct {
 	// started the runner. On a machine that is deleting, it means that the runner
 	// may still have a job.
 	doubtful bool
-	// failed is set if the machine stopped before it was ever ready.
+	// failed is set if Create failed but made the machine anyway, or if the
+	// machine stopped before it was ever ready.
 	failed bool
 	// askedAt is when RemoveRunner was last called.
 	askedAt time.Time
