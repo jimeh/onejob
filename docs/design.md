@@ -262,8 +262,9 @@ client of GitHub. It long-polls, so onejob needs no webhooks or public endpoint.
   `ghcr.io/krystal/actions-runner`. The runner is a container of that image,
   which the script of the runner starts through the Docker of the machine. Only
   the two scripts know about Docker and the image. The setup script skips what
-  is already installed, but always pulls the image, because GitHub stops giving
-  jobs to runners more than 63 days behind a new version.
+  is already installed, but always pulls the image and copies its files, because
+  GitHub gives no jobs to a runner that was not updated
+  [within 63 days of a new version](https://docs.github.com/en/actions/reference/runners/self-hosted-runners).
 - An upgrade of Docker on the machine could end the container in the middle of a
   job, so the setup script should turn off automatic upgrades.
 - A runner has the name of its machine. To retire it, the provider looks it up
