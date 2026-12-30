@@ -104,10 +104,10 @@ more jobs than machines waits in line. There is one line for all runner sets:
 - The queue that has waited longest gets the next machine of its runner set.
 - It then goes to the end of the line if it still waits. A queue with many jobs
   does not take two machines in a row while others wait.
-- A failed attempt also uses up the turn. If a machine fails and no target of
-  its runner set is without a failure, all waiting queues of the set go to the
-  end of the line. Otherwise broken targets would keep the first place, and
-  nobody else could use the compute config that they share.
+- A failed attempt also uses up the turn. If a machine fails and its runner set
+  has no target that works at the moment and has not failed, all waiting queues
+  of the set go to the end of the line. Otherwise broken targets would keep the
+  first place, and nobody else could use the compute config that they share.
 - A queue that cannot get a machine, because its targets are full or do not
   work, keeps its place but does not block the queues behind it.
 - If the jobs provider cannot prepare a runner for a queue, the next queue of
@@ -434,6 +434,10 @@ not need it for machines that exist.
   that take hours, and another target of its runner set never works. When a
   place is free, it can have a machine to come on the broken target, or just
   have lost its place in the line there.
+- If a compute config is full for days and the preferred target of a runner set
+  never works, the same queue of the set can get the machine there each time
+  that the target is tried again. The jobs of that queue then hardly run, while
+  the other queues of the set are not affected.
 - If the list of a service fails for a minute and works again, over and over, a
   machine that boots there is replaced each time and then used again. Another
   runner set can lose an idle machine each time.

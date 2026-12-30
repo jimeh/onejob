@@ -200,6 +200,9 @@ func (p *Pool) newRunner(ctx context.Context, m *machine, q *queue) {
 	p.call(ctx, p.cfg.CallTimeout, &m.busy, func(ctx context.Context) {
 		runner, err = q.set.jobs.NewRunner(ctx, id, m.Name)
 	}, func() {
+		if m.State == compute.StateStopped {
+			p.fail(m.set, m.target, time.Now())
+		}
 		if err != nil {
 			// The machine was not touched, so another queue of its runner
 			// set can have it.
@@ -218,9 +221,6 @@ func (p *Pool) newRunner(ctx context.Context, m *machine, q *queue) {
 			reason = "other machines already have the maximum number of jobs"
 		}
 		if reason != "" {
-			if m.State == compute.StateStopped {
-				p.fail(m.set, m.target, time.Now())
-			}
 			m.discard(reason)
 			return
 		}

@@ -859,6 +859,25 @@ func TestTurnAfterFailure(t *testing.T) {
 		})
 	}
 
+	t.Run("the only good target is on a service that is down", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			cfg := fallback(1, 1, 0)
+			cfg.Jobs["ci"].RunnerSets["set"] = RunnerSet{Targets: on("one/a", "one/b", "two")}
+			cfg.Jobs["ci"].RunnerSets["other"] = RunnerSet{Targets: on("one")}
+			w := newWorld(t, cfg)
+			w.realistic()
+			w.setBefore("List", only(atService("two"), fail))
+			w.setBefore("Check", only(ofSet("ci/set"), fail))
+			p := w.start("a", 1)
+			pass(2 * time.Minute)
+			p.SetDemand("other:b", 2) // There is always another one.
+			w.work(12 * time.Hour)
+			if got := w.count("Start"); got < 12 {
+				t.Errorf("%d runners in 12 hours for the set that works, want at least 12", got)
+			}
+		})
+	})
+
 	t.Run("runners of one queue never start", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			w := newWorld(t, single(0, 1))
@@ -873,23 +892,26 @@ func TestTurnAfterFailure(t *testing.T) {
 		})
 	})
 
-	t.Run("machines stop while the runner is prepared", func(t *testing.T) {
-		synctest.Test(t, func(t *testing.T) {
-			w := newWorld(t, fallback(1, 1, 1))
-			w.realistic()
-			w.setBefore("NewRunner", only(atService("one"), func(_ context.Context, c call) error {
-				w.mu.Lock()
-				v := w.named(c.name)
-				w.mu.Unlock()
-				w.finish(v)
-				time.Sleep(25 * time.Second)
-				return nil
-			}))
-			w.start("a", 1)
-			pass(20 * time.Minute)
-			w.wantAt("the next target is used", "two", "a")
+	for name, result := range map[string]error{"works": nil, "fails": errFake} {
+		t.Run("a machine stops while its runner is prepared, which "+name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				w := newWorld(t, fallback(1, 1, 1))
+				w.realistic()
+				w.setBefore("NewRunner", once(func(_ context.Context, c call) error {
+					w.mu.Lock()
+					v := w.named(c.name)
+					w.mu.Unlock()
+					w.finish(v)
+					time.Sleep(25 * time.Second)
+					return result
+				}))
+				w.start("a", 1)
+				pass(20 * time.Minute)
+				w.wantCreated("the next target is used", "one", "two")
+				w.wantAt("the next target is used", "two", "a")
+			})
 		})
-	})
+	}
 
 	t.Run("the good target is full for long", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
