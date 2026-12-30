@@ -486,8 +486,9 @@ covers published ports. Replies, neighbor discovery and DHCP still work.
 Every network interface that exists at that moment is outside. One that appears
 later is inside if it is virtual, such as a bridge of Docker, and traffic from
 it is not filtered. A network card that is added later is outside too. A setup
-script or job that puts the network card into a new bridge opens the machine,
-because the traffic then arrives from the bridge.
+script or job must not connect the network card to a new virtual interface, or
+traffic from outside gets past the firewall. Examples are a bridge with the card
+in it, a VLAN on it, and a Docker network of the type macvlan or ipvlan.
 
 If the table cannot be loaded, the machine powers off before the setup script
 runs. The table is loaded again after the setup script, in case that removed it,

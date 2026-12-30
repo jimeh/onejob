@@ -2,6 +2,7 @@ package ssh
 
 import (
 	"net/netip"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -180,6 +181,7 @@ func TestLockedDown(t *testing.T) {
 		netip.MustParsePrefix("10.0.0.0/8"),
 		netip.MustParsePrefix("172.16.0.0/12"),
 		netip.MustParsePrefix("192.168.0.0/16"),
+		netip.MustParsePrefix("192.168.0.0/24"), // Prefixes may overlap.
 	}, containerNetwork, outsideNetwork,
 		"--sysctl", "net.ipv4.ip_forward=1",
 		"--sysctl", "net.ipv6.conf.all.forwarding=1",
@@ -209,6 +211,23 @@ pubkeyauthentication yes
 
 	m.mustExec("nft delete table inet onejob")
 	m.wantConnections("without the firewall", fromOutsideOpen)
+}
+
+// The other tests only use the default port on the machine.
+func TestFirewallPort(t *testing.T) {
+	p, err := New(Config{
+		KeyFile: filepath.Join(t.TempDir(), "key"), AllowedSources: everyone, Port: 2222,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	userData, err := p.UserData("onejob-test", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := `"onejob","2222","0.0.0.0/0"]`; !strings.Contains(userData, want) {
+		t.Errorf("the boot program does not get the arguments %s", want)
+	}
 }
 
 func TestFirewallNotLoaded(t *testing.T) {

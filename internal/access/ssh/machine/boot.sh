@@ -5,8 +5,8 @@ set -euo pipefail
 umask 077
 
 # Cloud-init goes on after a failure, and a machine without a firewall must not.
-trap 'echo "onejob: cannot use this machine, powering it off" >&2
-systemctl poweroff --force' EXIT
+# The trap prints nothing, because a failure of that would end it.
+trap 'systemctl poweroff --force' EXIT
 
 # A machine lives for one boot only: a reboot ended its runner or its setup, and
 # neither may run again.
