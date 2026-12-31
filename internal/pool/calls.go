@@ -233,6 +233,7 @@ func (p *Pool) newRunner(ctx context.Context, m *machine, q *queue) {
 			m.log.Error("cannot prepare runner", "queue", q.name, "error", err)
 			m.phase = idle
 			m.queue = ""
+			q.returned()
 			q.failedAt = time.Now()
 			q.retryAt = p.pause()
 			return

@@ -17,7 +17,7 @@ func (p *Pool) step(ctx context.Context, now time.Time) {
 		p.track(q, now)
 	}
 	p.queues = slices.DeleteFunc(p.queues, func(q *queue) bool {
-		return q.demand == 0 && p.covered(q.set, q.name) == 0 && len(q.fell) == 0 && !p.recent(q.failedAt, now)
+		return q.demand == 0 && p.covered(q.set, q.name) == 0 && q.needed() == 0 && !p.recent(q.failedAt, now)
 	})
 	p.retire(ctx, now)
 	p.assign(ctx, now)
@@ -84,7 +84,7 @@ func (p *Pool) unusable(m *machine, now time.Time) string {
 }
 
 // track updates the place of a queue in the line, since when it has more runners
-// than jobs, and by how much the demand fell lately.
+// than jobs, and how many of its jobs waited lately.
 func (p *Pool) track(q *queue, now time.Time) {
 	covered := p.covered(q.set, q.name)
 
@@ -101,9 +101,23 @@ func (p *Pool) track(q *queue, now time.Time) {
 		q.surplusSince = now
 	}
 
-	// A machine that is gone was that of the job that ended first.
-	q.fell = q.fell[min(len(q.fell), max(0, q.covered-covered)):]
-	q.fell = slices.DeleteFunc(q.fell, func(at time.Time) bool { return now.Sub(at) >= p.cfg.RetireAfter })
+	if n := len(q.waited); n > 0 {
+		q.waited[n-1].at = now // It was so until now.
+	}
+	for i := range q.waited {
+		// A job that got a machine does not need another one.
+		q.waited[i].jobs = max(0, q.waited[i].jobs-max(0, covered-q.covered))
+	}
+	// More than can have a machine makes no difference, and could be a long list.
+	limit := 0
+	for _, service := range q.set.services {
+		limit += service.max
+	}
+	current := waited{min(p.waiting(q), limit), now}
+	q.waited = slices.DeleteFunc(q.waited, func(w waited) bool {
+		return w.jobs <= current.jobs || now.Sub(w.at) >= p.cfg.RetireAfter
+	})
+	q.waited = append(q.waited, current)
 	q.covered = covered
 }
 
@@ -352,7 +366,7 @@ func (p *Pool) roomMaker(now time.Time) func([]*target) bool {
 	needed := map[*set]int{}
 	for _, q := range p.queues {
 		if !p.recent(q.failedAt, now) {
-			needed[q.set] += p.needed(q)
+			needed[q.set] += q.needed()
 		}
 	}
 	planned := map[*service]int{}

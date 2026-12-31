@@ -165,8 +165,9 @@ reduce the number of concurrent jobs. At full load there are fewer than `min`
 idle machines. Machines that are not needed are deleted, those that still boot
 first.
 
-When the demand of a queue falls, machines that idle or boot for its jobs are
-kept for one more minute, because they may be needed after all:
+The pool keeps idle and booting machines for as many jobs of a queue as waited
+at any time in the last minute, even if fewer seem to wait now. They may be
+needed after all:
 
 - A job ended. The demand falls some seconds before the machine powers off.
   Until then, that machine seems to cover a job that still waits, and the one
@@ -175,9 +176,12 @@ kept for one more minute, because they may be needed after all:
   that waits for 5 minutes, as described below.
 
 Otherwise a job could lose its machine again and again, and wait for the next
-one to boot. The minute ends early once the demand rises again or a machine of
-the queue is gone. It costs up to a minute more for the machine of a canceled
-job, and another runner set may have to wait that long for its place.
+one to boot. The machine of a canceled job therefore stays for up to a minute
+more, and another runner set may have to wait that long for its place. The rule
+does not help if the number is too low for a whole minute, because so many jobs
+end that there is always one whose machine still runs. In a simulation in which
+40 jobs ended within 2 minutes, this cost one of the 40 jobs that waited its
+machine.
 
 A machine **covers** one job of the queue that it was given to. A queue with
 more jobs than machines waits in line. There is one line for all runner sets:

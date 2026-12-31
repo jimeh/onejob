@@ -175,11 +175,22 @@ func (p *Pool) waiting(q *queue) int {
 	return max(0, q.demand-p.covered(q.set, q.name))
 }
 
-// needed returns for how many jobs of the queue unused machines are kept. If the
-// demand fell lately, a job may have ended whose machine still seems to cover
-// another one, or the demand may rise again.
-func (p *Pool) needed(q *queue) int {
-	return max(0, q.demand-p.covered(q.set, q.name)+len(q.fell))
+// needed returns for how many jobs of the queue unused machines are kept, which is
+// how many waited at any time in the last minute. If fewer wait now, a job may have
+// ended whose machine still seems to cover another one, or more may wait again soon.
+func (q *queue) needed() int {
+	if len(q.waited) == 0 {
+		return 0
+	}
+	return q.waited[0].jobs
+}
+
+// returned undoes what track did when the queue got a machine that it did not use.
+func (q *queue) returned() {
+	q.covered--
+	for i := range q.waited {
+		q.waited[i].jobs++
+	}
 }
 
 // neededIn returns for how many jobs of the runner set unused machines are kept.
@@ -187,7 +198,7 @@ func (p *Pool) neededIn(s *set) int {
 	n := 0
 	for _, q := range p.queues {
 		if q.set == s {
-			n += p.needed(q)
+			n += q.needed()
 		}
 	}
 	return n

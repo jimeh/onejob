@@ -554,18 +554,52 @@ func TestDemandFalls(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			const jobs = 10
 			w, p, machines := running(t, jobs)
-			// At each time, some machines have not powered off after their job.
-			for i := range jobs + 2 {
-				if i < jobs {
-					p.SetDemand("a", 2*jobs-1-i)
-				}
-				if i >= 2 {
-					w.finish(machines[i-2])
-				}
-				pass(20 * time.Second)
+			for i, m := range machines {
+				p.SetDemand("a", 2*jobs-1-i)
+				pass(10 * time.Second)
+				w.finish(m)
+				pass(10 * time.Second)
 			}
 			w.wantCalls("only those of jobs that ended", "Delete", jobs)
 			w.wantCalls("none is replaced", "Create", 2*jobs)
+		})
+	})
+
+	t.Run("one was canceled while others end", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			const jobs = 5
+			w, p, machines := running(t, jobs)
+			p.SetDemand("a", jobs) // All that wait are canceled.
+			for i, m := range machines[:4] {
+				p.SetDemand("a", jobs-1-i)
+				pass(5 * time.Second)
+				w.finish(m)
+				pass(15 * time.Second)
+			}
+			w.want("only the last job is left", "a")
+			w.wantCalls("none is replaced", "Create", 2*jobs)
+		})
+	})
+
+	t.Run("a runner cannot be prepared at that moment", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			w := newWorld(t, single(0, 2))
+			w.setBefore("NewRunner", func(context.Context, call) error {
+				time.Sleep(5 * time.Second)
+				return errFake
+			})
+			p := w.start("a", 1)
+			pass(bootTime - 5*time.Second)
+			p.SetDemand("a", 2)
+			pass(8 * time.Second)
+			w.wantCalls("one starts, one boots", "NewRunner", 1)
+			p.SetDemand("a", 1)
+			pass(3 * time.Second)
+			w.setBefore("NewRunner", nil)
+			p.SetDemand("a", 2)
+			pass(2 * time.Minute)
+			w.want("each job has a machine", "a", "a")
+			w.wantCalls("each job has a machine", "Create", 2)
 		})
 	})
 
@@ -615,6 +649,21 @@ func TestDemandFalls(t *testing.T) {
 			w.want("they may be needed", "-", "-")
 			pass(10 * time.Second)
 			w.want("they are not")
+		})
+	})
+
+	t.Run("not for longer if it falls again", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			w := newWorld(t, single(0, 2))
+			w.boot = 3 * time.Minute
+			p := w.start("a", 2)
+			pass(5 * time.Second)
+			p.SetDemand("a", 1) // canceled
+			pass(50 * time.Second)
+			p.SetDemand("a", 0)
+			p.SetDemand("a", 1)
+			pass(15 * time.Second)
+			w.want("a minute after the first time", "-")
 		})
 	})
 
