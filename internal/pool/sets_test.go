@@ -501,9 +501,9 @@ func TestSharedConfig(t *testing.T) {
 	})
 }
 
-// Machines that wait for a job give way to a job of another runner set.
-// The demand falls when a job ends, some seconds before its machine powers off.
-func TestJobEndsWhileAnotherWaits(t *testing.T) {
+// The demand falls when a job ends, some seconds before its machine powers off. It
+// can also fall for a moment although all jobs still wait.
+func TestDemandFalls(t *testing.T) {
 	for name, tt := range map[string]struct {
 		other int // jobs of the other runner set, which has no place
 		want  []string
@@ -519,6 +519,7 @@ func TestJobEndsWhileAnotherWaits(t *testing.T) {
 				ending := w.takeJob("a")
 				p.SetDemand("a", 2)
 				pass(15 * time.Second)
+				w.wantCreated("one boots", "one", "one")
 				p.SetDemand("other:b", tt.other)
 				pass(time.Second)
 
@@ -533,23 +534,137 @@ func TestJobEndsWhileAnotherWaits(t *testing.T) {
 		})
 	}
 
-	t.Run("the other job was canceled", func(t *testing.T) {
+	// running returns a world in which machines boot for as many jobs as run.
+	running := func(t *testing.T, jobs int) (*world, testPool, []*vm) {
+		w := newWorld(t, single(0, 2*jobs))
+		p := w.start("a", jobs)
+		pass(time.Minute)
+		var machines []*vm
+		for range jobs {
+			machines = append(machines, w.takeJob("a"))
+		}
+		w.boot = 10 * time.Minute
+		p.SetDemand("a", 2*jobs)
+		pass(5 * time.Second)
+		w.wantCalls("one for each job", "Create", 2*jobs)
+		return w, p, machines
+	}
+
+	t.Run("one after the other", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			const jobs = 10
+			w, p, machines := running(t, jobs)
+			// At each time, some machines have not powered off after their job.
+			for i := range jobs + 2 {
+				if i < jobs {
+					p.SetDemand("a", 2*jobs-1-i)
+				}
+				if i >= 2 {
+					w.finish(machines[i-2])
+				}
+				pass(20 * time.Second)
+			}
+			w.wantCalls("only those of jobs that ended", "Delete", jobs)
+			w.wantCalls("none is replaced", "Create", 2*jobs)
+		})
+	})
+
+	t.Run("a minute after another one was canceled", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			w, p, machines := running(t, 2)
+			p.SetDemand("a", 3)
+			pass(55 * time.Second)
+			w.wantCalls("it may be needed", "Delete", 0)
+			p.SetDemand("a", 2)
+			pass(12 * time.Second)
+			w.wantCalls("only the one of the canceled job", "Delete", 1)
+			w.finish(machines[0])
+			pass(time.Minute)
+			w.wantCalls("and the one of the job that ended", "Delete", 2)
+			w.wantCalls("none is replaced", "Create", 4)
+		})
+	})
+
+	t.Run("the demand falls for a moment", func(t *testing.T) {
+		for _, demand := range []int{0, 1, 2} {
+			synctest.Test(t, func(t *testing.T) {
+				w := newWorld(t, single(0, 3))
+				w.boot = 3 * time.Minute
+				p := w.start("a", 3)
+				for range 3 {
+					pass(50 * time.Second)
+					p.SetDemand("a", demand)
+					pass(5 * time.Second)
+					p.SetDemand("a", 3)
+				}
+				pass(time.Minute)
+				w.want("each job has a machine", "a", "a", "a")
+				w.wantCalls("each job has a machine", "Create", 3)
+			})
+		}
+	})
+
+	t.Run("all were canceled", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			w := newWorld(t, single(0, 2))
+			w.boot = 3 * time.Minute
+			p := w.start("a", 2)
+			pass(5 * time.Second)
+			p.SetDemand("a", 0)
+			pass(55 * time.Second)
+			w.want("they may be needed", "-", "-")
+			pass(10 * time.Second)
+			w.want("they are not")
+		})
+	})
+
+	t.Run("not once the demand is back", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			w := newWorld(t, shared(2, RunnerSet{Min: 1}, RunnerSet{}))
+			w.boot = 3 * time.Minute
 			p := w.start("a", 1)
+			pass(5 * time.Second)
+			p.SetDemand("a", 0)
+			p.SetDemand("a", 1)
+			p.SetDemand("other:b", 1)
+			pass(5 * time.Second)
+			w.wantCalls("a job comes before min", "Delete", 1)
+		})
+	})
+
+	t.Run("not a job that was found", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			w := newWorld(t, shared(2, RunnerSet{Min: 1}, RunnerSet{}))
+			w.add("found", withRunner("a", true))
+			p := w.start("a", 1)
+			pass(35 * time.Second)
+			w.want("one is idle", "a", "-")
+			p.SetDemand("other:b", 1)
+			pass(5 * time.Second)
+			w.wantCalls("a job comes before an idle machine", "Create", 2)
+		})
+	})
+
+	t.Run("its machine is gone", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			w := newWorld(t, shared(3, RunnerSet{Min: 1}, RunnerSet{}))
+			p := w.start("a", 2)
 			pass(time.Minute)
 			w.takeJob("a")
-			p.SetDemand("a", 2)
-			pass(5 * time.Second)
+			ending := w.takeJob("a")
 			p.SetDemand("a", 1)
-			pass(50 * time.Second)
-			w.wantCalls("it may be needed", "Delete", 0)
-			pass(20 * time.Second)
-			w.want("it is not needed", "a")
+			pass(time.Second)
+			w.finish(ending)
+			pass(15 * time.Second)
+			w.want("after the job", "a", "-")
+			p.SetDemand("other:b", 2)
+			pass(5 * time.Second)
+			w.wantCalls("a job comes before an idle machine", "Delete", 2)
 		})
 	})
 }
 
+// Machines that wait for a job give way to a job of another runner set.
 func TestDisplaces(t *testing.T) {
 	t.Run("one for each job", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {

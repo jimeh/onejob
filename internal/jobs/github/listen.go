@@ -296,7 +296,7 @@ func (b *backoff) next(err error) time.Duration {
 }
 
 // wait also gives up the demand when it gets too old. Until then it is kept,
-// because the pool deletes machines at once when it falls. But a repository that
+// because the pool soon deletes machines when it falls. But a repository that
 // never answers again must not hold machines forever. The next session reports
 // the demand again. A worker that never had a session has nothing to give up.
 func (w *worker) wait(ctx context.Context, delay time.Duration) {

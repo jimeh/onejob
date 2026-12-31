@@ -165,11 +165,19 @@ reduce the number of concurrent jobs. At full load there are fewer than `min`
 idle machines. Machines that are not needed are deleted, those that still boot
 first.
 
-When a job ends, the demand falls some seconds before its machine powers off.
-Until then, that machine seems to cover a job that still waits, and the machine
-that boots for that job seems to be one too many. While a queue has runners, the
-machines that it waits for are therefore kept for one more minute after fewer of
-its jobs wait. Otherwise each job that ends could cost another job its machine.
+When the demand of a queue falls, machines that idle or boot for its jobs are
+kept for one more minute, because they may be needed after all:
+
+- A job ended. The demand falls some seconds before the machine powers off.
+  Until then, that machine seems to cover a job that still waits, and the one
+  that boots for that job seems to be one too many.
+- The demand was too low for a moment. GitHub sometimes reports this for a job
+  that waits for 5 minutes, as described below.
+
+Otherwise a job could lose its machine again and again, and wait for the next
+one to boot. The minute ends early once the demand rises again or a machine of
+the queue is gone. It costs up to a minute more for the machine of a canceled
+job, and another runner set may have to wait that long for its place.
 
 A machine **covers** one job of the queue that it was given to. A queue with
 more jobs than machines waits in line. There is one line for all runner sets:
@@ -915,8 +923,10 @@ cancels the assignment and assigns the job again. If the capacity is too low by
 then, it does not, and the job is hidden again. After the third assignment,
 GitHub stops canceling. The job then stays assigned, and started at once in a
 test when a runner appeared about half an hour later. `TotalAssignedJobs` counts
-a job from its first assignment on, also between two of them, unless the job is
-hidden again.
+a job from its first assignment on, unless the job is hidden again. GitHub can
+send the canceled and the new assignment in two messages, though. The number was
+then too low for 0.2 seconds in a test. The pool allows for that by keeping
+machines for a minute after the demand falls.
 
 ### Removing a runner
 

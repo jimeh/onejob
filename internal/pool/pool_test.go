@@ -129,11 +129,10 @@ func TestSize(t *testing.T) {
 
 			p.SetDemand("a", 1)
 			release()
-			pass(5 * time.Second)
-			w.want("while they boot", "-")
-			p.SetDemand("a", 0)
-			pass(0)
-			w.want("without demand")
+			pass(55 * time.Second)
+			w.want("the demand may rise again", "a", "-", "-")
+			pass(10 * time.Second)
+			w.want("it did not", "a")
 		})
 	})
 

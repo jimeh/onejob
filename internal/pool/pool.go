@@ -96,11 +96,11 @@ type queue struct {
 	// surplusSince is when the queue got more runners than jobs. It is zero if
 	// it does not have more.
 	surplusSince time.Time
-	// needed is for how many of its jobs unused machines are kept. It falls later
-	// than the number of jobs that wait, and lessSince is when that became lower. It
-	// is zero if it is not.
-	needed    int
-	lessSince time.Time
+	// fell has the time of each job by which the demand fell and that nothing
+	// explains yet, the oldest first.
+	fell []time.Time
+	// covered is how many jobs had a machine when track last looked.
+	covered int
 }
 
 // New returns a pool that does nothing until Run is called.
@@ -197,10 +197,16 @@ func (p *Pool) setDemand(provider string, id jobs.Queue, demand int) {
 		q = &queue{set: s, name: id.Name}
 		p.queues = append(p.queues, q)
 	}
-	q.demand = min(max(0, demand), maxDemand)
+	now := time.Now()
+	demand = min(max(0, demand), maxDemand)
+	for range min(q.demand-demand, len(p.machines)) { // There are no more to keep.
+		q.fell = append(q.fell, now)
+	}
+	q.fell = q.fell[min(len(q.fell), max(0, demand-q.demand)):]
+	q.demand = demand
 	// Joining the line here and not in the next step keeps the order of two
 	// queues that report shortly after each other.
-	p.track(q, time.Now())
+	p.track(q, now)
 	p.wakeUp()
 }
 

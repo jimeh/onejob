@@ -17,7 +17,7 @@ func (p *Pool) step(ctx context.Context, now time.Time) {
 		p.track(q, now)
 	}
 	p.queues = slices.DeleteFunc(p.queues, func(q *queue) bool {
-		return q.demand == 0 && p.covered(q.set, q.name) == 0 && !p.recent(q.failedAt, now)
+		return q.demand == 0 && p.covered(q.set, q.name) == 0 && len(q.fell) == 0 && !p.recent(q.failedAt, now)
 	})
 	p.retire(ctx, now)
 	p.assign(ctx, now)
@@ -84,7 +84,7 @@ func (p *Pool) unusable(m *machine, now time.Time) string {
 }
 
 // track updates the place of a queue in the line, since when it has more runners
-// than jobs, and how many unused machines it needs.
+// than jobs, and by how much the demand fell lately.
 func (p *Pool) track(q *queue, now time.Time) {
 	covered := p.covered(q.set, q.name)
 
@@ -101,16 +101,10 @@ func (p *Pool) track(q *queue, now time.Time) {
 		q.surplusSince = now
 	}
 
-	// When a job ends, the demand falls before its machine powers off. Until then,
-	// that machine seems to cover a job that still waits.
-	q.needed = min(q.needed, q.demand)
-	switch waiting := p.waiting(q); {
-	case waiting >= q.needed, covered == 0,
-		!q.lessSince.IsZero() && now.Sub(q.lessSince) >= p.cfg.RetireAfter:
-		q.needed, q.lessSince = waiting, time.Time{}
-	case q.lessSince.IsZero():
-		q.lessSince = now
-	}
+	// A machine that is gone was that of the job that ended first.
+	q.fell = q.fell[min(len(q.fell), max(0, q.covered-covered)):]
+	q.fell = slices.DeleteFunc(q.fell, func(at time.Time) bool { return now.Sub(at) >= p.cfg.RetireAfter })
+	q.covered = covered
 }
 
 // retire takes back machines from queues that have more runners than jobs. Such
@@ -182,7 +176,6 @@ func (p *Pool) assign(ctx context.Context, now time.Time) {
 		m.phase = starting
 		m.queue = q.name
 		q.place = 0 // It joins the end of the line if it still waits.
-		q.needed = max(0, q.needed-1)
 		p.track(q, now)
 		p.newRunner(ctx, m, q)
 	}
@@ -359,7 +352,7 @@ func (p *Pool) roomMaker(now time.Time) func([]*target) bool {
 	needed := map[*set]int{}
 	for _, q := range p.queues {
 		if !p.recent(q.failedAt, now) {
-			needed[q.set] += q.needed
+			needed[q.set] += p.needed(q)
 		}
 	}
 	planned := map[*service]int{}

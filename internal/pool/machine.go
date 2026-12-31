@@ -175,12 +175,19 @@ func (p *Pool) waiting(q *queue) int {
 	return max(0, q.demand-p.covered(q.set, q.name))
 }
 
+// needed returns for how many jobs of the queue unused machines are kept. If the
+// demand fell lately, a job may have ended whose machine still seems to cover
+// another one, or the demand may rise again.
+func (p *Pool) needed(q *queue) int {
+	return max(0, q.demand-p.covered(q.set, q.name)+len(q.fell))
+}
+
 // neededIn returns for how many jobs of the runner set unused machines are kept.
 func (p *Pool) neededIn(s *set) int {
 	n := 0
 	for _, q := range p.queues {
 		if q.set == s {
-			n += q.needed
+			n += p.needed(q)
 		}
 	}
 	return n
