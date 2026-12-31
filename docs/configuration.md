@@ -30,11 +30,11 @@ starts.
   names of the machines. Renaming one is the same as removing it, so read
   [what happens then](design.md#restart) first.
 
-Errors never show a secret setting, a value of the wrong type or a path that
-cannot be opened. If the syntax is wrong, the error only has the line. Names,
-repositories and images can be in an error, as they are in the log. A private
-key in a setting for something else is an error that does not show it, and so is
-every other text with a line break.
+Errors never show a secret setting, a value of the wrong type or the path of a
+secret file that cannot be opened. If the syntax is wrong, the error only has
+the line. Names, repositories and images can be in an error, as they are in the
+log. A private key as a name or in a setting for something else is an error that
+does not show it, and so is every other text with a line break.
 
 ## Secrets
 

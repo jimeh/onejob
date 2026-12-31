@@ -119,6 +119,11 @@ func (t table) table(name string, need needed, read func(table)) {
 func (t table) entries(name string, need needed, read func(name string, t table)) {
 	t.table(name, need, func(t table) {
 		for _, name := range t.names() {
+			if mayBeKey(name) {
+				t.known[name] = true
+				t.fail(t.path, "has a name that is not one line of text, or that is a private key")
+				continue
+			}
 			t.table(name, required, func(entry table) { read(name, entry) })
 		}
 	})
@@ -147,12 +152,17 @@ func (t table) text(name string, need needed) string {
 	return text
 }
 
+// mayBeKey reports whether a text could be a private key in the wrong place. YAML can
+// turn the line breaks of one into spaces.
+func mayBeKey(text string) bool {
+	return strings.ContainsAny(text, "\r\n") || strings.Contains(text, "-----BEGIN ")
+}
+
 // asText returns the text of a setting that is not a secret, or nothing if it is not
-// valid. Errors can show it, so it must not be a private key. YAML can turn the line
-// breaks of one into spaces.
+// valid. Errors can show it, so it must not be a private key.
 func (r *reader) asText(path string, value any) (string, bool) {
 	text, ok := r.asSecret(path, value)
-	if strings.ContainsAny(text, "\r\n") || strings.Contains(text, "-----BEGIN ") {
+	if mayBeKey(text) {
 		r.fail(path, "must be one line of text, and not a private key")
 		return "", false
 	}

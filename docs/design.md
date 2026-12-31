@@ -110,12 +110,13 @@ reads those. The two formats can therefore not differ in what they accept.
 - Aliases and merges of YAML are errors. TOML has neither, and the parser does
   not notice a setting that one of them repeats.
 - Errors never show a secret setting, the text around a syntax error, a value of
-  the wrong type or a path that cannot be opened. Names, repositories and images
-  can be in an error, as they are in the log.
+  the wrong type or the path of a secret file that cannot be opened. Names,
+  repositories and images can be in an error, as they are in the log.
 - Someone can put a secret in the wrong place. The name of an unknown setting is
-  therefore only shown if it cannot be one. A text setting that is not a secret
-  must not have a line break or the start of a PEM block, and the error does not
-  show its value.
+  therefore only shown if it cannot be one. A name that is up to the operator
+  and a text setting that is not a secret must not have a line break or the
+  start of a PEM block, and the error does not show them. A token in such a
+  place looks like any other name, so an error can show it.
 - If there is a compute config at Krystal, `allowed_sources` needs an IPv4
   prefix, because onejob reaches those machines over IPv4.
 - Each secret is in the config or in a file of its own. If others have access to

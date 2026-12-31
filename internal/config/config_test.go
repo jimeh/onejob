@@ -409,9 +409,9 @@ func TestProblems(t *testing.T) {
 			"compute.london.krystal.token: " + text + "; put it in quotes if it looks like something else",
 		},
 		"a name with special characters": {
-			"      linux: =>       \"a.b\\n\": {}\n      linux:", "[jobs.personal.runner_sets.linux] => " +
-				"[jobs.personal.runner_sets.\"a.b\\n\"]\n[jobs.personal.runner_sets.linux]",
-			`jobs.personal.runner_sets."a.b\n".targets: is missing`,
+			"      linux: =>       \"a.b c\": {}\n      linux:", "[jobs.personal.runner_sets.linux] => " +
+				"[jobs.personal.runner_sets.\"a.b c\"]\n[jobs.personal.runner_sets.linux]",
+			`jobs.personal.runner_sets."a.b c".targets: is missing`,
 		},
 
 		"an alias as a name": {
@@ -498,6 +498,24 @@ func TestPrivateKeyInOtherSetting(t *testing.T) {
 			content := replace(t, minimalYAML, strings.Replace(change, "KEY", key, 1))
 			if _, _, got := load(t, filepath.Join(dir, "onejob.yaml"), content); got != setting+problem {
 				t.Errorf("%s: error = %s\nwant %s", form, got, setting+problem)
+			}
+		}
+	}
+}
+
+func TestPrivateKeyAsName(t *testing.T) {
+	const problem = ": has a name that is not one line of text, or that is a private key"
+	dir := secrets(t)
+	for change, table := range map[string]string{
+		"compute:\n => compute:\n  KEY: {}\n":                 "compute",
+		"small: {package => KEY: {}\n        small: {package": "compute.london.krystal.variants",
+		"jobs:\n => jobs:\n  KEY: {}\n":                       "jobs",
+		"      linux:\n =>       KEY: {}\n      linux:\n":     "jobs.personal.runner_sets",
+	} {
+		for _, key := range []string{`"-----BEGIN PRIVATE KEY----- canary"`, `"canary\ncanary"`, `"canary\rcanary"`} {
+			content := replace(t, minimalYAML, strings.Replace(change, "KEY", key, 1))
+			if _, _, got := load(t, filepath.Join(dir, "onejob.yaml"), content); got != table+problem {
+				t.Errorf("error = %s\nwant %s", got, table+problem)
 			}
 		}
 	}

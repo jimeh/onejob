@@ -35,8 +35,8 @@ type Config struct {
 // valid if there is an error.
 //
 // The error has a line for each problem. It never shows a secret setting, the text
-// around a syntax error, a value of the wrong type or a path that cannot be opened. It
-// can show other values, such as names.
+// around a syntax error, a value of the wrong type or the path of a secret file that
+// cannot be opened. It can show other values, such as names.
 func Load(path string) (Config, []string, error) {
 	data, mode, err := readFile(path)
 	if err != nil {
