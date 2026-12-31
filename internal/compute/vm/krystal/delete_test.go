@@ -109,21 +109,6 @@ func TestDeleteDuringBuild(t *testing.T) {
 		})
 	})
 
-	t.Run("waits for its own build after its name was changed", func(t *testing.T) {
-		synctest.Test(t, func(t *testing.T) {
-			c, d := newCloud(t)
-			first := create(t, d)
-			pass(builtAfter)
-			m := create(t, d)
-			c.vms[1].state = "started"
-			c.vms[1].annotations["onejob-name"] = first.Name
-			deleteAll(t, d, m.ID)
-			if c.vms[1].exists() || c.leaked > 0 {
-				t.Errorf("exists = %v, %d machines left a disk behind", c.vms[1].exists(), c.leaked)
-			}
-		})
-	})
-
 	t.Run("waits for its own build after it had another name at first", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			c, d := newCloud(t)
@@ -190,23 +175,93 @@ func TestDeleteDuringBuild(t *testing.T) {
 	})
 }
 
-// Only a build that has certainly ended does not hold up the deletion.
-func TestDeleteBuildStates(t *testing.T) {
-	for state, ended := range map[string]bool{
-		"draft": false, "pending": false, "building": false, "new_state": false,
-		"complete": true, "failed": true,
+// The name of a machine can be changed to that of another one, whose build has ended.
+func TestDeleteDuringBuildWithOtherNames(t *testing.T) {
+	own, other := newName(), newName()
+	for name, tt := range map[string]struct {
+		late  bool     // the machine appears after Create has given up
+		names []string // what a List sees, one after the other
+		known bool     // the driver can know when the build of the machine ends
+	}{
+		"another name":                    {false, []string{other}, true},
+		"no name, then another name":      {false, []string{"", other}, true},
+		"late with another name":          {true, []string{other}, false},
+		"late with another name at first": {true, []string{other, own}, true},
 	} {
-		t.Run(state, func(t *testing.T) {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				c, d := newCloud(t)
+				req := createRequest()
+				req.Name = other
+				if _, err := d.Create(limit(t, createTimeout), req); err != nil {
+					t.Fatal(err)
+				}
+				pass(builtAfter)
+				c.intercept["create"] = func(_ int, next exchange, _ *http.Request) (*http.Response, error) {
+					resp, err := next()
+					if tt.late {
+						c.vms[1].postpone(15 * time.Minute)
+					}
+					return resp, err
+				}
+				req.Name = own
+				if _, err := d.Create(limit(t, createTimeout), req); (err != nil) != tt.late {
+					t.Fatalf("Create: %v", err)
+				}
+
+				m := c.vms[1]
+				pass(time.Until(m.created))
+				m.state = "started"
+				for _, name := range tt.names {
+					delete(m.annotations, "onejob-name")
+					if name != "" {
+						m.annotations["onejob-name"] = name
+					}
+					if _, err := d.List(limit(t, time.Minute)); err != nil {
+						t.Fatal(err)
+					}
+					pass(time.Second)
+				}
+				deleteAll(t, d, m.id)
+				if m.exists() || c.leaked > 0 {
+					t.Errorf("exists = %v, %d machines left a disk behind", m.exists(), c.leaked)
+				}
+				if got := m.deleted.Sub(m.created); (got < buildTime) != tt.known {
+					t.Errorf("deleted after %v, want less than %v: %v", got, buildTime, tt.known)
+				}
+			})
+		})
+	}
+}
+
+// Only a build that has certainly ended, and that made the machine, does not hold up
+// the deletion.
+func TestDeleteBuildStates(t *testing.T) {
+	const own = `{"id":"vm_1"}`
+	for name, tt := range map[string]struct {
+		state, machine string
+		ended          bool
+	}{
+		"draft":                      {"draft", own, false},
+		"pending":                    {"pending", own, false},
+		"building":                   {"building", own, false},
+		"unknown state":              {"new_state", own, false},
+		"complete":                   {"complete", own, true},
+		"failed":                     {"failed", own, true},
+		"complete without a machine": {"complete", "null", false},
+		"complete with another one":  {"complete", `{"id":"vm_9"}`, false},
+	} {
+		t.Run(name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				c, d := newCloud(t)
 				m := create(t, d)
 				c.vms[0].state = "started"
 				pass(builtAfter) // so that the fake accepts the deletion
-				c.intercept["build"] = always(200,
-					`{"virtual_machine_build":{"id":"build_vm_1","state":"`+state+`"}}`)
+				c.intercept["build"] = always(200, `{"virtual_machine_build":{"id":"build_vm_1",`+
+					`"state":"`+tt.state+`","virtual_machine":`+tt.machine+`}}`)
 				err := d.Delete(limit(t, time.Minute), m.ID)
-				if (err == nil) != ended || (c.count("delete") > 0) != ended {
-					t.Errorf("error = %v after %d deletions, want a deletion: %v", err, c.count("delete"), ended)
+				if (err == nil) != tt.ended || (c.count("delete") > 0) != tt.ended {
+					t.Errorf("error = %v after %d deletions, want a deletion: %v", err, c.count("delete"), tt.ended)
 				}
 			})
 		})
@@ -223,8 +278,7 @@ func TestDeleteKeepsBuild(t *testing.T) {
 				c.intercept["create"] = func(n int, next exchange, _ *http.Request) (*http.Response, error) {
 					resp, err := next()
 					if n == 1 {
-						c.vms[0].requested = c.vms[0].requested.Add(delay)
-						c.vms[0].created = c.vms[0].created.Add(delay)
+						c.vms[0].postpone(delay)
 					}
 					return resp, err
 				}

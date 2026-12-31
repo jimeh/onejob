@@ -60,7 +60,7 @@ func (d *Driver) Delete(ctx context.Context, id string) error {
 // building returns a reason if the machine may still be building. Its disk and an
 // IP address would remain, and nothing shows whose they were.
 func (d *Driver) building(ctx context.Context, m machine) (string, error) {
-	buildID := d.note(m.ID).build
+	buildID := d.buildID(m)
 	switch {
 	case !m.young():
 		return "", nil
@@ -70,10 +70,14 @@ func (d *Driver) building(ctx context.Context, m machine) (string, error) {
 		return "", nil
 	}
 	b, err := d.build(ctx, buildID)
-	if err != nil || b.State == "complete" || b.State == "failed" {
+	if err != nil {
 		return "", err
 	}
-	return "its build has not ended", nil
+	ended := b.State == "complete" || b.State == "failed"
+	if ended && b.VirtualMachine != nil && b.VirtualMachine.ID == m.ID {
+		return "", nil
+	}
+	return "it is not certain that its build has ended", nil
 }
 
 // trash moves the machine to the trash. It is no error if another call was faster,

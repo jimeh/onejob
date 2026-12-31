@@ -27,9 +27,9 @@ const (
 	// buildTime is how long a machine may still be building. After that, it is
 	// what its state says, so that a build that hangs cannot keep it forever.
 	buildTime = 5 * time.Minute
-	// noteLifetime limits how long the driver remembers a machine that it does not
-	// see. It is much longer than buildTime, because a machine can appear long after
-	// it was requested.
+	// noteLifetime limits how long the driver remembers a build, and a machine that
+	// it does not see. It is much longer than buildTime, because a machine can appear
+	// long after it was requested.
 	noteLifetime = time.Hour
 )
 
@@ -68,9 +68,11 @@ type Driver struct {
 	client *katapult.Client
 
 	mu sync.Mutex
-	// notes are by the ID of the machine. That of a requested machine is by its
-	// name, because it has no ID yet.
+	// notes are by the ID of the machine.
 	notes map[string]note
+	// builds are those that this process requested. Each is there by the requested
+	// name, and also by the ID of its machine once that is known.
+	builds map[string]notedBuild
 }
 
 var _ vm.Driver = (*Driver)(nil)
@@ -100,7 +102,10 @@ func newDriver(cfg Config, transport http.RoundTripper) (*Driver, error) {
 	if err != nil {
 		return nil, fmt.Errorf("krystal: %w", err)
 	}
-	return &Driver{cfg: cfg, client: client, notes: make(map[string]note)}, nil
+	return &Driver{
+		cfg: cfg, client: client,
+		notes: make(map[string]note), builds: make(map[string]notedBuild),
+	}, nil
 }
 
 func (c Config) validate() error {
@@ -184,12 +189,11 @@ func (d *Driver) state(m machine, state string, began time.Time) compute.State {
 	return compute.StatePending
 }
 
-// note is what this process knows about a machine that Krystal does not show, or
-// not anymore once the machine is in the trash.
+// note is what the driver saw when it looked at a machine itself. A build does not
+// show whose the machine is now, so it must not change the note.
 type note struct {
-	seen  time.Time // when the machine was last recognized or requested
-	name  string    // empty until the machine was recognized
-	build string    // the ID of its build, if this process requested it
+	seen time.Time // when the machine was last recognized
+	name string    // empty if the machine was not recognized
 	// booted is when the machine was first seen in another state than stopped.
 	booted time.Time
 }
@@ -198,26 +202,43 @@ func (n note) bootedBefore(t time.Time) bool {
 	return !n.booted.IsZero() && n.booted.Before(t)
 }
 
-func (d *Driver) note(key string) note {
+func (d *Driver) note(id string) note {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	return d.notes[key]
+	return d.notes[id]
 }
 
-// noteBuild notes the build of a machine by its ID, or by the requested name while
-// the ID is not known.
-func (d *Driver) noteBuild(key, build string) {
-	d.updateNote(key, func(n *note) { n.build = build })
+type notedBuild struct {
+	id    string
+	noted time.Time
+}
+
+// noteBuild notes a build by the requested name or by the ID of its machine.
+func (d *Driver) noteBuild(key, id string) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	now := time.Now()
+	maps.DeleteFunc(d.builds, func(_ string, old notedBuild) bool {
+		return now.Sub(old.noted) > noteLifetime
+	})
+	d.builds[key] = notedBuild{id, now}
+}
+
+// buildID returns the ID of the build that is noted for a machine, or an empty
+// string. If it is only noted by the name, it can be the build of another machine,
+// because the name can be changed.
+func (d *Driver) buildID(m machine) string {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if b, ok := d.builds[m.ID]; ok {
+		return b.id
+	}
+	return d.builds[m.Name].id
 }
 
 // noteSeen notes a machine that belongs to the compute config.
 func (d *Driver) noteSeen(id, name string) {
-	d.updateNote(id, func(n *note) {
-		n.name = name
-		if n.build == "" { // The name can be changed to that of another machine.
-			n.build = d.notes[name].build
-		}
-	})
+	d.updateNote(id, func(n *note) { n.name = name })
 }
 
 func (d *Driver) noteBooted(id string) {
@@ -237,20 +258,19 @@ func (d *Driver) disown(id string) {
 }
 
 // forget drops the machines that were recognized before, but not since that time.
-// They are gone, or belong to someone else now. A requested machine that has not
-// appeared yet stays.
+// They are gone, or belong to someone else now.
 func (d *Driver) forget(since time.Time) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	maps.DeleteFunc(d.notes, func(_ string, n note) bool {
-		return n.name != "" && n.seen.Before(since)
+		return n.seen.Before(since)
 	})
 }
 
-func (d *Driver) updateNote(key string, update func(*note)) {
+func (d *Driver) updateNote(id string, update func(*note)) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	n, ok := d.notes[key]
+	n, ok := d.notes[id]
 	n.seen = time.Now()
 	if !ok {
 		maps.DeleteFunc(d.notes, func(_ string, old note) bool {
@@ -258,5 +278,5 @@ func (d *Driver) updateNote(key string, update func(*note)) {
 		})
 	}
 	update(&n)
-	d.notes[key] = n
+	d.notes[id] = n
 }

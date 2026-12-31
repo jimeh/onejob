@@ -846,18 +846,24 @@ An answer can be older than what another call saw meanwhile, so only what was
 seen before the request counts. A state that the API does not document is
 pending, but does not prove that the machine has booted.
 
-What the provider knows about a machine is only in memory: its name, its build
-if this process requested it, and whether it was seen in another state than
-`stopped`. The last two only matter while the machine is less than 5 minutes
-old. The name matters until the machine is gone, because the trash does not show
-it. A successful `List` therefore forgets each machine that it does not return,
-because that machine is gone or no longer belongs to the compute config. It only
-keeps those that another call has recognized since that `List` began. If someone
-takes a machine over and moves it to the trash before the provider has noticed
-the change, or while a request about it is on its way, the provider can still
-count it as its own. A machine that was requested but has not appeared yet is
-kept for at least an hour, and so are all others while no `List` succeeds. After
-a restart, only the state and the age count.
+What the provider knows about a machine is only in memory: its name, and whether
+it was seen in another state than `stopped`. The state only matters while the
+machine is less than 5 minutes old. The name matters until the machine is gone,
+because the trash does not show it. A build does not prove that its machine
+still belongs to the compute config, because someone can have taken it over.
+
+A successful `List` forgets each machine that it does not return, because that
+machine is gone or no longer belongs to the compute config. It only keeps those
+that another call has recognized since that `List` began. If someone takes a
+machine over and moves it to the trash before the provider has noticed the
+change, or while a request about it is on its way, the provider can still count
+it as its own. While no `List` succeeds, each machine is remembered for at least
+an hour after it was last seen.
+
+The provider remembers the builds that this process requested apart from that,
+each for at least an hour. It finds them by the requested name, and by the ID of
+the machine once `Create` has read it from the build. They stay if the provider
+forgets the machine. After a restart, only the state and the age count.
 
 ### Listing machines
 
@@ -924,11 +930,14 @@ Deleting a machine that is still being built leaves its disk and an IP address
 behind, which may cost money and do not show whose they were. `Delete` therefore
 first waits until the provider no longer reports the machine as pending, and
 until its build has ended if the provider knows the build. Only the states
-`complete` and `failed` mean that a build has ended. `Delete` does not wait for
-a machine that is more than 5 minutes old, so that a build that hangs cannot
-keep the machine forever. If the time for the call runs out first, `Delete`
-returns an error, and the pool tries again. This is common for a machine that
-has just been created, because it boots for longer than that.
+`complete` and `failed` mean that a build has ended. The build must also show
+that it made this machine. The provider may only know a build by the name of the
+machine, and someone can change that to the name of another machine. If the
+build shows another machine or none, `Delete` waits as if the build had not
+ended. It does not wait for a machine that is more than 5 minutes old, so that a
+build that hangs cannot keep the machine forever. If the time for the call runs
+out first, `Delete` returns an error, and the pool tries again. This is common
+for a machine that has just been created, because it boots for longer than that.
 
 The API accepts a purge while the machine is still stopping, but the task then
 fails and the machine stays in the trash. This took up to 51 seconds in tests.

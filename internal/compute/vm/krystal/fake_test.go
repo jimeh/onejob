@@ -74,6 +74,11 @@ type fakeVM struct {
 	gone                time.Time // when its purge ends
 }
 
+// postpone makes a machine that was just requested appear that much later.
+func (v *fakeVM) postpone(delay time.Duration) {
+	v.requested, v.created = v.requested.Add(delay), v.created.Add(delay)
+}
+
 func (v *fakeVM) powerState() string {
 	age := time.Since(v.requested)
 	switch {

@@ -396,6 +396,55 @@ func TestMachineTakenOverDuringList(t *testing.T) {
 	}
 }
 
+// A build shows which machine it made, but not whose it is now.
+func TestMachineTakenOverDuringCreate(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		c, d := newCloud(t)
+		c.intercept["build"] = always(200, `{"virtual_machine_build":{"id":"build_vm_1","state":"building"}}`)
+		created := make(chan struct{})
+		go func() {
+			defer close(created)
+			if _, err := d.Create(limit(t, createTimeout), createRequest()); err == nil {
+				t.Error("Create returned a machine of someone else")
+			}
+		}()
+		pass(existsAfter + time.Second)
+		m := c.vms[0]
+		wantList(t, d, map[string]compute.State{m.hostname: compute.StatePending})
+
+		pass(time.Second)
+		clear(m.annotations)
+		m.group, m.hostname, m.foreign = "vmg_other", "renamed", true
+		release := make(chan struct{})
+		c.intercept["trash"] = func(_ int, next exchange, _ *http.Request) (*http.Response, error) {
+			<-release
+			return next()
+		}
+		listed := make(chan struct{})
+		go func() {
+			defer close(listed)
+			wantList(t, d, nil)
+		}()
+		synctest.Wait()
+		// Create reads the build until it shows the machine, and only then the list.
+		delete(c.intercept, "build")
+		lists := c.count("list")
+		pass(pollInterval)
+		if c.count("list") == lists {
+			t.Error("Create has not learned the ID of the machine")
+		}
+		delete(c.intercept, "trash")
+		close(release)
+		<-listed
+
+		m.deleted = time.Now()
+		for _, found := range wantList(t, d, nil) {
+			deleteAll(t, d, found.ID) // like the pool
+		}
+		<-created
+	})
+}
+
 // A List that fails does not prove anything about the machines that it did not see.
 func TestFailedListForgetsNothing(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
