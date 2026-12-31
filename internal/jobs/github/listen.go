@@ -35,8 +35,12 @@ const (
 	keepDemand = 5 * time.Minute
 )
 
-// Run implements jobs.Provider.
+// Run implements jobs.Provider. It works only once, because the workers of a second
+// call could take back the demand that those of the first one reported.
 func (p *Provider) Run(ctx context.Context, pool jobs.Pool) error {
+	if p.started.Swap(true) {
+		return errors.New("github: Run was called before")
+	}
 	var workers sync.WaitGroup
 	for _, q := range p.queues {
 		workers.Go(func() { (&worker{queue: q, pool: pool}).run(ctx) })

@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"regexp"
 	"strings"
+	"sync/atomic"
 	"time"
 	"unicode"
 
@@ -63,6 +64,8 @@ type Provider struct {
 	// Neither map changes after New.
 	queues map[jobs.Queue]*queue
 	images map[string]string // by runner set
+	// started is true once Run was called.
+	started atomic.Bool
 }
 
 // queue is a runner set in one repository.

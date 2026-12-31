@@ -1,6 +1,7 @@
 package github
 
 import (
+	"context"
 	"net/http"
 	"slices"
 	"strings"
@@ -93,6 +94,24 @@ func TestTokenRequestHangs(t *testing.T) {
 	if !t.Failed() && demands != 1 {
 		t.Errorf("events = %q, want the demand of one queue", f.events)
 	}
+}
+
+func TestSecondRun(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := newFake(t)
+		p := f.provider(f.config())
+		defer f.run(p)()
+		synctest.Wait()
+		before := len(f.events)
+		ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+		defer cancel()
+		if err := p.Run(ctx, f); err == nil || !strings.Contains(err.Error(), "called before") {
+			t.Errorf("error = %v, want one about the first call", err)
+		}
+		if got := f.events[before:]; len(got) != 0 {
+			t.Errorf("the second call did something: %q", got)
+		}
+	})
 }
 
 func TestDemandAndCapacity(t *testing.T) {

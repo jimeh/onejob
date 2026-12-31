@@ -429,6 +429,7 @@ func TestDeadConnection(t *testing.T) {
 		defer client.CloseIdleConnections()
 		client.Timeout = 20 * time.Second
 		transport := transportOf(t, client)
+		transport.Proxy = nil // The environment can have one.
 		transport.TLSClientConfig.InsecureSkipVerify = true
 		var last *lossyConn
 		transport.DialContext = func(ctx context.Context, network, address string) (net.Conn, error) {
