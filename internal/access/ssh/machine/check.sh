@@ -1,7 +1,8 @@
 # shellcheck shell=bash
 # Arguments: token. Prints what is known about the machine as one word on a line,
 # and the queue or the exit status after it. A NUL byte, which no queue contains,
-# proves that nothing of the queue is missing.
+# proves that nothing of the queue is missing. The end of the output of the setup
+# follows the exit status, on the next line.
 token=$1
 
 lock
@@ -18,7 +19,8 @@ if [[ ! -e setup ]]; then
 fi
 status=$(<setup)
 if [[ $status != 0 ]]; then
-  printf 'failed\n%s' "$status"
+  printf 'failed\n%s\n' "$status"
+  tail -c 4096 setup.log 2>/dev/null || true
   exit
 fi
 

@@ -1,9 +1,9 @@
 # Design
 
-This describes the intended design. The pool, the provider interfaces, access
-over SSH and the layer for virtual machines exist, but no jobs provider and no
-driver for a compute service does yet. The interfaces may change once the first
-ones use them.
+This describes the intended design. The pool, the provider interfaces, the jobs
+provider for GitHub Actions, access over SSH and the layer for virtual machines
+exist. There is no driver for a compute service and no daemon yet. The
+interfaces may change once these use them.
 
 ## Overview
 
@@ -442,7 +442,11 @@ not need it for machines that exist.
   machine that boots there is replaced each time and then used again. Another
   runner set can lose an idle machine each time.
 - A runner that ends at once without a job looks like one that worked. Its
-  target does not count as failed, and the next one is not tried.
+  target does not count as failed, and the next one is not tried. The job still
+  waits, so the pool creates and deletes one machine after another. The setup
+  script for GitHub therefore checks the image of the runner, as
+  [described below](#setup-of-a-machine). It cannot notice everything, such as a
+  version of the runner that GitHub does not accept anymore.
 
 ## Access over SSH
 
@@ -470,8 +474,12 @@ status. The machine is not ready before that status is 0. If the script fails,
 the check returns an error with the status, which the pool logs. The machine
 powers off 30 seconds later, and its target rests as after a failed build. It
 also powers off if the status cannot be recorded, such as when the script filled
-the disk. The output of the script stays on the machine, in
-`/var/lib/onejob/setup.log`.
+the disk. The output of the script goes to `/var/lib/onejob/setup.log` on the
+machine. That file is gone with the machine, so the error also has the last
+lines of it. After a restart, onejob can find a machine whose job forged a
+failed setup. The error therefore has at most 10 lines and 1000 bytes of the
+output, without control characters and on one line. No other error has text from
+a machine.
 
 **Firewall.** From outside, a machine only accepts connections to its SSH port,
 and only from configured addresses. There is no default for them. A family
@@ -539,29 +547,92 @@ client of GitHub. It long-polls, so onejob needs no webhooks or public endpoint.
 - A runner set is a scale set with its name in each repository. Workflows use
   that name in `runs-on`. A queue is therefore one repository and one scale set
   in it.
-- One GitHub App covers all repositories. Installing it on a repository enables
-  onejob for it. The App needs read and write access to the administration of
-  the repository. GitHub adds read access to its metadata.
+- One GitHub App covers all repositories. The App needs read and write access to
+  the administration of a repository. GitHub adds read access to its metadata.
+- A provider has one installation of the App, which covers the repositories of
+  one account. Another account needs another jobs provider.
+- The repositories are part of the configuration. Installing the App on another
+  repository does not enable onejob for it.
+- The name of a queue is the name of its repository in lower case. If only the
+  spelling in the configuration changes, onejob still recognizes the queues of
+  machines that it finds after a restart.
 - Demand is `TotalAssignedJobs` from the statistics of the scale set. Counting
   individual job messages is unreliable, because GitHub truncates them.
-- Scale sets are kept when onejob stops, unlike in the example of GitHub.
-- The setup script installs Docker if it is missing and pulls
-  `ghcr.io/krystal/actions-runner`. The runner is a container of that image,
-  which the script of the runner starts through the Docker of the machine. Only
-  the two scripts know about Docker and the image. The setup script skips what
-  is already installed, but always pulls the image and copies its files, because
-  GitHub gives no jobs to a runner that was not updated
-  [within 63 days of a new version](https://docs.github.com/en/actions/reference/runners/self-hosted-runners).
-- An upgrade of Docker on the machine could end the container in the middle of a
-  job, so the setup script should turn off automatic upgrades.
 - A runner has the name of its machine. To retire it, the provider looks it up
   by that name and asks GitHub to remove it. This also works after a restart.
 - A runner that was registered but never started is replaced when its machine
   gets another one from the same queue. GitHub refuses to register a name twice,
-  so the provider removes the old runner first.
-- GitHub allows one session per scale set. If onejob is killed, GitHub refuses a
-  new session until the old one expires. That took less than a minute in a test.
-  The provider keeps trying.
+  so the provider removes the old runner first. If GitHub says that the old
+  runner has a job, the provider returns an error instead.
+
+### Scale sets
+
+The provider creates a scale set if the repository has none with the name of the
+runner set, in the default group of runners. It uses an existing one as it is.
+The scale sets that it creates turn off updates of the runner, because the image
+decides its version.
+
+The provider does not remember the IDs of scale sets, but looks them up by name.
+If someone deletes a scale set, the next session creates it again. Preparing a
+runner never creates one.
+
+Scale sets are never deleted, unlike in the example of GitHub. Jobs that wait
+while onejob is stopped are still there when it starts again. The scale sets of
+a repository or a runner set that was removed from the configuration stay too.
+Jobs for them wait for a runner that does not come, until someone deletes the
+scale sets at GitHub.
+
+### Sessions
+
+Each queue has its own session with GitHub, and nothing that happens to one
+affects the others. It also has its own client of the library, because all calls
+of a client wait while one of them gets a new token. After any error, the
+provider closes the session, waits and opens a new one. The wait begins at 1
+second and doubles up to 1 minute. It starts at 1 second again after a poll that
+found nothing, or whose message was handled and acknowledged. If GitHub limits
+the rate of requests, the provider waits for as long as GitHub asks, but at most
+1 hour.
+
+GitHub allows one session per scale set. If onejob is killed, GitHub refuses a
+new session until the old one expires. That took less than a minute in a test.
+The provider tries again every 10 seconds. A second onejob with the same
+configuration never gets a session while the first one runs, and logs a warning
+each time.
+
+While GitHub cannot be reached, the demand of the queue stays as it was, because
+the pool deletes booting machines as soon as the demand falls. After 5 minutes
+without a new session or a successful poll, the provider reports a demand of 0
+once, if it reported one before. Otherwise a repository on which the App is not
+installed anymore would hold machines forever. This happens between two
+attempts, so it can take a few minutes longer. Runners with a job are not
+affected, because GitHub refuses to remove them, or cannot be asked. The next
+session reports the demand again.
+
+### Calls and errors
+
+The library repeats a request up to 4 times if it could not be sent, or if
+GitHub answers with a server error or a rate limit. This includes requests that
+change something, so an answer can be about an earlier attempt whose own answer
+was lost:
+
+- The name of a runner can be taken by the runner that the first attempt
+  registered. It is replaced like any other that never started.
+- A runner can be gone because the first attempt removed it. It counts as
+  removed.
+
+The library can also wait for a token that another call of the queue requests,
+without noticing that its own call was canceled. The provider then returns
+without it.
+
+If nothing arrives on an HTTP/2 connection for 30 seconds, the provider sends a
+ping, and closes the connection if there is no answer within 15 seconds.
+Otherwise a connection that died silently would get every new request of the
+queue, and fail it, for many minutes.
+
+Errors of the library can contain credentials: the URL of the message queue, or
+parts of an answer that could not be decoded. The provider replaces every error
+by one of its own. It says what failed and has the HTTP status, the network
+error or the time that a rate limit lasts, but no URL and no text from GitHub.
 
 ### Capacity and waiting jobs
 
@@ -588,11 +659,62 @@ hidden again.
 GitHub refuses to remove a runner from the moment it gives it a job. If GitHub
 removes it, the runner never gets one, although its process keeps running until
 the machine is deleted. A removed runner that starts later exits at once. Both
-answers are definite. All other answers, such as a timeout, are errors.
+answers are definite, because GitHub names the reason in them. All other answers
+are errors, such as a timeout, a rate limit, or a status 404 or 409 that does
+not name the runner or its job.
 
 A runner that finished its job no longer exists, and counts as removed. The name
 is looked up in the whole repository. If the runner that is found belongs to
-another scale set, the provider leaves it alone and returns an error.
+another scale set, the provider leaves it alone and returns an error. It does
+the same if the scale set of the queue does not exist.
+
+### Setup of a machine
+
+The runner is a container, which the script of the runner starts through the
+Docker of the machine. Only the setup script and the script of the runner know
+about Docker and the image. The setup script does the following, and fails if
+one of these steps does:
+
+1. It turns off the daily upgrades of packages. An upgrade of Docker could end
+   the container in the middle of a job. If an upgrade runs already, the script
+   waits for its end, because stopping its unit would not stop the upgrade.
+2. It installs Docker from the packages of Ubuntu if there is no `docker`
+   command.
+3. It pulls the image. It does this even if the machine has one, because GitHub
+   gives no jobs to a runner that was not updated
+   [within 63 days of a new version](https://docs.github.com/en/actions/reference/runners/self-hosted-runners).
+4. It copies the files of the runner from the image to the machine, with their
+   owners.
+5. It starts the runner like for a job, in the same kind of container, but only
+   asks for its version. The output must have a line that is only a version.
+
+The last step is there because of a runner that cannot start. Its script would
+end like one that had a job, and the pool would create machine after machine.
+Now the setup fails, the error has the reason, and the target rests. The exit
+status is not enough, because `run.sh` hides most failures. This finds a missing
+file or library, an image for another architecture, a user that the runner
+refuses, and an entrypoint that does not run its command. It does not find a
+runner whose version GitHub refuses, because that one starts and then ends
+without a job. To notice it, a machine would have to report how its runner
+ended, and the interfaces have nothing for that yet.
+
+The script never restarts the machine or a service, and does not change the
+firewall.
+
+Each runner set can name its image. The default is
+`ghcr.io/krystal/actions-runner`. An image needs:
+
+- the runner in `/home/runner`, with a `run.sh` that prints the version of the
+  runner on a line of its own if it gets `--version`,
+- a default user other than root, because the runner refuses to start as root,
+- Bash,
+- no entrypoint, or one that runs the command that it gets,
+- a Docker client, if jobs use Docker, and
+- the tool cache in `/opt/hostedtoolcache`, if it has one.
+
+The script of the runner contains its credentials. It passes them to the
+container in an environment variable, so that they are not in the arguments of
+any process.
 
 ### Runner in a container
 
@@ -604,7 +726,8 @@ Containers that a job starts are therefore next to the runner and not inside it:
   the machine, so a job could otherwise not mount its workspace or a temporary
   directory.
 - The setup script copies `/home/runner` and `/opt/hostedtoolcache` from the
-  image to the machine. Container jobs mount some of these files.
+  image to the machine, because the directories of the machine hide those of the
+  image. Container jobs also mount some of these files.
 - The container uses the network of the machine, so that a job reaches the
   published ports of its containers on `localhost`.
 - The container gets the group that owns the Docker socket on the machine.

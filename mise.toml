@@ -36,7 +36,7 @@ run = "golangci-lint run"
 
 [tasks."lint:shell"]
 description = "Lint the Bash programs that run on the machines"
-run = "shellcheck internal/access/ssh/machine/*.sh"
+run = "shellcheck internal/access/ssh/machine/*.sh internal/jobs/github/machine/*.sh"
 
 [tasks."lint:workflows"]
 description = "Check GitHub Actions workflows: syntax, security, pinned versions"

@@ -1,0 +1,134 @@
+package github
+
+import (
+	"context"
+	"errors"
+	"net/http"
+	"net/url"
+	"regexp"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/actions/scaleset"
+)
+
+// These are the answers of GitHub that need something else than another attempt.
+// The first three are certain: GitHub names the reason. All other errors with
+// the same status, such as a 404 of a proxy, are not among them.
+var (
+	errRunnerExists   = errors.New("a runner of this name exists")
+	errRunnerNotFound = errors.New("the runner does not exist")
+	errRunnerHasJob   = errors.New("the runner has a job")
+	errConflict       = errors.New("conflict")
+	errRateLimit      = errors.New("rate limit")
+)
+
+// callError replaces the errors of the library. Those can contain credentials:
+// the URL of the message queue, and what is left of an answer that could not be
+// decoded.
+type callError struct {
+	text string
+	// kind is one of the errors above, the error of the context, or nil.
+	kind error
+	// wait is how long GitHub wants to get no requests after errRateLimit. It is
+	// 0 if GitHub did not say.
+	wait time.Duration
+}
+
+func (e *callError) Error() string { return e.text }
+func (e *callError) Unwrap() error { return e.kind }
+
+// call calls the library. A timeout of 0 leaves only the limit of ctx. The text
+// says what fails in an error, and must not contain anything else.
+//
+// The library can wait for a token that another call requests, without looking at
+// ctx. The call then goes on without its caller, but it cannot send anything.
+func call[T any](
+	ctx context.Context,
+	timeout time.Duration,
+	what string,
+	f func(context.Context) (T, error),
+) (T, error) {
+	if timeout > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, timeout)
+		defer cancel()
+	}
+	type result struct {
+		value T
+		err   error
+	}
+	done := make(chan result, 1)
+	go func() {
+		value, err := f(ctx)
+		done <- result{value, err}
+	}()
+
+	var r result
+	select {
+	case r = <-done:
+	case <-ctx.Done():
+		r.err = ctx.Err()
+	}
+	if r.err != nil {
+		var none T
+		return none, newCallError(ctx, what, r.err)
+	}
+	return r.value, nil
+}
+
+var statusPattern = regexp.MustCompile(`status="([0-9]{3})`)
+
+func newCallError(ctx context.Context, what string, err error) error {
+	wait, kind := classify(ctx, err)
+	var status int
+	if match := statusPattern.FindStringSubmatch(err.Error()); match != nil {
+		status, _ = strconv.Atoi(match[1])
+	}
+	network, isNetwork := errors.AsType[*url.Error](err)
+
+	reason := "unexpected answer"
+	switch {
+	case errors.Is(kind, context.Canceled), errors.Is(kind, context.DeadlineExceeded):
+		reason = kind.Error()
+	case errors.Is(kind, errRateLimit):
+		reason = kind.Error()
+		if wait > 0 {
+			reason += ", try again after " + wait.String()
+		}
+	case status >= 300:
+		reason = "HTTP " + strconv.Itoa(status)
+		switch status {
+		case http.StatusUnauthorized, http.StatusForbidden, http.StatusNotFound:
+			reason += ", check that the GitHub App is installed on the repository and may administrate it"
+		}
+	case isNetwork:
+		// Go puts what it got from the other side, or from a URL, in quotation marks.
+		reason, _, _ = strings.Cut(network.Err.Error(), `"`)
+		reason = strings.TrimSpace(reason)
+	}
+	return &callError{text: "github: cannot " + what + ": " + reason, kind: kind, wait: wait}
+}
+
+// classify returns the kind of a callError and its wait. The first two come first,
+// because an answer that was limited or cut off does not prove anything about a
+// runner, whatever else it says.
+func classify(ctx context.Context, err error) (wait time.Duration, kind error) {
+	limit, limited := errors.AsType[*scaleset.RateLimitError](err)
+	switch {
+	case ctx.Err() != nil:
+		return 0, ctx.Err()
+	case limited:
+		return limit.RetryAfter, errRateLimit
+	case errors.Is(err, scaleset.RunnerExistsError):
+		return 0, errRunnerExists
+	case errors.Is(err, scaleset.RunnerNotFoundError):
+		return 0, errRunnerNotFound
+	case errors.Is(err, scaleset.JobStillRunningError):
+		return 0, errRunnerHasJob
+	case errors.Is(err, scaleset.ConflictError):
+		return 0, errConflict
+	}
+	return 0, nil
+}
