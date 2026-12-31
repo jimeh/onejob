@@ -709,7 +709,9 @@ These are accepted:
   such a name again while jobs run.
 - Turning `Discover` on or off changes the names of the queues. The provider
   returns an error for runners from before, so their machines stay until they
-  power off or reach the maximum lifetime.
+  power off or reach the maximum lifetime, and count towards `max`. The pool
+  also creates one machine too many for each job that runs. Change it while no
+  machines are left.
 - After a rename, the demand of the new queue includes the jobs that run, but
   their machines count for the old one. The pool creates one machine too many
   for each of these jobs, until they end. A restart does not change that.
@@ -834,9 +836,11 @@ the same if the scale set of the queue does not exist.
 
 The pool asks about each machine every 10 seconds until it gets an answer. If
 GitHub [refuses](#sessions) a request, the provider returns an error without a
-request for the next minute, for all runners of the queue. Then a single call
-tries again. GitHub answers with the status 422 if the provider requests a token
-for a repository that is gone. This is an assumption.
+request for the next minute, for all runners of the queue. If GitHub limits the
+rate of requests, it does so for as long as GitHub asks, but at most 1 hour.
+Then a single call at a time tries again, once a minute, until GitHub answers.
+GitHub answers with the status 422 if the provider requests a token for a
+repository that is gone. This is an assumption.
 
 ### Setup of a machine
 

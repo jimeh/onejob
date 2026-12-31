@@ -42,6 +42,20 @@ type callError struct {
 func (e *callError) Error() string { return e.text }
 func (e *callError) Unwrap() error { return e.kind }
 
+// pause returns how long GitHub should get no more requests of the same kind, or 0
+// if the error does not tell.
+func (e *callError) pause() time.Duration {
+	switch {
+	case errors.Is(e, errRateLimit) && e.wait > 0:
+		return min(e.wait, maxDelay)
+	case errors.Is(e, errRateLimit):
+		return rateLimitDelay
+	case e.refused:
+		return refusedDelay
+	}
+	return 0
+}
+
 // statusError is the status of an answer to a request that does not go through
 // the library. Such a request is not about one repository.
 type statusError int

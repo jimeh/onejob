@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
@@ -391,40 +392,123 @@ func TestRemoveRunner(t *testing.T) {
 // All queues share the requests that GitHub allows, and the pool asks about each
 // machine every 10 seconds.
 func TestRemoveRunnerRefused(t *testing.T) {
+	refused := func() *http.Response { return response(http.StatusForbidden, "") }
+	failed := func() *http.Response { return response(http.StatusBadRequest, "") }
+	limited := func(headers ...string) func() *http.Response {
+		return func() *http.Response { return response(http.StatusForbidden, "", headers...) }
+	}
 	for name, tt := range map[string]struct {
-		status int // for the first 70 seconds
-		want   []string
+		answers []func() *http.Response // to the first requests
+		foreign bool                    // The first runner belongs to another scale set.
+		alone   []string                // requests before GitHub answers
+		// after is when it does. Then there is a request for each machine.
+		after time.Duration
 	}{
-		"refused": {http.StatusForbidden, []string{"0s", "1m0s", "2m0s", "2m10s"}},
-		"other error": {
-			http.StatusBadRequest,
-			[]string{"0s", "10s", "20s", "30s", "40s", "50s", "1m0s", "1m10s", "1m20s", "1m30s", "1m40s", "1m50s", "2m0s", "2m10s"},
+		"other error":         {answers: []func() *http.Response{failed}},
+		"refused":             {[]func() *http.Response{refused, refused}, false, []string{"0s", "1m0s"}, 2 * time.Minute},
+		"refused, then error": {[]func() *http.Response{refused, failed}, false, []string{"0s", "1m0s"}, 2 * time.Minute},
+		"refused, then limited": {
+			[]func() *http.Response{refused, limited("Retry-After", "65")},
+			false,
+			[]string{"0s", "1m0s"},
+			130 * time.Second,
+		},
+		"limited without a time": {
+			[]func() *http.Response{limited("X-RateLimit-Remaining", "0")},
+			false,
+			[]string{"0s"},
+			time.Minute,
+		},
+		// The first machine must not use up the only attempt every time.
+		"refused, then foreign": {[]func() *http.Response{refused}, true, []string{"0s"}, time.Minute},
+	} {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				f := newFake(t)
+				f.addScaleSet("small")
+				if tt.foreign {
+					f.addRunner("onejob-1", 999, false)
+				}
+				answers := tt.answers
+				f.answer = func(request string, _ *http.Request) (*http.Response, error) {
+					if request != "get runner" || len(answers) == 0 {
+						return nil, nil
+					}
+					answer := answers[0]
+					answers = answers[1:]
+					return answer(), nil
+				}
+				p := f.provider(f.config())
+				var want []string
+				for _, at := range tt.alone {
+					want = append(want, at+" get runner")
+				}
+				const step = 10 * time.Second
+				for at := time.Duration(0); at < 150*time.Second; at += step {
+					for _, name := range []string{"onejob-1", "onejob-2"} {
+						if at >= tt.after {
+							want = append(want, at.String()+" get runner")
+						}
+						before := len(f.events)
+						removed, err := p.RemoveRunner(t.Context(), testQueue, name)
+						if silent := len(f.events) == before; removed != (err == nil) || silent && err == nil {
+							t.Errorf("after %s: RemoveRunner = %t, %v", at, removed, err)
+						}
+					}
+					time.Sleep(step)
+				}
+				f.wantEvents([]string{"get runner"}, want...)
+			})
+		})
+	}
+}
+
+// Calls for several machines overlap, and the last one to end can know less.
+func TestLateErrorAfterRefusal(t *testing.T) {
+	for name, tt := range map[string]struct {
+		first, late *http.Response
+		pause       time.Duration
+	}{
+		"other error": {response(http.StatusForbidden, ""), response(http.StatusBadRequest, ""), time.Minute},
+		"refused": {
+			response(http.StatusForbidden, "", "Retry-After", "600"), response(http.StatusForbidden, ""),
+			10 * time.Minute,
 		},
 	} {
 		t.Run(name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				f := newFake(t)
 				f.addScaleSet("small")
-				f.answer = func(request string, _ *http.Request) (*http.Response, error) {
-					if request == "get runner" && time.Since(f.began) < 70*time.Second {
-						return response(tt.status, ""), nil
+				f.answer = func(request string, r *http.Request) (*http.Response, error) {
+					switch {
+					case request != "get runner" || time.Since(f.began) > 2*time.Second:
+						return nil, nil
+					case strings.Contains(r.URL.RawQuery, "late"):
+						time.Sleep(2 * time.Second)
+						return tt.late, nil
 					}
-					return nil, nil
+					return tt.first, nil
 				}
 				p := f.provider(f.config())
-				var want []string
-				for _, at := range tt.want {
-					want = append(want, at+" get runner")
-				}
-				for range 14 {
-					before := len(f.events)
-					removed, err := p.RemoveRunner(t.Context(), testQueue, "onejob-1")
-					if silent := len(f.events) == before; removed != (err == nil) || silent && err == nil {
-						t.Errorf("after %s: RemoveRunner = %t, %v", time.Since(f.began), removed, err)
+				var late sync.WaitGroup
+				late.Go(func() {
+					if _, err := p.RemoveRunner(t.Context(), testQueue, "late"); err == nil {
+						t.Error("there is no error for the late call")
 					}
-					time.Sleep(10 * time.Second)
+				})
+				synctest.Wait()
+				if _, err := p.RemoveRunner(t.Context(), testQueue, "onejob-1"); err == nil {
+					t.Error("there is no error for the first answer")
 				}
-				f.wantEvents([]string{"get runner"}, want...)
+				late.Wait()
+				time.Sleep(tt.pause - time.Since(f.began) - time.Second)
+				f.silent(func() {
+					if _, err := p.RemoveRunner(t.Context(), testQueue, "onejob-1"); err == nil {
+						t.Error("there is no error during the pause")
+					}
+				})
+				time.Sleep(time.Second)
+				f.wantRemove(p, testQueue.Name, "onejob-1", true, "")
 			})
 		})
 	}

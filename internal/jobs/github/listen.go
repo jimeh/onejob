@@ -290,11 +290,7 @@ func (b *backoff) next(err error) time.Duration {
 	delay := min(max(minBackoff, 2*time.Duration(*b)), limit)
 	*b = backoff(delay)
 	if ok && errors.Is(e, errRateLimit) {
-		wait := e.wait
-		if wait == 0 {
-			wait = rateLimitDelay
-		}
-		return min(max(wait, delay), maxDelay)
+		return max(e.pause(), delay)
 	}
 	return delay
 }

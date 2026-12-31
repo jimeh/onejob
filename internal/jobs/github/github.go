@@ -109,8 +109,9 @@ type queue struct {
 	// token, all others wait for it.
 	client *scaleset.Client
 	log    *slog.Logger
-	// retryAt is when RemoveRunner may ask again after GitHub refused to answer. It
-	// is zero if GitHub did not. The lock of the provider guards it.
+	// retryAt is when RemoveRunner may ask again after GitHub refused to answer or
+	// limited the rate. It is zero if GitHub did not. The lock of the provider guards
+	// it.
 	retryAt time.Time
 }
 
@@ -307,23 +308,28 @@ func (p *Provider) RemoveRunner(ctx context.Context, id jobs.Queue, name string)
 		return false, err
 	}
 	if !p.mayAsk(q) {
-		return false, errors.New("github: cannot look up the runner: GitHub refused it less than a minute ago")
+		return false, errors.New("github: cannot look up the runner: GitHub refused or limited earlier requests")
 	}
 	removed, err := q.remove(ctx, name)
 
-	refused, ok := errors.AsType[*callError](err)
+	failed, ok := errors.AsType[*callError](err)
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	q.retryAt = time.Time{}
-	if ok && refused.refused {
-		q.retryAt = time.Now().Add(refusedDelay)
+	if !ok {
+		q.retryAt = time.Time{}
+	} else if pause := failed.pause(); pause > 0 {
+		// Another call can have found out about a longer one.
+		if at := time.Now().Add(pause); at.After(q.retryAt) {
+			q.retryAt = at
+		}
 	}
 	return removed, err
 }
 
 // mayAsk reports whether RemoveRunner can send requests for a queue. After GitHub
-// refused one, only a single call at a time finds out whether it still does. The
-// pool asks every 10 seconds about each machine, and all queues share the requests.
+// refused one or limited the rate, only a single call at a time finds out whether it
+// still does. The pool asks every 10 seconds about each machine, and all queues share
+// the requests.
 func (p *Provider) mayAsk(q *queue) bool {
 	p.mu.Lock()
 	defer p.mu.Unlock()
