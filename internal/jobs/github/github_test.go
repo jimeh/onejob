@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
@@ -26,6 +27,14 @@ func TestNew(t *testing.T) {
 		t.Errorf("valid configuration: %v", err)
 	}
 
+	cfg := f.config()
+	cfg.Repositories = nil
+	cfg.Discover = true
+	cfg.DiscoverInterval = 10 * time.Second
+	if _, err := New(cfg); err != nil {
+		t.Errorf("discover: %v", err)
+	}
+
 	for name, tt := range map[string]struct {
 		change func(*Config)
 		want   string
@@ -37,6 +46,9 @@ func TestNew(t *testing.T) {
 		"no PEM":             {func(c *Config) { c.PrivateKey = canary }, "private key"},
 		"broken key":         {func(c *Config) { c.PrivateKey = strings.Replace(testKey(), "\nMII", "\n"+canary, 1) }, "private key"},
 		"no repository":      {func(c *Config) { c.Repositories = nil }, "no repository"},
+		"only public":        {func(c *Config) { c.Repositories, c.DiscoverPublic = nil, true }, "no repository"},
+		"number as interval": {func(c *Config) { c.DiscoverInterval = 90 }, "at least 10s"},
+		"negative interval":  {func(c *Config) { c.DiscoverInterval = -time.Minute }, "at least 10s"},
 		"no runner set":      {func(c *Config) { c.RunnerSets = nil }, "no runner set"},
 		"repository twice":   {func(c *Config) { c.Repositories = []string{"octo/alpha", "Octo/Alpha"} }, "twice"},
 		"runner set twice":   {func(c *Config) { c.RunnerSets = map[string]RunnerSet{"a": {}, "A": {}} }, "two runner sets"},
@@ -67,8 +79,10 @@ func TestNew(t *testing.T) {
 	} {
 		cfg := f.config()
 		cfg.Repositories = append(cfg.Repositories, repository)
-		if _, err := New(cfg); err == nil || !strings.Contains(err.Error(), "is not a repository") {
-			t.Errorf("repository %q: error = %v", repository, err)
+		for _, cfg.Discover = range []bool{false, true} {
+			if _, err := New(cfg); err == nil || !strings.Contains(err.Error(), "is not a repository") {
+				t.Errorf("repository %q: error = %v", repository, err)
+			}
 		}
 	}
 }
@@ -374,6 +388,166 @@ func TestRemoveRunner(t *testing.T) {
 			})
 		})
 	}
+}
+
+// All queues share the requests that GitHub allows, and the pool asks about each
+// machine every 10 seconds.
+func TestRemoveRunnerRefused(t *testing.T) {
+	refused := func() *http.Response { return response(http.StatusForbidden, "") }
+	failed := func() *http.Response { return response(http.StatusBadRequest, "") }
+	limited := func(headers ...string) func() *http.Response {
+		return func() *http.Response { return response(http.StatusForbidden, "", headers...) }
+	}
+	for name, tt := range map[string]struct {
+		answers []func() *http.Response // to the first requests
+		foreign bool                    // The first runner belongs to another scale set.
+		alone   []string                // requests before GitHub answers
+		// after is when it does. Then there is a request for each machine.
+		after time.Duration
+	}{
+		"other error":         {answers: []func() *http.Response{failed}},
+		"refused":             {[]func() *http.Response{refused, refused}, false, []string{"0s", "1m0s"}, 2 * time.Minute},
+		"refused, then error": {[]func() *http.Response{refused, failed}, false, []string{"0s", "1m0s"}, 2 * time.Minute},
+		"refused, then limited": {
+			[]func() *http.Response{refused, limited("Retry-After", "65")},
+			false,
+			[]string{"0s", "1m0s"},
+			130 * time.Second,
+		},
+		"limited without a time": {
+			[]func() *http.Response{limited("X-RateLimit-Remaining", "0")},
+			false,
+			[]string{"0s"},
+			time.Minute,
+		},
+		// The first machine must not use up the only attempt every time.
+		"refused, then foreign": {[]func() *http.Response{refused}, true, []string{"0s"}, time.Minute},
+	} {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				f := newFake(t)
+				f.addScaleSet("small")
+				if tt.foreign {
+					f.addRunner("onejob-1", 999, false)
+				}
+				answers := tt.answers
+				f.answer = func(request string, _ *http.Request) (*http.Response, error) {
+					if request != "get runner" || len(answers) == 0 {
+						return nil, nil
+					}
+					answer := answers[0]
+					answers = answers[1:]
+					return answer(), nil
+				}
+				p := f.provider(f.config())
+				var want []string
+				for _, at := range tt.alone {
+					want = append(want, at+" get runner")
+				}
+				const step = 10 * time.Second
+				for at := time.Duration(0); at < 150*time.Second; at += step {
+					for _, name := range []string{"onejob-1", "onejob-2"} {
+						if at >= tt.after {
+							want = append(want, at.String()+" get runner")
+						}
+						before := len(f.events)
+						removed, err := p.RemoveRunner(t.Context(), testQueue, name)
+						if silent := len(f.events) == before; removed != (err == nil) || silent && err == nil {
+							t.Errorf("after %s: RemoveRunner = %t, %v", at, removed, err)
+						}
+					}
+					time.Sleep(step)
+				}
+				f.wantEvents([]string{"get runner"}, want...)
+			})
+		})
+	}
+}
+
+// Calls for several machines overlap, and the last one to end can know less.
+func TestLateErrorAfterRefusal(t *testing.T) {
+	for name, tt := range map[string]struct {
+		first, late *http.Response
+		pause       time.Duration
+	}{
+		"other error": {response(http.StatusForbidden, ""), response(http.StatusBadRequest, ""), time.Minute},
+		"refused": {
+			response(http.StatusForbidden, "", "Retry-After", "600"), response(http.StatusForbidden, ""),
+			10 * time.Minute,
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				f := newFake(t)
+				f.addScaleSet("small")
+				f.answer = func(request string, r *http.Request) (*http.Response, error) {
+					switch {
+					case request != "get runner" || time.Since(f.began) > 2*time.Second:
+						return nil, nil
+					case strings.Contains(r.URL.RawQuery, "late"):
+						time.Sleep(2 * time.Second)
+						return tt.late, nil
+					}
+					return tt.first, nil
+				}
+				p := f.provider(f.config())
+				var late sync.WaitGroup
+				late.Go(func() {
+					if _, err := p.RemoveRunner(t.Context(), testQueue, "late"); err == nil {
+						t.Error("there is no error for the late call")
+					}
+				})
+				synctest.Wait()
+				if _, err := p.RemoveRunner(t.Context(), testQueue, "onejob-1"); err == nil {
+					t.Error("there is no error for the first answer")
+				}
+				late.Wait()
+				time.Sleep(tt.pause - time.Since(f.began) - time.Second)
+				f.silent(func() {
+					if _, err := p.RemoveRunner(t.Context(), testQueue, "onejob-1"); err == nil {
+						t.Error("there is no error during the pause")
+					}
+				})
+				time.Sleep(time.Second)
+				f.wantRemove(p, testQueue.Name, "onejob-1", true, "")
+			})
+		})
+	}
+}
+
+// Otherwise the requests would grow with the number of machines.
+func TestOneCallAfterRefusal(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := newFake(t)
+		f.addScaleSet("small")
+		asked, release := make(chan struct{}, 2), make(chan struct{})
+		f.answer = func(request string, _ *http.Request) (*http.Response, error) {
+			if request != "get runner" {
+				return nil, nil
+			}
+			if asked <- struct{}{}; time.Since(f.began) > 0 {
+				<-release
+			}
+			return response(http.StatusForbidden, ""), nil
+		}
+		p := f.provider(f.config())
+		ask := func() {
+			if _, err := p.RemoveRunner(t.Context(), testQueue, "onejob-1"); err == nil {
+				t.Error("there is no error")
+			}
+		}
+		ask()
+		<-asked
+		time.Sleep(time.Minute)
+		go ask()
+		<-asked
+		go ask()
+		synctest.Wait()
+		if len(asked) > 0 {
+			t.Error("a second call sent a request before the first one had its answer")
+		}
+		close(release)
+	})
 }
 
 // The library waits for a token that another call requests, and does not look at

@@ -46,20 +46,57 @@ type fakeGitHub struct {
 	// names has the name of a request by the pattern of its route.
 	names map[string]string
 	began time.Time
-	log   bytes.Buffer
+	log   logBuffer
 
 	mu     sync.Mutex
 	events []string
 	// answer replaces the answer of the fake, unless it returns nil and no error.
 	// It is called without the lock.
-	answer    func(request string, r *http.Request) (*http.Response, error)
+	answer func(request string, r *http.Request) (*http.Response, error)
+	// installed are the repositories of the installation. If there is none, every
+	// name works, and is also the home of what is in the repository.
+	installed []*fakeRepository
 	scaleSets []*fakeScaleSet
 	runners   []fakeRunner
 	lastID    int
 	capacity  int
+	// discovers is true if the provider asks for the repositories.
+	discovers bool
 	// changed is closed when there is a new message.
 	changed chan struct{}
 }
+
+// logBuffer can be read while the provider goes on.
+type logBuffer struct {
+	mu   sync.Mutex
+	text bytes.Buffer
+}
+
+func (b *logBuffer) Write(line []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.text.Write(line)
+}
+
+func (b *logBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.text.String()
+}
+
+type fakeRepository struct {
+	id   int
+	name string
+	// listed has the names that the provider saw in a list, in lower case.
+	listed     []string
+	visibility string
+	archived   bool
+	disabled   bool
+}
+
+// home is where the scale sets and runners of a repository are. It stays the same
+// when the name of the repository changes.
+func (r *fakeRepository) home() string { return "id/" + strconv.Itoa(r.id) }
 
 type fakeScaleSet struct {
 	id               int
@@ -102,7 +139,8 @@ func newFake(t *testing.T) *fakeGitHub {
 		handler       http.HandlerFunc
 	}{
 		{"get token", "POST api.github.com/app/installations/1/access_tokens", f.getToken},
-		{"get registration", "POST api.github.com/repos/{owner}/{name}/actions/runners/registration-token", f.getToken},
+		{"list repositories", "GET api.github.com/installation/repositories", f.listRepositories},
+		{"get registration", "POST api.github.com/repos/{owner}/{name}/actions/runners/registration-token", f.getRegistration},
 		{"get connection", "POST api.github.com/actions/runner-registration", f.getConnection},
 		{"get scale set", "GET " + scaleSets, f.getScaleSet},
 		{"create scale set", "POST " + scaleSets, f.createScaleSet},
@@ -140,6 +178,7 @@ func (f *fakeGitHub) config() Config {
 
 func (f *fakeGitHub) provider(cfg Config) *Provider {
 	f.t.Helper()
+	f.discovers = cfg.Discover
 	p, err := newProvider(cfg, &http.Client{Transport: f})
 	if err != nil {
 		f.t.Fatal(err)
@@ -163,19 +202,27 @@ func (f *fakeGitHub) run(p *Provider) (stop func()) {
 
 // addScaleSet creates the scale set of the default configuration.
 func (f *fakeGitHub) addScaleSet(name string) *fakeScaleSet {
+	return f.addScaleSetIn("octo/alpha", name)
+}
+
+func (f *fakeGitHub) addScaleSetIn(home, name string) *fakeScaleSet {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.lastID++
-	s := &fakeScaleSet{id: f.lastID, repository: "octo/alpha", name: name}
+	s := &fakeScaleSet{id: f.lastID, repository: home, name: name}
 	f.scaleSets = append(f.scaleSets, s)
 	return s
 }
 
 func (f *fakeGitHub) addRunner(name string, scaleSet int, busy bool) {
+	f.addRunnerIn("octo/alpha", name, scaleSet, busy)
+}
+
+func (f *fakeGitHub) addRunnerIn(home, name string, scaleSet int, busy bool) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.lastID++
-	f.runners = append(f.runners, fakeRunner{f.lastID, name, scaleSet, "octo/alpha", busy})
+	f.runners = append(f.runners, fakeRunner{f.lastID, name, scaleSet, home, busy})
 }
 
 // send adds a message to a scale set. A demand of -1 leaves out the statistics.
@@ -248,8 +295,18 @@ func (f *fakeGitHub) RoundTrip(r *http.Request) (*http.Response, error) {
 		f.t.Errorf("unexpected request %s %s", r.Method, r.URL)
 	}
 	event := name
-	if name == "poll" {
+	f.mu.Lock()
+	installed := f.installed != nil
+	f.mu.Unlock()
+	switch {
+	case name == "poll":
 		event += " capacity=" + r.Header.Get("X-ScaleSetMaxCapacity")
+	case name == "list repositories":
+		event += " page=" + r.FormValue("page")
+	case installed && name == "get registration":
+		event += " " + strings.Join(strings.Split(r.URL.Path, "/")[2:4], "/")
+	case installed && r.URL.Host == "service.example":
+		event += " in " + strings.Join(strings.Split(r.URL.Path, "/")[1:3], "/")
 	}
 	f.record(event)
 	if f.answer != nil {
@@ -293,14 +350,119 @@ func repositoryOf(r *http.Request) string {
 	return strings.ToLower(r.PathValue("owner") + "/" + r.PathValue("name"))
 }
 
-func (f *fakeGitHub) getToken(w http.ResponseWriter, _ *http.Request) {
+// metadataToken is a token that can only read metadata.
+const metadataToken = canary + "-metadata"
+
+// getToken returns a token for the whole installation or for one repository, whose
+// home is then a part of it.
+func (f *fakeGitHub) getToken(w http.ResponseWriter, r *http.Request) {
+	body, _ := io.ReadAll(r.Body)
+	if r.ContentLength != int64(len(body)) {
+		f.t.Errorf("Content-Length = %d, want %d", r.ContentLength, len(body))
+	}
+	token := canary
+	switch {
+	case f.discovers && string(body) == `{"permissions":{"metadata":"read"}}`:
+		token = metadataToken
+	case f.discovers:
+		var id int
+		if _, err := fmt.Sscanf(string(body), `{"repository_ids":[%d]}`, &id); err != nil ||
+			string(body) != fmt.Sprintf(`{"repository_ids":[%d]}`, id) {
+			f.t.Errorf("request for a token = %q, want one for a single repository", body)
+		}
+		home := (&fakeRepository{id: id}).home()
+		f.record("token for " + home)
+		if f.installedAs(func(r *fakeRepository) bool { return r.id == id }) == nil {
+			reply(w, http.StatusUnprocessableEntity, map[string]string{"message": canary})
+			return
+		}
+		token += "-" + home
+	case len(body) > 0:
+		f.t.Errorf("request for a token = %q, want nothing", body)
+	}
+	if jwt := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer "); strings.Count(jwt, ".") != 2 {
+		f.t.Error("the request for a token has no JWT")
+	}
+	reply(w, http.StatusCreated, map[string]string{"token": token})
+}
+
+func (f *fakeGitHub) listRepositories(w http.ResponseWriter, r *http.Request) {
+	if r.Header.Get("Authorization") != "Bearer "+metadataToken {
+		f.t.Error("the token for the repositories can do more than read metadata")
+	}
+	if got := r.FormValue("per_page"); got != "100" {
+		f.t.Errorf("per_page = %s, want 100", got)
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	page, _ := strconv.Atoi(r.FormValue("page"))
+	from := min(100*(page-1), len(f.installed))
+	reply(w, http.StatusOK, page100(len(f.installed), f.installed[from:min(from+100, len(f.installed))]...))
+}
+
+// page100 is one page of the list of repositories.
+func page100(total int, repositories ...*fakeRepository) map[string]any {
+	entries := []map[string]any{}
+	for _, r := range repositories {
+		r.listed = append(r.listed, strings.ToLower(r.name))
+		entries = append(entries, map[string]any{
+			"id": r.id, "full_name": r.name, "private": r.visibility != "public",
+			"visibility": r.visibility, "archived": r.archived, "disabled": r.disabled,
+		})
+	}
+	return map[string]any{"total_count": total, "repositories": entries}
+}
+
+// installedAs returns nil if no repository of the installation matches.
+func (f *fakeGitHub) installedAs(match func(*fakeRepository) bool) *fakeRepository {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if i := slices.IndexFunc(f.installed, match); i >= 0 {
+		return f.installed[i]
+	}
+	return nil
+}
+
+// homeOf returns nothing if no repository has the name now.
+func (f *fakeGitHub) homeOf(name string) string {
+	f.mu.Lock()
+	everyName := f.installed == nil
+	f.mu.Unlock()
+	if everyName {
+		return name
+	}
+	r := f.installedAs(func(r *fakeRepository) bool { return strings.EqualFold(r.name, name) })
+	if r == nil {
+		return ""
+	}
+	return r.home()
+}
+
+func (f *fakeGitHub) getRegistration(w http.ResponseWriter, r *http.Request) {
+	home := f.homeOf(repositoryOf(r))
+	allowed := home != ""
+	if f.discovers {
+		_, own, _ := strings.Cut(r.Header.Get("Authorization"), canary+"-")
+		allowed = own == home
+		// The name can belong to another repository now, but the provider must have
+		// seen it as the name of this one.
+		if f.installedAs(func(of *fakeRepository) bool {
+			return of.home() == own && slices.Contains(of.listed, repositoryOf(r))
+		}) == nil {
+			f.t.Errorf("a client for %s has a token for %s", repositoryOf(r), own)
+		}
+	}
+	if !allowed {
+		reply(w, http.StatusNotFound, map[string]string{"message": "Not Found"})
+		return
+	}
 	reply(w, http.StatusCreated, map[string]string{"token": canary})
 }
 
 func (f *fakeGitHub) getConnection(w http.ResponseWriter, r *http.Request) {
 	var body struct{ URL string }
 	_ = json.NewDecoder(r.Body).Decode(&body)
-	repository := strings.TrimPrefix(body.URL, "https://github.com/")
+	repository := f.homeOf(strings.TrimPrefix(body.URL, "https://github.com/"))
 	encode := base64.RawURLEncoding.EncodeToString
 	token := encode([]byte(`{"alg":"HS256"}`)) + "." +
 		encode(fmt.Appendf(nil, `{"exp":%d}`, time.Now().Add(time.Hour).Unix())) + "." + canary
@@ -442,7 +604,9 @@ func (f *fakeGitHub) registerRunner(w http.ResponseWriter, r *http.Request) {
 	if s == nil {
 		return
 	}
-	if slices.ContainsFunc(f.runners, func(r fakeRunner) bool { return r.Name == body.Name }) {
+	if slices.ContainsFunc(f.runners, func(r fakeRunner) bool {
+		return r.Name == body.Name && r.repository == s.repository
+	}) {
 		w.WriteHeader(http.StatusConflict)
 		_, _ = io.WriteString(w, exception("AgentExistsException"))
 		return
@@ -471,7 +635,7 @@ func (f *fakeGitHub) removeRunner(w http.ResponseWriter, r *http.Request) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	for i, runner := range f.runners {
-		if strconv.Itoa(runner.ID) != r.PathValue("runner") {
+		if strconv.Itoa(runner.ID) != r.PathValue("runner") || runner.repository != repositoryOf(r) {
 			continue
 		}
 		if runner.busy {

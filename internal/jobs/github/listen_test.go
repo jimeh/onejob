@@ -242,11 +242,11 @@ func TestReconnect(t *testing.T) {
 		},
 		"short outage": {
 			prepare: func(f *fakeGitHub, _ *fakeScaleSet) {
-				refuse(f, "poll", 0, 1, http.StatusNotFound)
+				refuse(f, "poll", 0, 1, http.StatusBadRequest)
 				poll := f.answer
 				f.answer = func(request string, r *http.Request) (*http.Response, error) {
 					if since := time.Since(f.began); request == "open session" && since > 0 && since < 4*minute {
-						return response(http.StatusNotFound, ""), nil
+						return response(http.StatusBadRequest, ""), nil
 					}
 					return poll(request, r)
 				}
@@ -261,7 +261,7 @@ func TestReconnect(t *testing.T) {
 				f.answer = func(request string, _ *http.Request) (*http.Response, error) {
 					since := time.Since(f.began)
 					if (request == "poll" || request == "open session") && since > 0 && since < 20*minute {
-						return response(http.StatusNotFound, ""), nil
+						return response(http.StatusBadRequest, ""), nil
 					}
 					return nil, nil
 				}
@@ -269,6 +269,20 @@ func TestReconnect(t *testing.T) {
 			length: 25 * minute,
 			events: []string{"demand"},
 			want:   []string{"0s" + demand + "2", "5m50s" + demand + "0", "20m53s" + demand + "2"},
+		},
+		// Each attempt costs requests, and all queues share the limit for them.
+		"refused": {
+			prepare: func(f *fakeGitHub, _ *fakeScaleSet) {
+				refuse(f, "get registration", 0, time.Hour, http.StatusForbidden)
+			},
+			length: 50 * minute,
+			events: []string{"registration"},
+			want: []string{
+				"0s get registration", "1s get registration", "3s get registration", "7s get registration",
+				"15s get registration", "31s get registration", "1m3s get registration", "2m7s get registration",
+				"4m15s get registration", "8m31s get registration", "17m3s get registration",
+				"32m3s get registration", "47m3s get registration",
+			},
 		},
 		"never reachable": {
 			prepare: func(f *fakeGitHub, _ *fakeScaleSet) {

@@ -12,11 +12,13 @@ import (
 	"net/http"
 	"regexp"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 	"unicode"
 
 	"github.com/actions/scaleset"
+	"github.com/golang-jwt/jwt/v5"
 
 	"github.com/jimeh/onejob/internal/jobs"
 )
@@ -45,13 +47,33 @@ type Config struct {
 	InstallationID int64
 	// PrivateKey is the key of the App in the PEM format. It is never logged.
 	PrivateKey string
-	// Repositories are the names of the repositories, such as "owner/name".
+	// Repositories are the names of the repositories, such as "owner/name". With
+	// Discover, a name here only makes a difference if the repository is public.
 	Repositories []string
+	// Discover also serves all other repositories of the installation, except for
+	// public, archived and disabled ones. It is meant for the repositories of a
+	// personal account, and not well suited for many of them, because each one needs
+	// its own scale sets, sessions and connections.
+	Discover bool
+	// DiscoverPublic makes Discover serve public repositories too. Everyone can
+	// propose changes to those, and the workflows of such a change may run on a
+	// machine.
+	DiscoverPublic bool
+	// DiscoverInterval is the time between two requests of Discover for the
+	// repositories. The default is DefaultDiscoverInterval.
+	DiscoverInterval time.Duration
 	// RunnerSets are offered in every repository, under their names here.
 	RunnerSets map[string]RunnerSet
 	// Logger is optional.
 	Logger *slog.Logger
 }
+
+const (
+	// DefaultDiscoverInterval is used if a Config has no DiscoverInterval.
+	DefaultDiscoverInterval = 90 * time.Second
+	// minDiscoverInterval protects the limits of GitHub from a wrong unit.
+	minDiscoverInterval = 10 * time.Second
+)
 
 // RunnerSet is a kind of runner.
 type RunnerSet struct {
@@ -61,11 +83,27 @@ type RunnerSet struct {
 
 // Provider implements jobs.Provider for GitHub Actions.
 type Provider struct {
-	// Neither map changes after New.
-	queues map[jobs.Queue]*queue
-	images map[string]string // by runner set
+	// These do not change after New.
+	images         map[string]string // by runner set
+	discover       bool
+	discoverPublic bool
+	interval       time.Duration   // of discover
+	listed         map[string]bool // the names in the configuration
+	installationID int64
+	jwt            scaleset.JWTProvider
+	newClient      func() *http.Client // one that the caller may change
+	log            *slog.Logger
 	// started is true once Run was called.
 	started atomic.Bool
+
+	// mu guards the rest. Only the goroutine of Run changes repositories, and no
+	// request is made with the lock.
+	mu sync.Mutex
+	// repositories has all that were known since the start, by their ID at GitHub in
+	// decimal, or by their name without Discover.
+	repositories map[string]*repository
+	// loaded is true once the repositories are known.
+	loaded bool
 }
 
 // queue is a runner set in one repository.
@@ -75,6 +113,10 @@ type queue struct {
 	// token, all others wait for it.
 	client *scaleset.Client
 	log    *slog.Logger
+	// retryAt is when RemoveRunner may ask again after GitHub refused to answer or
+	// limited the rate. It is zero if GitHub did not. The lock of the provider guards
+	// it.
+	retryAt time.Time
 }
 
 var _ jobs.Provider = (*Provider)(nil)
@@ -103,14 +145,17 @@ func newHTTPClient() *http.Client {
 }
 
 // newProvider gives each queue its own HTTP client, with its own connections, if
-// client is nil.
-func newProvider(cfg Config, client scaleset.HTTPClient) (*Provider, error) {
+// client is nil. So does the request for the repositories.
+func newProvider(cfg Config, client *http.Client) (*Provider, error) {
 	switch {
 	case cfg.ClientID == "":
 		return nil, errors.New("github: the client ID is missing")
 	case cfg.InstallationID <= 0:
 		return nil, errors.New("github: the installation ID is missing or not valid")
-	case len(cfg.Repositories) == 0:
+	case cfg.DiscoverInterval != 0 && cfg.DiscoverInterval < minDiscoverInterval:
+		return nil, fmt.Errorf("github: the interval to discover repositories is %s, but must be at least %s",
+			cfg.DiscoverInterval, minDiscoverInterval)
+	case len(cfg.Repositories) == 0 && !cfg.Discover:
 		return nil, errors.New("github: there is no repository")
 	case len(cfg.RunnerSets) == 0:
 		return nil, errors.New("github: there is no runner set")
@@ -119,7 +164,28 @@ func newProvider(cfg Config, client scaleset.HTTPClient) (*Provider, error) {
 		cfg.Logger = slog.New(slog.DiscardHandler)
 	}
 
-	p := &Provider{queues: map[jobs.Queue]*queue{}, images: map[string]string{}}
+	if cfg.DiscoverInterval == 0 {
+		cfg.DiscoverInterval = DefaultDiscoverInterval
+	}
+
+	p := &Provider{
+		images:         map[string]string{},
+		discover:       cfg.Discover,
+		discoverPublic: cfg.DiscoverPublic,
+		interval:       cfg.DiscoverInterval,
+		listed:         map[string]bool{},
+		installationID: cfg.InstallationID,
+		log:            cfg.Logger,
+		repositories:   map[string]*repository{},
+		loaded:         !cfg.Discover,
+		newClient: func() *http.Client {
+			if client == nil {
+				return newHTTPClient()
+			}
+			c := *client
+			return &c
+		},
+	}
 	seen := map[string]bool{}
 	for name, set := range cfg.RunnerSets {
 		if name == "" || strings.ContainsFunc(name, func(r rune) bool {
@@ -141,42 +207,28 @@ func newProvider(cfg Config, client scaleset.HTTPClient) (*Provider, error) {
 		p.images[name] = set.Image
 	}
 
-	clear(seen)
-	for _, repository := range cfg.Repositories {
-		if !validRepository(repository) {
-			return nil, fmt.Errorf("github: %q is not a repository, such as owner/name", repository)
+	for _, fullName := range cfg.Repositories {
+		if !validRepository(fullName) {
+			return nil, fmt.Errorf("github: %q is not a repository, such as owner/name", fullName)
 		}
 		// Machines record the name of their queue, so a new spelling in the
 		// configuration must not change it.
-		name := strings.ToLower(repository)
-		if seen[name] {
-			return nil, fmt.Errorf("github: repository %q is there twice", repository)
+		name := strings.ToLower(fullName)
+		if p.listed[name] {
+			return nil, fmt.Errorf("github: repository %q is there twice", fullName)
 		}
-		seen[name] = true
-		for set := range cfg.RunnerSets {
-			httpClient := client
-			if httpClient == nil {
-				httpClient = newHTTPClient()
-			}
-			c, err := scaleset.NewClientWithGitHubApp(scaleset.ClientWithGitHubAppConfig{
-				GitHubConfigURL: "https://github.com/" + repository,
-				GitHubAppAuth: scaleset.GitHubAppAuth{
-					ClientID:       cfg.ClientID,
-					InstallationID: cfg.InstallationID,
-					PrivateKey:     cfg.PrivateKey,
-				},
-				SystemInfo: scaleset.SystemInfo{System: "onejob"},
-			}, scaleset.WithHTTPClient(httpClient))
-			if err != nil {
-				// The rest was checked above. The error could contain a part of the key.
-				return nil, errors.New("github: the private key is not an RSA key in the PEM format")
-			}
-			id := jobs.Queue{RunnerSet: set, Name: name}
-			p.queues[id] = &queue{
-				id: id, client: c, log: cfg.Logger.With("queue", name, "runner_set", set),
-			}
+		p.listed[name] = true
+		if !cfg.Discover {
+			p.repositories[name] = &repository{name: name, fullName: fullName, served: true}
 		}
 	}
+
+	key, err := jwt.ParseRSAPrivateKeyFromPEM([]byte(cfg.PrivateKey))
+	if err != nil {
+		// The error could contain a part of the key.
+		return nil, errors.New("github: the private key is not an RSA key in the PEM format")
+	}
+	p.jwt = &scaleset.SignerJWTProvider{ClientID: cfg.ClientID, Signer: key}
 	return p, nil
 }
 
@@ -204,17 +256,9 @@ func script(image, program string) string {
 	return "image='" + image + "'\n" + commonScript + program
 }
 
-func (p *Provider) queue(id jobs.Queue) (*queue, error) {
-	q, ok := p.queues[id]
-	if !ok {
-		return nil, errors.New("github: this queue is not configured")
-	}
-	return q, nil
-}
-
 // NewRunner implements jobs.Provider.
 func (p *Provider) NewRunner(ctx context.Context, id jobs.Queue, name string) (jobs.Runner, error) {
-	q, err := p.queue(id)
+	q, err := p.servedQueue(id)
 	if err != nil {
 		return jobs.Runner{}, err
 	}
@@ -270,11 +314,44 @@ func (q *queue) register(ctx context.Context, name string) (string, error) {
 
 // RemoveRunner implements jobs.Provider.
 func (p *Provider) RemoveRunner(ctx context.Context, id jobs.Queue, name string) (bool, error) {
-	q, err := p.queue(id)
+	q, err := p.queueOfRunner(id)
 	if err != nil {
 		return false, err
 	}
-	return q.remove(ctx, name)
+	if !p.mayAsk(q) {
+		return false, errors.New("github: cannot look up the runner: GitHub refused or limited earlier requests")
+	}
+	removed, err := q.remove(ctx, name)
+
+	failed, ok := errors.AsType[*callError](err)
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if !ok {
+		q.retryAt = time.Time{}
+	} else if pause := failed.pause(); pause > 0 {
+		// Another call can have found out about a longer one.
+		if at := time.Now().Add(pause); at.After(q.retryAt) {
+			q.retryAt = at
+		}
+	}
+	return removed, err
+}
+
+// mayAsk reports whether RemoveRunner can send requests for a queue. After GitHub
+// refused one or limited the rate, only a single call at a time finds out whether it
+// still does. The pool asks every 10 seconds about each machine, and all queues share
+// the requests.
+func (p *Provider) mayAsk(q *queue) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	now := time.Now()
+	if now.Before(q.retryAt) {
+		return false
+	}
+	if !q.retryAt.IsZero() {
+		q.retryAt = now.Add(refusedDelay)
+	}
+	return true
 }
 
 func (q *queue) remove(ctx context.Context, name string) (bool, error) {
