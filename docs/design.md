@@ -850,10 +850,14 @@ What the provider knows about a machine is only in memory: its name, its build
 if this process requested it, and whether it was seen in another state than
 `stopped`. The last two only matter while the machine is less than 5 minutes
 old. The name matters until the machine is gone, because the trash does not show
-it. The provider therefore keeps all of it until it has not seen the machine for
-at least an hour, in the list or in the trash. A machine that was requested but
-has not appeared yet is kept as long. After a restart, only the state and the
-age count.
+it. A successful `List` therefore forgets each machine that it does not return,
+because that machine is gone or no longer belongs to the compute config. It only
+keeps those that another call has recognized since that `List` began. If someone
+takes a machine over and moves it to the trash before the provider has noticed
+the change, the provider still counts it as its own. A machine that was
+requested but has not appeared yet is kept for at least an hour, and so are all
+others while no `List` succeeds. After a restart, only the state and the age
+count.
 
 ### Listing machines
 
@@ -865,19 +869,21 @@ prove anything by itself. The answer to the second request has the group and
 
 `List` then adds the machines in the trash as stopped, so that a deletion that
 was interrupted by a restart is completed. It reads the trash last, so that a
-machine that moves there meanwhile is not missed. The API only shows the ID of a
-machine in the trash. If the provider has recognized a machine with that ID
-before, it reports the machine under the name that it had then.
+machine that moves there meanwhile is not missed. A machine that someone
+restores from the trash meanwhile can be missing until the next `List`. The API
+only shows the ID of a machine in the trash. If the provider knows a machine
+with that ID, it reports the machine under the name that it had when it was last
+recognized.
 
 For a machine that it does not know, such as after a restart, the provider
 requests the list of disks, which still has the host name. It accepts only host
 names for which `compute.IsName` confirms the complete format and the compute
 config. The prefix `onejob-` is not enough, because the machine that runs onejob
 may have it too. All other machines stay in the trash, which Krystal keeps for 3
-days. If someone changed the host name of a machine and onejob restarts while
-the machine is in the trash, the provider therefore does not find it, and
-Krystal removes it later. The creation time of a machine in the trash is not
-available, so `List` returns the current time.
+days. After a restart, only the current host name of a machine in the trash
+counts. If someone changed it to one that is not accepted, the provider does not
+find the machine, and Krystal removes it later. The creation time of a machine
+in the trash is not available, so `List` returns the current time.
 
 If any request fails or an answer lacks something that it must have, `List`
 returns an error and no machines. The pool would otherwise forget those that are

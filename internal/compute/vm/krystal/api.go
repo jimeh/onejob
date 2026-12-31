@@ -354,6 +354,7 @@ func (d *Driver) machine(ctx context.Context, id string) (machine, error) {
 		}
 	}
 	if !d.owns(v, name) {
+		d.disown(id)
 		return machine{}, fmt.Errorf("krystal: %w", errNotOurs)
 	}
 	d.noteSeen(id, name)

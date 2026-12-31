@@ -27,9 +27,9 @@ const (
 	// buildTime is how long a machine may still be building. After that, it is
 	// what its state says, so that a build that hangs cannot keep it forever.
 	buildTime = 5 * time.Minute
-	// noteLifetime is how long the driver remembers a machine that it does not see.
-	// It is much longer than buildTime, because a machine can appear long after it
-	// was requested.
+	// noteLifetime limits how long the driver remembers a machine that it does not
+	// see. It is much longer than buildTime, because a machine can appear long after
+	// it was requested.
 	noteLifetime = time.Hour
 )
 
@@ -212,8 +212,8 @@ func (d *Driver) noteBuild(name, build string) {
 func (d *Driver) noteSeen(id, name string) {
 	d.updateNote(id, func(n *note) {
 		n.name = name
-		if requested, ok := d.notes[name]; ok {
-			n.build = requested.build
+		if n.build == "" { // The name can be changed to that of another machine.
+			n.build = d.notes[name].build
 		}
 	})
 }
@@ -223,6 +223,25 @@ func (d *Driver) noteBooted(id string) {
 		if n.booted.IsZero() {
 			n.booted = time.Now()
 		}
+	})
+}
+
+// disown drops a machine that belongs to someone else, in case it was recognized
+// before.
+func (d *Driver) disown(id string) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	delete(d.notes, id)
+}
+
+// forget drops the machines that were recognized before, but not since that time.
+// They are gone, or belong to someone else now. A requested machine that has not
+// appeared yet stays.
+func (d *Driver) forget(since time.Time) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	maps.DeleteFunc(d.notes, func(_ string, n note) bool {
+		return n.name != "" && n.seen.Before(since)
 	})
 }
 

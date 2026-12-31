@@ -109,6 +109,21 @@ func TestDeleteDuringBuild(t *testing.T) {
 		})
 	})
 
+	t.Run("waits for its own build after its name was changed", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			c, d := newCloud(t)
+			first := create(t, d)
+			pass(builtAfter)
+			m := create(t, d)
+			c.vms[1].state = "started"
+			c.vms[1].annotations["onejob-name"] = first.Name
+			deleteAll(t, d, m.ID)
+			if c.vms[1].exists() || c.leaked > 0 {
+				t.Errorf("exists = %v, %d machines left a disk behind", c.vms[1].exists(), c.leaked)
+			}
+		})
+	})
+
 	t.Run("cannot read the build", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			c, d := newCloud(t)
@@ -175,7 +190,7 @@ func TestDeleteBuildStates(t *testing.T) {
 }
 
 // What the driver knows about a machine must last until its build has ended, also
-// if the machine appears late and others are created meanwhile.
+// if the machine appears late, and others are listed and created meanwhile.
 func TestDeleteKeepsBuild(t *testing.T) {
 	for name, delay := range map[string]time.Duration{"soon": 0, "late": 15 * time.Minute} {
 		t.Run(name, func(t *testing.T) {
@@ -192,6 +207,9 @@ func TestDeleteKeepsBuild(t *testing.T) {
 				_, err := d.Create(limit(t, createTimeout), createRequest())
 				if (err != nil) != (delay > 0) {
 					t.Fatalf("Create: %v", err)
+				}
+				if _, err := d.List(limit(t, time.Minute)); err != nil {
+					t.Fatal(err)
 				}
 				pass(time.Until(c.vms[0].created))
 				create(t, d)

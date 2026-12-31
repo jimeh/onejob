@@ -345,3 +345,163 @@ func TestSameName(t *testing.T) {
 		}
 	})
 }
+
+// Someone can take a machine over and rename it. What the driver knew before must
+// not count anymore once it saw that, also if the machine is in the trash later.
+func TestMachineTakenOver(t *testing.T) {
+	changes := maps.Clone(otherMachines)
+	changes["no annotations"] = func(v *fakeVM) { clear(v.annotations) }
+	for name, change := range changes {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				c, d := newCloud(t)
+				m := c.add(newName(), "started", time.Hour)
+				wantList(t, d, map[string]compute.State{m.hostname: compute.StateRunning})
+
+				pass(time.Second)
+				change(m)
+				m.hostname, m.foreign = "renamed", true
+				wantList(t, d, nil)
+
+				pass(time.Second)
+				m.deleted = time.Now()
+				for _, listed := range wantList(t, d, nil) {
+					deleteAll(t, d, listed.ID) // like the pool
+				}
+			})
+		})
+	}
+}
+
+// The same List can see first that the machine belongs to someone else, and then that
+// it is in the trash.
+func TestMachineTakenOverDuringList(t *testing.T) {
+	for name, change := range otherMachines {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				c, d := newCloud(t)
+				m := c.add(newName(), "started", time.Hour)
+				wantList(t, d, map[string]compute.State{m.hostname: compute.StateRunning})
+
+				pass(time.Second)
+				change(m)
+				m.hostname = "renamed"
+				c.intercept["trash"] = func(_ int, next exchange, _ *http.Request) (*http.Response, error) {
+					m.deleted = time.Now()
+					return next()
+				}
+				wantList(t, d, nil)
+			})
+		})
+	}
+}
+
+// A List that fails does not prove anything about the machines that it did not see.
+func TestFailedListForgetsNothing(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		c, d := newCloud(t)
+		name := newName()
+		m := c.add(name, "started", time.Hour)
+		wantList(t, d, map[string]compute.State{name: compute.StateRunning})
+
+		pass(time.Second)
+		m.hostname, m.deleted = "renamed", time.Now()
+		c.intercept["trash"] = always(500, "")
+		if _, err := d.List(limit(t, time.Minute)); err == nil {
+			t.Fatal("no error")
+		}
+		delete(c.intercept, "trash")
+		wantList(t, d, map[string]compute.State{name: compute.StateStopped})
+	})
+}
+
+// A List that takes long can miss a machine that another call recognizes
+// meanwhile.
+func TestSlowListForgetsNothingNew(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		c, d := newCloud(t)
+		release := make(chan struct{})
+		c.intercept["list"] = func(n int, next exchange, _ *http.Request) (*http.Response, error) {
+			resp, err := next()
+			if n == 1 {
+				<-release
+			}
+			return resp, err
+		}
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			wantList(t, d, nil)
+		}()
+		pass(time.Second)
+		name := newName()
+		m := c.add(name, "started", 0)
+		wantList(t, d, map[string]compute.State{name: compute.StateRunning})
+		pass(time.Second)
+		close(release)
+		<-done
+
+		m.hostname, m.deleted = "renamed", time.Now()
+		wantList(t, d, map[string]compute.State{name: compute.StateStopped})
+	})
+}
+
+// The host name only counts for a machine that the driver does not know, also if
+// it looks like the name of another machine.
+func TestKnownAndUnknownInTrash(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		c, d := newCloud(t)
+		name := newName()
+		known := c.add(name, "started", time.Hour)
+		wantList(t, d, map[string]compute.State{name: compute.StateRunning})
+
+		known.hostname, known.deleted = newName(), time.Now()
+		unknown := c.add(newName(), "stopped", time.Hour)
+		unknown.deleted = time.Now()
+		got := wantList(t, d, map[string]compute.State{
+			name: compute.StateStopped, unknown.hostname: compute.StateStopped,
+		})
+		if got[name].ID != known.id || got[unknown.hostname].ID != unknown.id {
+			t.Errorf("got %v, want %s and %s", got, known.id, unknown.id)
+		}
+	})
+}
+
+// Another call can recognize a machine while List waits for the disks.
+func TestRecognizedWhileDisksAreListed(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		c, d := newCloud(t)
+		name := newName()
+		m := c.add(name, "started", time.Hour)
+		m.hostname = newName()
+		release := map[string]chan struct{}{"get": make(chan struct{}), "disks": make(chan struct{})}
+		for op, released := range release {
+			c.intercept[op] = func(_ int, next exchange, _ *http.Request) (*http.Response, error) {
+				resp, err := next()
+				<-released
+				return resp, err
+			}
+		}
+		want := map[string]compute.State{name: compute.StateStopped}
+		list := func() chan struct{} {
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				wantList(t, d, want)
+			}()
+			synctest.Wait()
+			return done
+		}
+		recognizes := list()
+		m.deleted = time.Now()
+		waits := list()
+		if c.count("get") != 1 || c.count("disks") != 1 {
+			t.Fatal("the lists do not wait for the machine and for the disks")
+		}
+		close(release["get"])
+		<-recognizes
+		close(release["disks"])
+		<-waits
+		wantList(t, d, want)
+	})
+}
