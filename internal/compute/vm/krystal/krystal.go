@@ -204,8 +204,10 @@ func (d *Driver) note(key string) note {
 	return d.notes[key]
 }
 
-func (d *Driver) noteBuild(name, build string) {
-	d.updateNote(name, func(n *note) { n.build = build })
+// noteBuild notes the build of a machine by its ID, or by the requested name while
+// the ID is not known.
+func (d *Driver) noteBuild(key, build string) {
+	d.updateNote(key, func(n *note) { n.build = build })
 }
 
 // noteSeen notes a machine that belongs to the compute config.

@@ -124,6 +124,30 @@ func TestDeleteDuringBuild(t *testing.T) {
 		})
 	})
 
+	t.Run("waits for its own build after it had another name at first", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			c, d := newCloud(t)
+			other := create(t, d)
+			pass(builtAfter)
+			looks := 0
+			c.intercept["get"] = func(_ int, next exchange, _ *http.Request) (*http.Response, error) {
+				name := c.vms[1].annotations["onejob-name"]
+				if looks++; looks == 1 {
+					c.vms[1].annotations["onejob-name"] = other.Name
+				}
+				resp, err := next()
+				c.vms[1].annotations["onejob-name"] = name
+				return resp, err
+			}
+			m := create(t, d)
+			c.vms[1].state = "started"
+			deleteAll(t, d, m.ID)
+			if c.vms[1].exists() || c.leaked > 0 {
+				t.Errorf("exists = %v, %d machines left a disk behind", c.vms[1].exists(), c.leaked)
+			}
+		})
+	})
+
 	t.Run("cannot read the build", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			c, d := newCloud(t)
@@ -350,6 +374,38 @@ func TestDeleteRefusesOtherMachines(t *testing.T) {
 	}
 }
 
+// The pool repeats a deletion that failed, although List does not return the machine
+// anymore.
+func TestDeleteAfterTakeover(t *testing.T) {
+	for name, change := range otherMachines {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				c, d := newCloud(t)
+				m := c.add(newName(), "stopped", time.Hour)
+				wantList(t, d, map[string]compute.State{m.hostname: compute.StateStopped})
+				c.intercept["delete"] = first(1, 500, "")
+				if err := d.Delete(limit(t, time.Minute), m.id); err == nil {
+					t.Fatal("no error")
+				}
+
+				change(m)
+				m.hostname, m.foreign = "renamed", true
+				for range 2 {
+					pass(time.Second)
+					wantList(t, d, nil)
+					if err := d.Delete(limit(t, time.Minute), m.id); !errors.Is(err, errNotOurs) {
+						t.Errorf("error = %v, want one that says that the machine is not ours", err)
+					}
+					m.deleted = time.Now()
+				}
+				if got := c.count("purge"); got != 0 {
+					t.Errorf("%d purges, want none", got)
+				}
+			})
+		})
+	}
+}
+
 func TestDeleteUnexpectedAnswers(t *testing.T) {
 	inTrash := func(object string) string {
 		return `{"error":{"code":"object_in_trash","detail":{"trash_object":` + object + `}}}`
@@ -382,6 +438,8 @@ func TestDeleteUnexpectedAnswers(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				c, d := newCloud(t)
 				m := c.add(newName(), "stopped", time.Hour)
+				wantList(t, d, map[string]compute.State{m.hostname: compute.StateStopped})
+				c.requests = nil
 				c.intercept[tt.op] = first(1, tt.status, tt.body)
 				err := d.Delete(limit(t, time.Minute), m.id)
 				if (err != nil) != tt.fails {

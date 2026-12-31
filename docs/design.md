@@ -854,10 +854,10 @@ it. A successful `List` therefore forgets each machine that it does not return,
 because that machine is gone or no longer belongs to the compute config. It only
 keeps those that another call has recognized since that `List` began. If someone
 takes a machine over and moves it to the trash before the provider has noticed
-the change, the provider still counts it as its own. A machine that was
-requested but has not appeared yet is kept for at least an hour, and so are all
-others while no `List` succeeds. After a restart, only the state and the age
-count.
+the change, or while a request about it is on its way, the provider can still
+count it as its own. A machine that was requested but has not appeared yet is
+kept for at least an hour, and so are all others while no `List` succeeds. After
+a restart, only the state and the age count.
 
 ### Listing machines
 
@@ -906,8 +906,8 @@ that one trash object. It never purges the whole trash. Purging also deletes the
 disk and releases the IP addresses.
 
 `Delete` begins by asking for the machine, and does so again every 10 seconds
-until it is gone. What it does next only depends on the answer. It can therefore
-continue at every point, also in a new process:
+until it is gone. What it does next depends on the answer. It can therefore
+continue at every point, also in a new process after its first `List`:
 
 - The machine exists: `Delete` moves it to the trash, but not while it may still
   be building. If the machine does not belong to the compute config, it returns
@@ -915,7 +915,9 @@ continue at every point, also in a new process:
   was accepted, `Delete` waits 10 seconds before it looks again and repeats the
   deletion.
 - The machine is in the trash: `Delete` purges it and waits for the result. It
-  first checks that the trash object is the one of this machine.
+  first checks that the trash object is the one of this machine. If the provider
+  does not know the machine as its own, it returns an error and purges nothing,
+  because someone may have taken the machine over.
 - The machine is not found: it is deleted.
 
 Deleting a machine that is still being built leaves its disk and an IP address

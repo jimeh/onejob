@@ -17,7 +17,8 @@ const taskInterval = 5 * time.Second
 
 // Delete implements vm.Driver. It moves the machine to the trash and then purges
 // it there. Each round begins with what Krystal says about the machine, so that
-// another call, or another process, can continue at every point.
+// another call can continue at every point. So can another process, once its List
+// has found the machine.
 func (d *Driver) Delete(ctx context.Context, id string) error {
 	var reason string // why the machine still exists, if that takes time
 	var deleted bool  // since the last wait
@@ -26,6 +27,9 @@ func (d *Driver) Delete(ctx context.Context, id string) error {
 		switch {
 		case isGone(err):
 			return nil
+		case isTrashed(err) && d.note(id).name == "":
+			// The answer does not show whose it is. Someone can have taken it over.
+			return fmt.Errorf("krystal: %w", errNotOurs)
 		case isTrashed(err):
 			reason, err = d.purge(ctx, id, err)
 		case err == nil:

@@ -217,6 +217,7 @@ func (d *Driver) findMachine(ctx context.Context, buildID string, id *string) (m
 			return machine{}, errors.New("its build has not made it yet")
 		}
 		*id = b.VirtualMachine.ID
+		d.noteBuild(*id, buildID)
 	}
 	ids, err := d.machineIDs(ctx)
 	if err != nil {
