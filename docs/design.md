@@ -1100,9 +1100,10 @@ other calls after 1 minute. That is enough for `Delete`, because the pool
 repeats it.
 
 Machines start from a standard Ubuntu template, and the setup script does the
-rest. A new machine is ready for a runner after about 3 minutes. A disk template
-that already contains Docker and the image would save an estimated 45 seconds,
-but the API cannot create one.
+rest. A new machine is ready for a runner after about 3 minutes. The setup
+installs packages, so this depends on their mirror: with a slow one, it took
+more than 7 minutes in a test. A disk template that already contains Docker and
+the image would save an estimated 45 seconds, but the API cannot create one.
 
 ### State of a machine
 

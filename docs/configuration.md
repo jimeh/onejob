@@ -88,7 +88,8 @@ When machines are replaced. The whole table is optional.
 | `max_idle`      | `4h`    | The age at which a machine without a job is replaced    |
 | `max_lifetime`  | `12h`   | The age at which every machine is deleted, even at work |
 
-- A machine is usually ready after about 3 minutes. If `ready_timeout` is
+- A machine is usually ready after about 3 minutes, but it took more than 7 when
+  the servers with the packages of Ubuntu were slow. If `ready_timeout` is
   shorter than that, onejob replaces machines forever and no job runs. The same
   time also says how long a target or a queue that failed may not take places
   from others. After half of it, onejob warns about a machine that it cannot
