@@ -7,12 +7,35 @@ import (
 	"crypto/elliptic"
 	"crypto/rand"
 	"encoding/pem"
+	"errors"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"testing"
 
 	gossh "golang.org/x/crypto/ssh"
 )
+
+var everyone = []netip.Prefix{netip.MustParsePrefix("0.0.0.0/0")}
+
+func TestAllowedSources(t *testing.T) {
+	for name, sources := range map[string][]netip.Prefix{
+		"none":           nil,
+		"invalid":        {everyone[0], {}},
+		"IPv4-mapped":    {netip.MustParsePrefix("::ffff:192.0.2.0/120")},
+		"with host bits": {netip.MustParsePrefix("192.0.2.5/24")},
+	} {
+		t.Run(name, func(t *testing.T) {
+			file := filepath.Join(t.TempDir(), "key")
+			if _, err := New(Config{KeyFile: file, AllowedSources: sources}); err == nil {
+				t.Error("no error")
+			}
+			if _, err := os.Stat(file); !errors.Is(err, os.ErrNotExist) {
+				t.Errorf("the key file was created (error: %v)", err)
+			}
+		})
+	}
+}
 
 func TestKeyFile(t *testing.T) {
 	encode := func(block *pem.Block, err error) string {
@@ -37,7 +60,7 @@ func TestKeyFile(t *testing.T) {
 	t.Run("created and loaded again", func(t *testing.T) {
 		dir := t.TempDir()
 		name := filepath.Join(dir, "key")
-		first, err := New(Config{KeyFile: name})
+		first, err := New(Config{KeyFile: name, AllowedSources: everyone})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -51,7 +74,7 @@ func TestKeyFile(t *testing.T) {
 		if entries, _ := os.ReadDir(dir); len(entries) != 1 {
 			t.Errorf("%d files, want only the key", len(entries))
 		}
-		second, err := New(Config{KeyFile: name})
+		second, err := New(Config{KeyFile: name, AllowedSources: everyone})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -66,13 +89,13 @@ func TestKeyFile(t *testing.T) {
 		if err := os.Symlink(target, link); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := New(Config{KeyFile: link}); err == nil {
+		if _, err := New(Config{KeyFile: link, AllowedSources: everyone}); err == nil {
 			t.Error("no error although the link is broken")
 		}
 		if err := os.WriteFile(target, []byte(valid), 0o400); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := New(Config{KeyFile: link}); err != nil {
+		if _, err := New(Config{KeyFile: link, AllowedSources: everyone}); err != nil {
 			t.Error(err)
 		}
 	})
@@ -101,7 +124,7 @@ func TestKeyFile(t *testing.T) {
 			if err := os.Chmod(file, tt.mode); err != nil { // without the umask
 				t.Fatal(err)
 			}
-			if _, err := New(Config{KeyFile: file}); err == nil {
+			if _, err := New(Config{KeyFile: file, AllowedSources: everyone}); err == nil {
 				t.Error("no error")
 			}
 			if got, err := os.ReadFile(file); err != nil || string(got) != tt.content {
@@ -111,7 +134,7 @@ func TestKeyFile(t *testing.T) {
 	}
 
 	t.Run("directory", func(t *testing.T) {
-		if _, err := New(Config{KeyFile: t.TempDir()}); err == nil {
+		if _, err := New(Config{KeyFile: t.TempDir(), AllowedSources: everyone}); err == nil {
 			t.Error("no error")
 		}
 	})

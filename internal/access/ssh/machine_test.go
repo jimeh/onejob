@@ -23,8 +23,8 @@ import (
 )
 
 // These tests run real machines: containers with systemd, cloud-init and
-// OpenSSH. The containers must not get --privileged, or cloud-init and systemd
-// can reach the host.
+// OpenSSH. The containers must not get --privileged or the network of the host,
+// or cloud-init, systemd and the firewall can reach the host.
 
 const (
 	image = "onejob-ssh-test"
@@ -92,8 +92,15 @@ func (o *output) String() string {
 	return o.buf.String()
 }
 
-// boot starts a machine with the user data of a provider.
+// boot starts a machine that accepts connections from everywhere.
 func boot(t *testing.T, setup string) *machine {
+	t.Helper()
+	return bootWith(t, everyone, setup, "")
+}
+
+// bootWith starts a machine with the user data of a provider. The script prepare
+// runs on it before systemd starts.
+func bootWith(t *testing.T, sources []netip.Prefix, setup, prepare string, flags ...string) *machine {
 	t.Helper()
 	t.Parallel()
 	if err := buildImage(); err != nil {
@@ -109,7 +116,7 @@ func boot(t *testing.T, setup string) *machine {
 			Address: netip.MustParseAddr("127.0.0.1"),
 		},
 		t:       t,
-		config:  Config{KeyFile: filepath.Join(t.TempDir(), "key")},
+		config:  Config{KeyFile: filepath.Join(t.TempDir(), "key"), AllowedSources: sources},
 		stopped: make(chan struct{}),
 	}
 	userData, err := m.provider().UserData(m.Name, setup)
@@ -126,12 +133,15 @@ func boot(t *testing.T, setup string) *machine {
 		}
 	}
 
-	run := exec.Command("docker", "run", "--rm", "--tty", "--name", m.Name,
-		"--cap-add", "SYS_ADMIN",
+	args := []string{
+		"run", "--rm", "--tty", "--name", m.Name,
+		"--cap-add", "SYS_ADMIN", "--cap-add", "NET_ADMIN",
 		"--security-opt", "apparmor=unconfined", "--security-opt", "seccomp=unconfined",
 		"--cgroupns", "private", "--tmpfs", "/run", "--tmpfs", "/tmp",
-		"--volume", seed+":/var/lib/cloud/seed/nocloud:ro",
-		"--publish", "127.0.0.1::22", image)
+		"--volume", seed + ":/var/lib/cloud/seed/nocloud:ro",
+		"--publish", "127.0.0.1::22",
+	}
+	run := exec.Command("docker", append(append(args, flags...), image, prepare)...)
 	run.Stdout, run.Stderr = &m.console, &m.console
 	if err := run.Start(); err != nil {
 		t.Fatal(err)
@@ -660,8 +670,10 @@ func (m *machine) reset() {
 func TestReboot(t *testing.T) {
 	t.Parallel()
 	t.Run("during setup", func(t *testing.T) {
-		m := boot(t, "echo setup-began >/dev/console; sleep infinity")
-		m.waitConsole("setup-began")
+		// Without an IPv4 source, the firewall has an empty set.
+		m := bootWith(t, []netip.Prefix{netip.MustParsePrefix("2001:db8::/32")},
+			"nft list set inet onejob sources6 >/dev/console; sleep infinity", "")
+		m.waitConsole("elements = { 2001:db8::/32 }")
 		m.reset()
 		m.waitStopped()
 	})

@@ -13,6 +13,10 @@ status=0
 # onejob to see and log the exit status.
 trap 'sleep 30; systemctl poweroff --force' EXIT
 
+# The setup script may have removed the firewall. Without it, the machine must
+# not become ready. If the script failed, its status is more useful.
+nft -f /run/onejob.nft || [[ $status != 0 ]]
+
 lock
 # If this fails, the lock stays held, so that no runner can start before the
 # machine powers off.

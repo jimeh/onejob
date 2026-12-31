@@ -26,7 +26,7 @@ import (
 // newProvider returns a provider with a key of its own.
 func newProvider(t *testing.T) *Provider {
 	t.Helper()
-	p, err := New(Config{KeyFile: filepath.Join(t.TempDir(), "key")})
+	p, err := New(Config{KeyFile: filepath.Join(t.TempDir(), "key"), AllowedSources: everyone})
 	if err != nil {
 		t.Fatal(err)
 	}

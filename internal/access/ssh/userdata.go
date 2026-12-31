@@ -6,6 +6,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"strconv"
 	"strings"
 
 	gossh "golang.org/x/crypto/ssh"
@@ -60,11 +61,16 @@ func (p *Provider) UserData(name, setup string) (string, error) {
 		return "", err
 	}
 
+	boot := []string{"bash", "-c", bootProgram, "onejob", strconv.Itoa(int(p.port))}
+	for _, source := range p.sources {
+		boot = append(boot, source.String())
+	}
+
 	// JSON is also YAML.
 	data, err := json.Marshal(cloudConfig{
 		SSHKeys:           hostKeys{Private: string(private), Public: public},
 		SSHAuthorizedKeys: []string{client},
-		BootCommands:      [][]string{{"bash", "-c", bootProgram}},
+		BootCommands:      [][]string{boot},
 		WriteFiles: []writeFile{{
 			Path:        "/var/lib/onejob/setup.sh",
 			Owner:       "root:root",

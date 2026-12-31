@@ -14,6 +14,7 @@ import (
 	"fmt"
 	"net"
 	"net/netip"
+	"slices"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -56,6 +57,12 @@ type Config struct {
 	// already exists, and each of them stays until it stops or reaches the maximum
 	// lifetime.
 	KeyFile string
+	// AllowedSources are the addresses from which onejob reaches the machines.
+	// The machines accept no other traffic from outside.
+	//
+	// It is required, and a family without a prefix has no open port. To open the
+	// SSH port to everyone, use 0.0.0.0/0 and ::/0.
+	AllowedSources []netip.Prefix
 	// Port is the port of the SSH server on the machines. The default is 22.
 	Port uint16
 }
@@ -65,6 +72,8 @@ type Provider struct {
 	key    ed25519.PrivateKey
 	signer gossh.Signer
 	port   uint16
+	// sources are the prefixes that may connect to the port.
+	sources []netip.Prefix
 	// token identifies this process in the claims on the machines.
 	token string
 	dial  func(ctx context.Context, network, address string) (net.Conn, error)
@@ -74,6 +83,17 @@ var _ access.Provider = (*Provider)(nil)
 
 // New returns a provider that uses the key in cfg.KeyFile.
 func New(cfg Config) (*Provider, error) {
+	if len(cfg.AllowedSources) == 0 {
+		return nil, errors.New("ssh: no allowed sources")
+	}
+	for _, source := range cfg.AllowedSources {
+		if !source.IsValid() || source.Addr().Is4In6() {
+			return nil, fmt.Errorf("ssh: allowed source %q is not an IPv4 or IPv6 prefix", source)
+		}
+		if source != source.Masked() {
+			return nil, fmt.Errorf("ssh: allowed source %q has bits set after its length", source)
+		}
+	}
 	key, err := loadKey(cfg.KeyFile)
 	if err != nil {
 		return nil, fmt.Errorf("ssh: key file: %w", err)
@@ -86,11 +106,12 @@ func New(cfg Config) (*Provider, error) {
 		cfg.Port = 22
 	}
 	return &Provider{
-		key:    key,
-		signer: signer,
-		port:   cfg.Port,
-		token:  rand.Text(),
-		dial:   new(net.Dialer).DialContext,
+		key:     key,
+		signer:  signer,
+		port:    cfg.Port,
+		sources: slices.Clone(cfg.AllowedSources),
+		token:   rand.Text(),
+		dial:    new(net.Dialer).DialContext,
 	}, nil
 }
 
