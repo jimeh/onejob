@@ -5,9 +5,12 @@ import (
 	"crypto/tls"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
+	"net/http/httptest"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -60,6 +63,7 @@ func TestNew(t *testing.T) {
 	for _, repository := range []string{
 		"", "alpha", "octo/", "/alpha", "octo/alpha/", "octo/../alpha", "octo/..", "./alpha",
 		"octo/al pha", "octo/alpha?x", "octo/alpha\n", "Enterprises/octo", "https://github.com/octo/alpha",
+		"octo/\u212Ait", // It is octo/kit in lower case.
 	} {
 		cfg := f.config()
 		cfg.Repositories = append(cfg.Repositories, repository)
@@ -409,9 +413,90 @@ func TestCancelWhileAnotherCallHangs(t *testing.T) {
 	}
 }
 
+// A connection can die without being closed. Requests must not wait for it for as
+// long as the system does.
+func TestDeadConnection(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		server := httptest.NewTestServer(t, http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+			if r.ProtoMajor != 2 {
+				t.Errorf("protocol = %s, want HTTP/2", r.Proto)
+			}
+		}))
+		server.EnableHTTP2 = true
+		dial := transportOf(t, server.Client()).DialTLSContext
+
+		client := newHTTPClient()
+		defer client.CloseIdleConnections()
+		client.Timeout = 20 * time.Second
+		transport := transportOf(t, client)
+		transport.TLSClientConfig.InsecureSkipVerify = true
+		var last *lossyConn
+		transport.DialContext = func(ctx context.Context, network, address string) (net.Conn, error) {
+			conn, err := dial(ctx, network, address)
+			if err != nil {
+				return nil, err
+			}
+			// The client does TLS itself.
+			plain, ok := conn.(interface{ NetConn() net.Conn })
+			if !ok {
+				return nil, fmt.Errorf("connection = %T, want one with TLS", conn)
+			}
+			last = &lossyConn{Conn: plain.NetConn()}
+			return last, nil
+		}
+		get := func() error {
+			response, err := client.Get("https://service.example/")
+			if err != nil {
+				return err
+			}
+			return response.Body.Close()
+		}
+
+		if err := get(); err != nil {
+			t.Fatal(err)
+		}
+		last.dead.Store(true)
+		died := time.Now()
+		err := get()
+		if err == nil {
+			t.Fatal("the connection is not dead")
+		}
+		for err != nil && time.Since(died) < 5*time.Minute {
+			err = get()
+		}
+		if got := time.Since(died); err != nil || got > 45*time.Second {
+			t.Errorf("the first request that worked was after %s, error = %v", got, err)
+		}
+	})
+}
+
+func transportOf(t *testing.T, client *http.Client) *http.Transport {
+	t.Helper()
+	transport, ok := client.Transport.(*http.Transport)
+	if !ok {
+		t.Fatalf("transport = %T", client.Transport)
+	}
+	return transport
+}
+
+// lossyConn loses everything that is sent once it is dead.
+type lossyConn struct {
+	net.Conn
+	dead atomic.Bool
+}
+
+func (c *lossyConn) Write(b []byte) (int, error) {
+	if c.dead.Load() {
+		return len(b), nil
+	}
+	return c.Conn.Write(b)
+}
+
 func TestErrorsHideCredentials(t *testing.T) {
-	// An answer that cannot be decoded is in the error of the library.
-	const malformed = `{"token":"` + canary + `","encodedJITConfig":"` + canary + `"`
+	// If an answer cannot be decoded, the error of the library has what the decoder
+	// did not read. That is only the end of a long answer, because the decoder reads
+	// some hundred bytes at once.
+	malformed := `{"id":x` + strings.Repeat(" ", 4096) + `,"token":"` + canary + `","encodedJITConfig":"` + canary + `"}`
 	operations := map[string]func(*fakeGitHub, *Provider) error{
 		"NewRunner": func(f *fakeGitHub, p *Provider) error {
 			_, err := p.NewRunner(f.t.Context(), testQueue, "onejob-1")

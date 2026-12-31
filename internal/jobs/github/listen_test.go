@@ -4,6 +4,7 @@ import (
 	"net/http"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -56,6 +57,42 @@ func TestQueues(t *testing.T) {
 			}
 		}
 	})
+}
+
+// Two runner sets of a repository need the same tokens. This is not in a bubble,
+// because a queue that waits for a mutex does not count as blocked.
+func TestTokenRequestHangs(t *testing.T) {
+	f := newFake(t)
+	cfg := f.config()
+	cfg.RunnerSets["large"] = RunnerSet{}
+	var hangs atomic.Bool
+	polled := make(chan struct{})
+	f.answer = func(request string, r *http.Request) (*http.Response, error) {
+		switch {
+		case request == "get token" && hangs.CompareAndSwap(false, true):
+			<-r.Context().Done()
+			return nil, r.Context().Err()
+		case request == "poll":
+			close(polled) // It panics if the other queue gets here.
+		}
+		return nil, nil
+	}
+	stop := f.run(f.provider(cfg))
+	select {
+	case <-polled:
+	case <-time.After(callTimeout / 2):
+		t.Error("a queue waits for the token of another one")
+	}
+	stop()
+	demands := 0
+	for _, event := range f.events {
+		if strings.Contains(event, " demand ") {
+			demands++
+		}
+	}
+	if !t.Failed() && demands != 1 {
+		t.Errorf("events = %q, want the demand of one queue", f.events)
+	}
 }
 
 func TestDemandAndCapacity(t *testing.T) {
@@ -220,7 +257,12 @@ func TestReconnect(t *testing.T) {
 			},
 			length: 20 * minute,
 			events: []string{"demand"},
-			want:   []string{"5m0s" + demand + "0"},
+		},
+		// The other session reports the demand, so this worker must not.
+		"session of another process": {
+			prepare: func(_ *fakeGitHub, s *fakeScaleSet) { s.session = "other" },
+			length:  20 * minute,
+			events:  []string{"demand"},
 		},
 		// The demand has to go in the middle of the wait.
 		"long rate limit": {

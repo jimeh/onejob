@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net/http"
 	"regexp"
 	"strings"
 	"time"
@@ -67,7 +68,8 @@ type Provider struct {
 // queue is a runner set in one repository.
 type queue struct {
 	id jobs.Queue
-	// client is shared by the queues of a repository.
+	// client belongs to this queue alone. While one call of a client gets a new
+	// token, all others wait for it.
 	client *scaleset.Client
 	log    *slog.Logger
 }
@@ -85,7 +87,20 @@ var (
 	imagePattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._/:@-]*$`)
 )
 
-// newProvider uses the default HTTP client of the library if client is nil.
+// newHTTPClient returns the default client of the library, but it also checks its
+// connections. Without that, an HTTP/2 connection that died silently gets every
+// new request, until the system gives it up after many minutes.
+func newHTTPClient() *http.Client {
+	transport := scaleset.DefaultTransport()
+	transport.HTTP2 = &http.HTTP2Config{
+		SendPingTimeout: 30 * time.Second,
+		PingTimeout:     15 * time.Second,
+	}
+	return &http.Client{Transport: transport, Timeout: scaleset.DefaultTimeout}
+}
+
+// newProvider gives each queue its own HTTP client, with its own connections, if
+// client is nil.
 func newProvider(cfg Config, client scaleset.HTTPClient) (*Provider, error) {
 	switch {
 	case cfg.ClientID == "":
@@ -125,30 +140,34 @@ func newProvider(cfg Config, client scaleset.HTTPClient) (*Provider, error) {
 
 	clear(seen)
 	for _, repository := range cfg.Repositories {
+		if !validRepository(repository) {
+			return nil, fmt.Errorf("github: %q is not a repository, such as owner/name", repository)
+		}
 		// Machines record the name of their queue, so a new spelling in the
 		// configuration must not change it.
 		name := strings.ToLower(repository)
-		if !validRepository(name) {
-			return nil, fmt.Errorf("github: %q is not a repository, such as owner/name", repository)
-		}
 		if seen[name] {
 			return nil, fmt.Errorf("github: repository %q is there twice", repository)
 		}
 		seen[name] = true
-		c, err := scaleset.NewClientWithGitHubApp(scaleset.ClientWithGitHubAppConfig{
-			GitHubConfigURL: "https://github.com/" + repository,
-			GitHubAppAuth: scaleset.GitHubAppAuth{
-				ClientID:       cfg.ClientID,
-				InstallationID: cfg.InstallationID,
-				PrivateKey:     cfg.PrivateKey,
-			},
-			SystemInfo: scaleset.SystemInfo{System: "onejob"},
-		}, scaleset.WithHTTPClient(client))
-		if err != nil {
-			// The rest was checked above. The error could contain a part of the key.
-			return nil, errors.New("github: the private key is not an RSA key in the PEM format")
-		}
 		for set := range cfg.RunnerSets {
+			httpClient := client
+			if httpClient == nil {
+				httpClient = newHTTPClient()
+			}
+			c, err := scaleset.NewClientWithGitHubApp(scaleset.ClientWithGitHubAppConfig{
+				GitHubConfigURL: "https://github.com/" + repository,
+				GitHubAppAuth: scaleset.GitHubAppAuth{
+					ClientID:       cfg.ClientID,
+					InstallationID: cfg.InstallationID,
+					PrivateKey:     cfg.PrivateKey,
+				},
+				SystemInfo: scaleset.SystemInfo{System: "onejob"},
+			}, scaleset.WithHTTPClient(httpClient))
+			if err != nil {
+				// The rest was checked above. The error could contain a part of the key.
+				return nil, errors.New("github: the private key is not an RSA key in the PEM format")
+			}
 			id := jobs.Queue{RunnerSet: set, Name: name}
 			p.queues[id] = &queue{
 				id: id, client: c, log: cfg.Logger.With("queue", name, "runner_set", set),
@@ -158,7 +177,6 @@ func newProvider(cfg Config, client scaleset.HTTPClient) (*Provider, error) {
 	return p, nil
 }
 
-// validRepository expects a repository in lower case.
 func validRepository(repository string) bool {
 	parts := repositoryPattern.FindStringSubmatch(repository)
 	if parts == nil {
@@ -166,7 +184,7 @@ func validRepository(repository string) bool {
 	}
 	owner, name := parts[1], parts[2]
 	// The library takes "enterprises/name" for an enterprise.
-	return owner != "enterprises" && owner != "." && owner != ".." && name != "." && name != ".."
+	return !strings.EqualFold(owner, "enterprises") && owner != "." && owner != ".." && name != "." && name != ".."
 }
 
 // SetupScript implements jobs.Provider.

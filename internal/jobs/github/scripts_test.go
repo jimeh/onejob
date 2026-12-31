@@ -45,8 +45,9 @@ exit 3
 	"docker": `#!/bin/bash
 echo "call: docker ${*//$'\n'/ }" >>/tmp/calls
 [[ -z $ACTIONS_RUNNER_INPUT_JITCONFIG ]] || echo "environment: $ACTIONS_RUNNER_INPUT_JITCONFIG" >>/tmp/calls
-[[ $* != */run.sh || -z $(cat) ]] || echo "the runner has input" >>/tmp/calls
-[[ -z $FAIL || $* != *"$FAIL"* ]]
+[[ $* != */run.sh* || -z $(cat) ]] || echo "the runner has input" >>/tmp/calls
+[[ -z $FAIL || $* != *"$FAIL"* ]] || exit 1
+[[ $* != *"/run.sh --version" ]] || printf 'some log\n%s\nExiting runner...\n' "${VERSION-2.339.1}"
 `,
 }
 
@@ -112,22 +113,24 @@ func TestSetupProgram(t *testing.T) {
 		wait   = "systemctl is-active apt-daily-upgrade.service"
 		pull   = "docker pull -q " + DefaultImage
 		copied = "cp -a /home/runner/. "
-		exists = " test -x /home/runner/run.sh"
-		starts = " /home/runner/bin/Runner.Listener --version"
+		starts = " " + DefaultImage + " /home/runner/run.sh --version"
+		broken = "the runner in the image does not start\n"
 	)
 	for name, tt := range map[string]struct {
 		env    []string
 		calls  []string
+		output string // the end of what the script writes
 		status string
 	}{
 		"with Docker": {
-			calls:  []string{stop, wait, wait, pull, copied, exists, starts},
+			calls:  []string{stop, wait, wait, pull, copied, starts},
+			output: "some log\n2.339.1\nExiting runner...\n",
 			status: "0",
 		},
 		"without Docker": {
 			env: []string{"NO_DOCKER=1"},
 			calls: []string{
-				stop, wait, wait, "apt-get update", "apt-get install -y", pull, copied, exists, starts,
+				stop, wait, wait, "apt-get update", "apt-get install -y", pull, copied, starts,
 			},
 			status: "0",
 		},
@@ -141,14 +144,29 @@ func TestSetupProgram(t *testing.T) {
 			calls:  []string{stop, wait, wait, pull, copied},
 			status: "1",
 		},
-		"image has no runner": {
-			env:    []string{"FAIL=test -x"},
-			calls:  []string{stop, wait, wait, pull, copied, exists},
+		"container of the runner does not start": {
+			env:    []string{"FAIL=--version"},
+			calls:  []string{stop, wait, wait, pull, copied, starts},
+			output: broken,
 			status: "1",
 		},
-		"runner does not work": {
-			env:    []string{"FAIL=--version"},
-			calls:  []string{stop, wait, wait, pull, copied, exists, starts},
+		// These end without an error.
+		"runner refuses to start": {
+			env:    []string{"VERSION=Must not run interactively with sudo"},
+			calls:  []string{stop, wait, wait, pull, copied, starts},
+			output: "some log\nMust not run interactively with sudo\nExiting runner...\n" + broken,
+			status: "1",
+		},
+		"runner has no version": {
+			env:    []string{"VERSION="},
+			calls:  []string{stop, wait, wait, pull, copied, starts},
+			output: broken,
+			status: "1",
+		},
+		"version only in the log": {
+			env:    []string{"VERSION=Version: 2.339.1"},
+			calls:  []string{stop, wait, wait, pull, copied, starts},
+			output: broken,
 			status: "1",
 		},
 	} {
@@ -156,6 +174,12 @@ func TestSetupProgram(t *testing.T) {
 			f := newFake(t)
 			out := runScript(t, f.provider(f.config()).SetupScript("small"), tt.env...)
 			wantCalls(t, out, tt.calls...)
+			if written, _, _ := strings.Cut(out, "call: "); !strings.HasSuffix(written, tt.output) {
+				t.Errorf("output of the script:\n%s\nwant at its end:\n%s", written, tt.output)
+			}
+			if strings.Contains(out, "the runner has input") {
+				t.Error("the runner has input")
+			}
 			if !strings.HasSuffix(out, "\nAPT::Periodic::Enable \"0\";\nexit status "+tt.status+"\n") {
 				t.Errorf("want the setting of apt and exit status %s:\n%s", tt.status, out)
 			}
@@ -172,6 +196,17 @@ func TestRunnerProgram(t *testing.T) {
 	}
 	out := runScript(t, runner.Script)
 	wantCalls(t, out, "--group-add 988 -e ACTIONS_RUNNER_INPUT_JITCONFIG -v")
+	for _, argument := range []string{
+		"--network host",
+		"-v /var/run/docker.sock:/var/run/docker.sock",
+		"-v /home/runner:/home/runner",
+		"-v /tmp:/tmp",
+		"-v /opt/hostedtoolcache:/opt/hostedtoolcache",
+	} {
+		if !strings.Contains(out, " "+argument+" ") {
+			t.Errorf("the container of the runner has no %q:\n%s", argument, out)
+		}
+	}
 	config := jitConfig(f.lastID)
 	if strings.Count(out, config) != 1 || !strings.Contains(out, "\nenvironment: "+config+"\n") {
 		t.Errorf("want the configuration of the runner only in the environment:\n%s", out)

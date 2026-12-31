@@ -585,11 +585,13 @@ scale sets at GitHub.
 ### Sessions
 
 Each queue has its own session with GitHub, and nothing that happens to one
-affects the others. After any error, the provider closes the session, waits and
-opens a new one. The wait begins at 1 second and doubles up to 1 minute. It
-starts at 1 second again after a poll that found nothing, or whose message was
-handled and acknowledged. If GitHub limits the rate of requests, the provider
-waits for as long as GitHub asks, but at most 1 hour.
+affects the others. It also has its own client of the library, because all calls
+of a client wait while one of them gets a new token. After any error, the
+provider closes the session, waits and opens a new one. The wait begins at 1
+second and doubles up to 1 minute. It starts at 1 second again after a poll that
+found nothing, or whose message was handled and acknowledged. If GitHub limits
+the rate of requests, the provider waits for as long as GitHub asks, but at most
+1 hour.
 
 GitHub allows one session per scale set. If onejob is killed, GitHub refuses a
 new session until the old one expires. That took less than a minute in a test.
@@ -600,10 +602,11 @@ each time.
 While GitHub cannot be reached, the demand of the queue stays as it was, because
 the pool deletes booting machines as soon as the demand falls. After 5 minutes
 without a new session or a successful poll, the provider reports a demand of 0
-once. Otherwise a repository on which the App is not installed anymore would
-hold machines forever. This happens between two attempts, so it can take a few
-minutes longer. Runners with a job are not affected, because GitHub refuses to
-remove them, or cannot be asked. The next session reports the demand again.
+once, if it reported one before. Otherwise a repository on which the App is not
+installed anymore would hold machines forever. This happens between two
+attempts, so it can take a few minutes longer. Runners with a job are not
+affected, because GitHub refuses to remove them, or cannot be asked. The next
+session reports the demand again.
 
 ### Calls and errors
 
@@ -617,8 +620,14 @@ was lost:
 - A runner can be gone because the first attempt removed it. It counts as
   removed.
 
-The library can also wait for a token that another call requests, without
-noticing that its own call was canceled. The provider then returns without it.
+The library can also wait for a token that another call of the queue requests,
+without noticing that its own call was canceled. The provider then returns
+without it.
+
+If nothing arrives on an HTTP/2 connection for 30 seconds, the provider sends a
+ping, and closes the connection if there is no answer within 15 seconds.
+Otherwise a connection that died silently would get every new request of the
+queue, and fail it, for many minutes.
 
 Errors of the library can contain credentials: the URL of the message queue, or
 parts of an answer that could not be decoded. The provider replaces every error
@@ -676,15 +685,17 @@ one of these steps does:
    [within 63 days of a new version](https://docs.github.com/en/actions/reference/runners/self-hosted-runners).
 4. It copies the files of the runner from the image to the machine, with their
    owners.
-5. It asks the runner for its version, in a container like the one that the
-   runner gets for a job.
+5. It starts the runner like for a job, in the same kind of container, but only
+   asks for its version. The output must have a line that is only a version.
 
 The last step is there because of a runner that cannot start. Its script would
 end like one that had a job, and the pool would create machine after machine.
-Now the setup fails, the error has the reason, and the target rests. This finds
-a missing file or library and an image for another architecture. It does not
-find a runner whose version GitHub refuses, because that one starts and then
-ends without a job. To notice it, a machine would have to report how its runner
+Now the setup fails, the error has the reason, and the target rests. The exit
+status is not enough, because `run.sh` hides most failures. This finds a missing
+file or library, an image for another architecture, a user that the runner
+refuses, and an entrypoint that does not run its command. It does not find a
+runner whose version GitHub refuses, because that one starts and then ends
+without a job. To notice it, a machine would have to report how its runner
 ended, and the interfaces have nothing for that yet.
 
 The script never restarts the machine or a service, and does not change the
@@ -693,8 +704,10 @@ firewall.
 Each runner set can name its image. The default is
 `ghcr.io/krystal/actions-runner`. An image needs:
 
-- the runner in `/home/runner`, with `run.sh`,
-- a user for the runner as its default user, and Bash,
+- the runner in `/home/runner`, with a `run.sh` that prints the version of the
+  runner on a line of its own if it gets `--version`,
+- a default user other than root, because the runner refuses to start as root,
+- Bash,
 - no entrypoint, or one that runs the command that it gets,
 - a Docker client, if jobs use Docker, and
 - the tool cache in `/opt/hostedtoolcache`, if it has one.

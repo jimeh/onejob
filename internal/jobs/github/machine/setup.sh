@@ -30,9 +30,11 @@ cp -a /home/runner/. /onejob/runner/
 [[ ! -d /opt/hostedtoolcache ]] || cp -a /opt/hostedtoolcache/. /onejob/toolcache/'
 
 # A runner that cannot start would exit without a job, which looks like success.
-# The machine must fail here instead.
-if ! runner test -x /home/runner/run.sh; then
-  echo "the image has no program /home/runner/run.sh"
+# The machine must fail here instead. run.sh hides most failures in its exit
+# status, so only the line with the version proves that the runner started.
+output=$(runner /home/runner/run.sh --version </dev/null) || true
+echo "$output"
+if ! grep -qxE '[0-9]+(\.[0-9]+)+' <<<"$output"; then
+  echo "the runner in the image does not start"
   exit 1
 fi
-runner /home/runner/bin/Runner.Listener --version

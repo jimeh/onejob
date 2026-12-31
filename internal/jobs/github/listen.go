@@ -51,13 +51,12 @@ type worker struct {
 	pool jobs.Pool
 	// answered is when GitHub last opened a session or answered a poll.
 	answered time.Time
-	// forgotten is true if the demand was set to 0 because that is too long ago.
-	forgotten bool
-	backoff   time.Duration
+	// reported is true while the pool has a demand from this worker.
+	reported bool
+	backoff  time.Duration
 }
 
 func (w *worker) run(ctx context.Context) {
-	w.answered = time.Now()
 	for ctx.Err() == nil {
 		session, err := w.open(ctx)
 		conflict := errors.Is(err, errConflict)
@@ -115,7 +114,8 @@ func (w *worker) open(ctx context.Context) (*scaleset.MessageSessionClient, erro
 		return session, errors.New("github: the session has no statistics")
 	}
 	w.log.Info("listening for jobs")
-	w.answer()
+	w.answered = time.Now()
+	w.reported = true
 	w.pool.SetDemand(w.id, statistics.TotalAssignedJobs)
 	return session, nil
 }
@@ -134,7 +134,7 @@ func (w *worker) listen(ctx context.Context, session *scaleset.MessageSessionCli
 		if err != nil {
 			return err
 		}
-		w.answer()
+		w.answered = time.Now()
 		if message != nil {
 			if err := w.handle(ctx, session, message); err != nil {
 				return err
@@ -172,11 +172,6 @@ func (w *worker) handle(
 	return err
 }
 
-func (w *worker) answer() {
-	w.answered = time.Now()
-	w.forgotten = false
-}
-
 func (w *worker) nextDelay(err error) time.Duration {
 	w.backoff = min(max(minBackoff, 2*w.backoff), maxBackoff)
 	if e, ok := errors.AsType[*callError](err); ok && errors.Is(e, errRateLimit) {
@@ -192,14 +187,14 @@ func (w *worker) nextDelay(err error) time.Duration {
 // wait also gives up the demand when it gets too old. Until then it is kept,
 // because the pool deletes machines at once when it falls. But a repository that
 // never answers again must not hold machines forever. The next session reports
-// the demand again.
+// the demand again. A worker that never had a session has nothing to give up.
 func (w *worker) wait(ctx context.Context, delay time.Duration) {
 	end := time.Now().Add(delay)
-	if old := w.answered.Add(keepDemand); !w.forgotten && !old.After(end) {
+	if old := w.answered.Add(keepDemand); w.reported && !old.After(end) {
 		if !sleepUntil(ctx, old) {
 			return
 		}
-		w.forgotten = true
+		w.reported = false
 		w.pool.SetDemand(w.id, 0)
 	}
 	sleepUntil(ctx, end)
