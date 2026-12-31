@@ -112,6 +112,8 @@ type world struct {
 	coming []*vm // machines whose Create has not returned
 	nextID map[string]int
 	calls  []call
+	// reason is why no machine is ready, if it is set.
+	reason string
 	// before and after run around the effect of a call. They can delay it or make
 	// it fail.
 	before, after map[string]hook
@@ -459,8 +461,8 @@ func (w fakeCompute) Check(ctx context.Context, m compute.Machine) (compute.Stat
 		return compute.Status{}, err
 	}
 	w.mu.Lock()
-	var status compute.Status
-	if v := w.reach("Check", m); v != nil && !time.Now().Before(v.readyAt) {
+	status := compute.Status{Reason: w.reason}
+	if v := w.reach("Check", m); v != nil && w.reason == "" && !time.Now().Before(v.readyAt) {
 		status = compute.Status{Ready: true, Queue: v.record}
 	}
 	w.mu.Unlock()
@@ -585,6 +587,12 @@ func (w *world) setAfter(op string, h hook) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	w.after[op] = h
+}
+
+func (w *world) setReason(reason string) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.reason = reason
 }
 
 func (w *world) setHidden(name string, hidden bool) {
@@ -805,6 +813,20 @@ func (w *world) wantAtMost(when, set, op string, limit int) {
 	w.t.Helper()
 	if got := w.countIn(set, op); got > limit {
 		w.t.Errorf("%s: %d calls of %s for %s, want at most %d", when, got, op, set, limit)
+	}
+}
+
+// wantLogged checks how many lines of the log have all of the parts.
+func (p testPool) wantLogged(t *testing.T, when string, want int, parts ...string) {
+	t.Helper()
+	got := 0
+	for line := range strings.Lines(p.logs.String()) {
+		if !slices.ContainsFunc(parts, func(part string) bool { return !strings.Contains(line, part) }) {
+			got++
+		}
+	}
+	if got != want {
+		t.Errorf("%s: %d lines with %q, want %d", when, got, parts, want)
 	}
 }
 

@@ -116,7 +116,7 @@ func bootWith(t *testing.T, sources []netip.Prefix, setup, prepare string, flags
 			Address: netip.MustParseAddr("127.0.0.1"),
 		},
 		t:       t,
-		config:  Config{KeyFile: filepath.Join(t.TempDir(), "key"), AllowedSources: sources},
+		config:  Config{Key: newKey(t), AllowedSources: sources},
 		stopped: make(chan struct{}),
 	}
 	userData, err := m.provider().UserData(m.Name, setup)

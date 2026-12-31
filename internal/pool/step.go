@@ -49,7 +49,11 @@ func (p *Pool) expire(now time.Time) {
 		if reason := p.unusable(m, now); reason != "" {
 			if m.phase == booting {
 				// The setup may be broken, or the machine cannot be reached.
-				m.log.Warn("machine was never ready", "reason", reason)
+				log := m.log
+				if m.reason != "" {
+					log = log.With("last_check", m.reason)
+				}
+				log.Warn("machine was never ready", "reason", reason)
 				p.fail(m.set, m.target, now)
 				if m.State == compute.StateStopped {
 					m.failed = true

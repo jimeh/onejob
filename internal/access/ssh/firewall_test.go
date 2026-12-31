@@ -2,7 +2,6 @@ package ssh
 
 import (
 	"net/netip"
-	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -215,9 +214,7 @@ pubkeyauthentication yes
 
 // The other tests only use the default port on the machine.
 func TestFirewallPort(t *testing.T) {
-	p, err := New(Config{
-		KeyFile: filepath.Join(t.TempDir(), "key"), AllowedSources: everyone, Port: 2222,
-	})
+	p, err := New(Config{Key: newKey(t), AllowedSources: everyone, Port: 2222})
 	if err != nil {
 		t.Fatal(err)
 	}

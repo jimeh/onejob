@@ -22,6 +22,9 @@ const taskInterval = 5 * time.Second
 func (d *Driver) Delete(ctx context.Context, id string) error {
 	var reason string // why the machine still exists, if that takes time
 	var deleted bool  // since the last wait
+	// underway is set once this call knows that the deletion only needs more time.
+	// Unlike the reason, it stays set.
+	var underway bool
 	for {
 		m, err := d.machine(ctx, id)
 		switch {
@@ -31,7 +34,12 @@ func (d *Driver) Delete(ctx context.Context, id string) error {
 			// The answer does not show whose it is. Someone can have taken it over.
 			return fmt.Errorf("krystal: %w", errNotOurs)
 		case isTrashed(err):
-			reason, err = d.purge(ctx, id, err)
+			var purge task
+			purge, reason, err = d.purge(ctx, id, err)
+			if purge.ID != "" {
+				underway = true
+				reason, err = d.awaitPurge(ctx, purge)
+			}
 		case err == nil:
 			reason, err = d.building(ctx, m)
 			switch {
@@ -41,18 +49,23 @@ func (d *Driver) Delete(ctx context.Context, id string) error {
 			default:
 				err = d.trash(ctx, id)
 				deleted = true
+				underway = underway || err == nil
 			}
 		}
 		if err == nil && reason != "" {
+			underway = true
 			err = wait(ctx, pollInterval)
 			deleted = false
 		}
 		switch {
 		case err == nil:
-		case ctx.Err() != nil && reason != "":
-			return fmt.Errorf("krystal: cannot delete the machine yet: %s: %w", reason, err)
-		default:
+		case !underway || !errors.Is(err, ctx.Err()):
 			return err
+		case reason != "":
+			return fmt.Errorf("krystal: cannot delete the machine yet: %s: %w: %w",
+				reason, compute.ErrDeleting, err)
+		default:
+			return fmt.Errorf("%w: %w", compute.ErrDeleting, err)
 		}
 	}
 }
@@ -91,23 +104,22 @@ func (d *Driver) trash(ctx context.Context, id string) error {
 	return err
 }
 
-// purge deletes the machine for good, given the answer that it is in the trash. It
-// returns a reason if that did not work yet. The task fails while the machine
-// still stops.
-func (d *Driver) purge(ctx context.Context, id string, inTrash error) (string, error) {
+// purge requests to delete the machine for good, given the answer that it is in the
+// trash. It returns the task that does it, or a reason why there is none yet.
+func (d *Driver) purge(ctx context.Context, id string, inTrash error) (task, string, error) {
 	answer, _ := errors.AsType[*apiError](inTrash)
 	var detail struct {
 		TrashObject *trashObject `json:"trash_object"`
 	}
 	if json.Unmarshal(answer.detail, &detail) != nil {
-		return "", fmt.Errorf("krystal: get machine: %w", errAnswer)
+		return task{}, "", fmt.Errorf("krystal: get machine: %w", errAnswer)
 	}
 	o := detail.TrashObject
 	if o == nil {
-		return "its trash object is not known", nil
+		return task{}, "its trash object is not known", nil
 	}
 	if o.ID == "" || o.ObjectID != id || o.ObjectType != typeVirtualMachine {
-		return "", errors.New("krystal: the trash object is not the one of the machine")
+		return task{}, "", errors.New("krystal: the trash object is not the one of the machine")
 	}
 
 	const operation = "purge machine"
@@ -119,21 +131,18 @@ func (d *Driver) purge(ctx context.Context, id string, inTrash error) (string, e
 	switch {
 	case isAnswer(err, http.StatusNotAcceptable, "task_queueing_error"),
 		isAnswer(err, http.StatusNotFound, "trash_object_not_found"):
-		return "the purge was not accepted", nil
+		return task{}, "the purge was not accepted", nil
 	case err != nil:
-		return "", err
+		return task{}, "", err
 	case purged.Task.ID == "":
-		return "", fmt.Errorf("krystal: %s: %w", operation, errAnswer)
+		return task{}, "", fmt.Errorf("krystal: %s: %w", operation, errAnswer)
 	}
-	status, err := d.awaitTask(ctx, purged.Task)
-	if err != nil || status == "completed" {
-		return "", err
-	}
-	return "the purge has " + status, nil
+	return purged.Task, "", nil
 }
 
-// awaitTask waits until the task has ended and returns its status.
-func (d *Driver) awaitTask(ctx context.Context, t task) (string, error) {
+// awaitPurge waits until the task has ended. It returns a reason if the task failed,
+// which it does while the machine still stops.
+func (d *Driver) awaitPurge(ctx context.Context, t task) (string, error) {
 	const operation = "get task"
 	id := t.ID
 	for t.Status != "completed" && t.Status != "failed" {
@@ -151,5 +160,8 @@ func (d *Driver) awaitTask(ctx context.Context, t task) (string, error) {
 			return "", fmt.Errorf("krystal: %s: %w", operation, errAnswer)
 		}
 	}
-	return t.Status, nil
+	if t.Status == "failed" {
+		return "the purge has failed", nil
+	}
+	return "", nil
 }

@@ -63,6 +63,14 @@ type machine struct {
 	// failed is set if Create failed but made the machine anyway, or if the
 	// machine stopped before it was ever ready.
 	failed bool
+	// reason is why the machine is not ready, if the last check said so, and
+	// reasonSince is when the first check in a row did. warned is set once the log
+	// has it.
+	reason      string
+	reasonSince time.Time
+	warned      bool
+	// deletingSince is when Delete was first called.
+	deletingSince time.Time
 	// askedAt is when RemoveRunner was last called, or when the runner started.
 	askedAt time.Time
 

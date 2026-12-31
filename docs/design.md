@@ -1,9 +1,8 @@
 # Design
 
-This describes the intended design. The pool, the provider interfaces, the jobs
-provider for GitHub Actions, access over SSH, the layer for virtual machines and
-the driver for Krystal Cloud exist. There is no daemon yet. The interfaces may
-change once it uses them.
+This describes how onejob works and why. [Setup](setup.md) and
+[Configuration](configuration.md) are for those who run it. The project is
+young, so the interfaces may still change.
 
 ## Overview
 
@@ -57,6 +56,64 @@ The pool knows nothing about user data, addresses or SSH. A provider that needs
 something to reach a machine returns it with the machine as a handle, which the
 pool passes back without looking at it. A running machine that has no address
 yet is reported as pending.
+
+## Daemon
+
+`onejob run` reads the config, puts the parts together, takes the lock that is
+described below, and then runs the pool and all jobs providers. Nothing contacts
+a service before the whole config is valid. `onejob check` does the same up to
+the lock. It works offline and changes nothing, so it can run next to the
+daemon. It does not ask the services, because a request cannot show that a token
+may create and purge machines, and the log of `run` shows missing scopes and
+refused requests within seconds.
+
+**One process.** While it runs, onejob holds a lock (`flock`) on the file that
+has the SSH key, which is the config file if the key is in there. That key
+identifies the installation, so no other setting is needed. A second process
+fails before it sends a request. Without the lock, it would delete the idle
+machines of the first one. The lock is only a guard against an accident, and has
+limits:
+
+- It does not help if the processes run on different computers.
+- If the file cannot be locked for another reason, such as a file system without
+  locks, onejob logs a warning and goes on.
+- A file that is replaced by renaming another one over it is a new file, which
+  is not locked. Many editors do that to a config, so a key file of its own is
+  better. If onejob can read its config again while it runs, it will have to
+  lock the new file before it uses it.
+
+**Stopping.** After SIGINT or SIGTERM, nothing new is started. onejob ends once
+the calls in progress have ended, and jobs that run go on. The next process
+takes the machines over, as described under [Restart](#restart). Further signals
+change nothing, because ending at once could cut the creation of a machine or
+the start of a runner in half. SIGHUP is ignored. So is SIGPIPE, because onejob
+would otherwise end in the middle of a call when nobody reads its log anymore.
+
+If a jobs provider ends although it should run, its queues would get no machines
+without a word. onejob then logs an error, stops in the same way, and exits with
+1, so that a supervisor starts it again.
+
+### Config file
+
+The config is one file in YAML or TOML. Both have the same structure. The
+parsers only turn the file into maps, lists and values, and `internal/config`
+reads those. The two formats can therefore not differ in what they accept.
+
+- The settings of a service are in a table with its name, such as `krystal`, and
+  there is no `type` setting. Another service gets a table of its own, and what
+  it does not know is an error.
+- Unknown, repeated and missing settings are errors, and so are values of
+  another type. All problems that `internal/config` finds are reported at once.
+  The parts then check their own settings.
+- An error names the setting, but never its value. Someone can put a secret in
+  the wrong place, so this also applies to the names of unknown settings that
+  could be one, to paths of files that cannot be opened, and to errors of the
+  parsers, of which only the line is shown.
+- Each secret is in the config or in a file of its own. If others have access to
+  such a file or its group can change it, onejob logs a warning.
+
+The times of the pool that only tune how it works, such as the time between two
+lists, are not in the config file.
 
 ## Life of a machine
 
@@ -308,7 +365,9 @@ How a provider can answer depends on the CI system:
 - **Never leak a machine.** At startup and every 10 seconds, the pool lists the
   machines of every compute config. It deletes those that are stopped, and those
   older than the maximum lifetime of 12 hours. A failed deletion is repeated
-  until it succeeds.
+  until it succeeds. The log has an error for each failure. If the provider is
+  certain that the deletion is on its way and only needs more time, the pool
+  logs that as information for the first 10 minutes, and as an error after that.
 - **Never delete a machine that may have a job.** The pool deletes a machine
   that was given to a queue only if it is stopped, if its runner was removed, or
   if it reached the maximum lifetime. The lifetime is a hard limit and the only
@@ -321,11 +380,15 @@ How a provider can answer depends on the CI system:
   stopped. A job that starts at once then has at least 8 hours. A job that a
   waiting runner picks up later has less.
 - **Never wait for a broken machine.** A new machine that is not ready after 10
-  minutes is replaced. The pool logs a warning, because the cause may be a
-  firewall or a wrong port, and nothing else shows that. This does not apply to
+  minutes is replaced, and the pool logs a warning. This does not apply to
   machines of an earlier process, because they may have a runner. One that never
   becomes ready keeps its place until the maximum lifetime, unless someone
-  deletes it at the compute service.
+  deletes it at the compute service. The cause may be a firewall or a wrong
+  port. A compute provider can therefore give a reason why a machine is not
+  ready. If all checks of 5 minutes in a row had one, the pool logs the last one
+  as a warning, for new machines and for those of an earlier process. It is also
+  in the warning about a machine that is replaced. A machine normally answers
+  after about 100 seconds, so this causes no false alarm.
 - **Never interrupt a job by restarting.** Before a machine starts a runner, it
   records locally which queue it was given to. After a restart, the pool finds
   the machine again and reads that record. A machine with a queue covers one job
@@ -346,13 +409,15 @@ How a provider can answer depends on the CI system:
   compute service or the key of the GitHub App, only a runner credential that is
   valid for one job.
 
-The times above are defaults of the pool.
+The times above are defaults of the pool. The 5 minutes until the warning about
+a machine that is not ready are half of the time that it may take.
 
 ## Restart
 
 The compute service is the source of truth for which machines exist, and each
 machine for the queue that it was given to, so there is no database. The SSH key
-must survive a restart. Only one onejob process may run per installation.
+must survive a restart. Only one onejob process may run per installation, which
+a [lock](#daemon) enforces on the same computer.
 
 **Names.** A machine is called `onejob-<config tag>-<set tag>-<random>`. The
 first tag is made from the name of the compute config, the second one from the
@@ -458,17 +523,18 @@ call, so nothing of onejob is installed that could have another version after an
 upgrade. The machine keeps its state in `/var/lib/onejob`. Only the format of
 those files must stay compatible.
 
-**Identity.** onejob has one Ed25519 key, in a file that it creates if there is
-none. The host key of each machine is derived from that key and the name of the
-machine, and is part of its user data. onejob therefore knows which host key to
-expect, also after a restart, and never trusts an unknown one. This matters
-because addresses are reused, and a start sends a credential. A job can read the
-user data of its own machine. It finds the host key of that machine and the
-public key of onejob there, which do not help to reach or impersonate another
-machine. Users of the API of the compute service can read them too, but they can
-already delete or replace the machine. If the key file is lost, no existing
-machine can be reached. Each one stays until it stops or reaches the maximum
-lifetime.
+**Identity.** onejob has one Ed25519 key, which the operator creates. onejob
+does not do it, because with a key that is created silently, a wrong path or a
+missing mount would leave all running machines unreachable without a word. The
+host key of each machine is derived from that key and the name of the machine,
+and is part of its user data. onejob therefore knows which host key to expect,
+also after a restart, and never trusts an unknown one. This matters because
+addresses are reused, and a start sends a credential. A job can read the user
+data of its own machine. It finds the host key of that machine and the public
+key of onejob there, which do not help to reach or impersonate another machine.
+Users of the API of the compute service can read them too, but they can already
+delete or replace the machine. If the key is lost, no existing machine can be
+reached. Each one stays until it stops or reaches the maximum lifetime.
 
 **Setup.** The setup script runs once, as root, and the machine records its exit
 status. The machine is not ready before that status is 0. If the script fails,
@@ -507,7 +573,10 @@ loads this one again.
 
 Two limits are accepted. If the address of onejob changes, it cannot reach the
 machines that exist, and each stays until it stops or reaches the maximum
-lifetime. And a job has root, so it can remove the firewall of its own machine.
+lifetime. If onejob cannot connect to a machine, the check therefore gives a
+reason that names the port and what to look at: the allowed sources and the
+firewall of the compute service. And a job has root, so it can remove the
+firewall of its own machine.
 
 **sshd.** A file in `/etc/ssh/sshd_config.d` allows root to log in with a key,
 and turns passwords off. It wins over most settings of other files there, but
@@ -1122,6 +1191,10 @@ ended. It does not wait for a machine that is more than 5 minutes old, so that a
 build that hangs cannot keep the machine forever. If the time for the call runs
 out first, `Delete` returns an error, and the pool tries again. This is common
 for a machine that has just been created, because it boots for longer than that.
+The error therefore wraps `compute.ErrDeleting` if this call has seen a reason
+to wait, or if Krystal has accepted a deletion or a purge from it. This also
+applies if the time runs out during a request or in the delay after a rate
+limit. All other errors are real ones from the start.
 
 The API accepts a purge while the machine is still stopping, but the task then
 fails and the machine stays in the trash. This took up to 51 seconds in tests.
@@ -1189,6 +1262,10 @@ way to count the jobs of a queue, a runner that exits after one job, and a safe
 way to remove a runner that has no job. After a restart, the name of the queue
 comes from the machine, where a job could have changed it. The provider must not
 trust it, and returns an error if it does not serve that queue.
+
+A compute provider can help the operator in two ways. A check can say why a
+machine is not ready, without any text from the machine. The error of a deletion
+can say that it only needs more time.
 
 Calls must end when they are told to, because onejob waits for them before it
 stops. Settings that only one provider has stay in the configuration of that

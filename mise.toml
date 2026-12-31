@@ -18,8 +18,8 @@ description = "Install the pinned tools and the git hooks"
 run = ["mise install", "lefthook install"]
 
 [tasks.build]
-description = "Compile all packages"
-run = "go build ./..."
+description = "Compile all packages and build bin/onejob"
+run = ["go build ./...", "go build -o bin/onejob ./cmd/onejob"]
 
 [tasks.test]
 description = "Run the tests with the race detector"
