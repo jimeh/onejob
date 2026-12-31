@@ -576,14 +576,22 @@ There are two ways to choose the repositories of a provider:
 - `Repositories` lists them. Installing the App on another repository does not
   enable onejob for it. An empty list is an error.
 - `Discover` serves the repositories that the installation of the App has access
-  to, and notices changes while onejob runs. It has to be turned on. `private`
-  serves those that are not public, which includes internal ones. A public one
-  is only served if `Repositories` lists it too. `all` serves the public ones as
-  well.
+  to, and notices changes while onejob runs. It has to be turned on.
 
-Public repositories need a choice of their own, because everyone can propose a
-change to one, and its workflow may then run on a machine. GitHub recommends
-self-hosted runners only for private repositories.
+Prefer the list. `Discover` is meant for a personal account with a small number
+of repositories, because GitHub has no runners for a whole personal account. It
+is not well suited for many repositories. Each one needs its own scale sets,
+sessions and connections, even if it never has a job, and it takes longer until
+all of them are served, as described [below](#growth-and-limits-of-github). The
+provider logs a warning if there are more than 60 queues. For an organization, a
+scale set of the organization would serve all its repositories with a single
+session for each runner set. The provider does not support that yet.
+
+`Discover` skips public repositories. Everyone can propose a change to one, and
+its workflow may then run on a machine. GitHub recommends self-hosted runners
+only for private repositories. `DiscoverPublic` turns them on. Without it, a
+public repository is only served if `Repositories` lists it too. Internal ones
+do not count as public.
 
 With `Discover`, archived and disabled repositories are never served, not even
 if they are listed, because they cannot run jobs. If `Repositories` has a name
@@ -592,12 +600,13 @@ does not serve it. There is no list of exceptions. The installation of the App
 can exclude repositories, and so can using `Repositories` alone.
 
 **Reading the list.** With `Discover`, the provider asks GitHub for all
-repositories of the installation when it starts, and again 1 minute after each
-answer. It first requests a new token that can only read metadata. The list has
-pages of 100 repositories, which are read one after another. After an error, the
-provider tries again after 1 second, which doubles up to 1 minute, or waits for
-as long as a rate limit lasts, but at most 1 hour. Until the first list was
-read, no repository is served.
+repositories of the installation when it starts, and again 90 seconds after each
+answer. `DiscoverInterval` changes that time, to 10 seconds or more. It first
+requests a new token that can only read metadata. The list has pages of 100
+repositories, which are read one after another. After an error, the provider
+tries again after 1 second, which doubles up to 1 minute, or waits for as long
+as a rate limit lasts, but at most 1 hour. Until the first list was read, no
+repository is served.
 
 A request that fails changes nothing. Neither does an answer that lacks the
 number of repositories or the list. An answer is complete if all pages have the
@@ -620,15 +629,16 @@ with a job are left to finish.
 **Renames.** GitHub keeps the ID of a repository when its name changes, so the
 provider knows that it is the same one. The name of its queues changes, because
 the library needs the new one. The provider closes the sessions, reports a
-demand of 0 for the old queues and opens new sessions for the new ones. That the
-scale sets survive a rename is an assumption. A repository that moves to another
-account leaves the installation.
+demand of 0 for the old queues and opens new sessions for the new ones. The
+scale sets survive a rename. A repository that moves to another account leaves
+the installation.
 
-Another repository can get the old name. It has another ID and therefore its own
-queues, so the pool never mistakes the machines of one for those of the other.
-The library only knows the name, so the provider requests its tokens for the ID
-of the repository. If the name moved and no list showed it yet, GitHub refuses
-the requests with such a token, instead of answering for the wrong repository.
+GitHub redirects the old name until another repository gets it. That one has
+another ID and therefore its own queues, so the pool never mistakes the machines
+of one for those of the other. The library only knows the name, so the provider
+requests its tokens for the ID of the repository. If the name moved and no list
+showed it yet, GitHub refuses the requests with such a token, instead of
+answering for the wrong repository.
 
 **Removing runners.** The pool can ask about a runner whose repository is not
 served anymore, or has another name now. The ID in the name of the queue decides
@@ -664,7 +674,7 @@ Requests to `api.github.com` count towards the limits of the installation:
 
 | Purpose                             | Requests                                                                             |
 | ----------------------------------- | ------------------------------------------------------------------------------------ |
-| List of N repositories (`Discover`) | 60 x (1 + N / 100, rounded up) an hour, so 120 for up to 100                         |
+| List of N repositories (`Discover`) | 40 x (1 + N / 100, rounded up) an hour, so 80 for up to 100, at 90 seconds           |
 | Queue                               | 3 when it starts, and 3 whenever its token expired, whose lifetime is not documented |
 | Queue that GitHub refuses           | about 4 attempts an hour                                                             |
 | Runners to remove from such a queue | 1 attempt a minute for the queue, mostly 1 or 2 requests                             |
@@ -721,8 +731,8 @@ These are accepted:
 - A public repository that `Repositories` lists has to be renamed there too.
 - The scale sets of a repository that is not served anymore stay, and jobs for
   them wait.
-- A repository that becomes public is still served for up to 1 minute, or for as
-  long as GitHub does not answer. A runner that waits already can take a job
+- A repository that becomes public is still served until the next list, or for
+  as long as GitHub does not answer. A runner that waits already can take a job
   until the pool has removed it.
 
 ### Scale sets

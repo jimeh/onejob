@@ -52,7 +52,8 @@ func (f *fakeGitHub) setBusy(runner string) {
 func (f *fakeGitHub) discovering() Config {
 	cfg := f.config()
 	cfg.Repositories = nil
-	cfg.Discover = DiscoverPrivate
+	cfg.Discover = true
+	cfg.DiscoverInterval = time.Minute
 	return cfg
 }
 
@@ -82,27 +83,27 @@ func (f *fakeGitHub) lastDemand() map[string]string {
 
 func TestDiscover(t *testing.T) {
 	for _, tt := range []struct {
-		discover Discover
-		listed   []string
-		want     []string
+		discover, public bool
+		listed           []string
+		want             []string
 	}{
-		{DiscoverNone, []string{"octo/private", "octo/listed"}, []string{"octo/listed", "octo/private"}},
+		{false, true, []string{"octo/private", "octo/listed"}, []string{"octo/listed", "octo/private"}},
 		{
-			DiscoverPrivate, nil,
+			true, false, nil,
 			[]string{"octo/internal#2", "octo/private#1"},
 		},
 		{
-			DiscoverPrivate,
+			true, false,
 			[]string{"octo/listed", "octo/archived"},
 			[]string{"octo/internal#2", "octo/listed#4", "octo/private#1"},
 		},
 		{
-			DiscoverAll,
+			true, true,
 			[]string{"octo/archived"},
 			[]string{"octo/internal#2", "octo/listed#4", "octo/private#1", "octo/public#3"},
 		},
 	} {
-		t.Run(fmt.Sprintf("%q %v", tt.discover, tt.listed), func(t *testing.T) {
+		t.Run(fmt.Sprintf("%t %t %v", tt.discover, tt.public, tt.listed), func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				f := newFake(t)
 				f.install(1, "Octo/Private", 0)
@@ -112,9 +113,9 @@ func TestDiscover(t *testing.T) {
 				f.install(5, "octo/archived", 0).archived = true
 				f.install(6, "octo/disabled", 0).disabled = true
 				cfg := f.config()
-				cfg.Discover, cfg.Repositories = tt.discover, tt.listed
+				cfg.Discover, cfg.DiscoverPublic, cfg.Repositories = tt.discover, tt.public, tt.listed
 				stop := f.run(f.provider(cfg))
-				f.after(90 * time.Second)
+				f.after(100 * time.Second)
 				var got []string
 				for name := range f.lastDemand() {
 					got = append(got, name)
@@ -123,10 +124,10 @@ func TestDiscover(t *testing.T) {
 				if !slices.Equal(got, tt.want) {
 					t.Errorf("served = %q, want %q", got, tt.want)
 				}
-				if tt.discover == DiscoverNone {
+				if !tt.discover {
 					f.wantEvents([]string{"list repositories"})
 				} else {
-					f.wantEvents([]string{"list repositories"}, "0s list repositories page=1", "1m0s list repositories page=1")
+					f.wantEvents([]string{"list repositories"}, "0s list repositories page=1", "1m30s list repositories page=1")
 				}
 				stop()
 			})
@@ -183,6 +184,33 @@ func TestPagesOfRepositories(t *testing.T) {
 			})
 		})
 	}
+}
+
+// The warning comes once, and again after there were fewer.
+func TestManyRepositories(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := newFake(t)
+		cfg := f.discovering()
+		cfg.RunnerSets["large"] = RunnerSet{}
+		for id := 1; id <= 30; id++ {
+			f.install(id, "octo/r"+strconv.Itoa(id), 0)
+		}
+		defer f.run(f.provider(cfg))()
+		wantWarnings := func(after time.Duration, want int) {
+			t.Helper()
+			f.after(after)
+			if got := strings.Count(f.log.String(), "not well suited"); got != want {
+				t.Errorf("after %s: %d warnings, want %d", after, got, want)
+			}
+		}
+		wantWarnings(30*time.Second, 0)
+		f.install(31, "octo/r31", 0)
+		wantWarnings(3*time.Minute+30*time.Second, 1)
+		f.uninstall(31)
+		wantWarnings(6*time.Minute+30*time.Second, 1)
+		f.install(31, "octo/r31", 0)
+		wantWarnings(8*time.Minute+30*time.Second, 2)
+	})
 }
 
 func TestRepositoriesChange(t *testing.T) {
@@ -707,8 +735,8 @@ func TestRequestsForGoneRepository(t *testing.T) {
 
 // GitHub limits the requests per minute, and each queue needs some to start.
 func TestStartsArePaced(t *testing.T) {
-	for _, discover := range []Discover{DiscoverNone, DiscoverPrivate} {
-		t.Run(string(discover), func(t *testing.T) {
+	for _, discover := range []bool{false, true} {
+		t.Run(strconv.FormatBool(discover), func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				f := newFake(t)
 				cfg := f.config()

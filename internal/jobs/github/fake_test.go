@@ -178,7 +178,7 @@ func (f *fakeGitHub) config() Config {
 
 func (f *fakeGitHub) provider(cfg Config) *Provider {
 	f.t.Helper()
-	f.discovers = cfg.Discover != DiscoverNone
+	f.discovers = cfg.Discover
 	p, err := newProvider(cfg, &http.Client{Transport: f})
 	if err != nil {
 		f.t.Fatal(err)

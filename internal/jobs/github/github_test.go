@@ -27,13 +27,12 @@ func TestNew(t *testing.T) {
 		t.Errorf("valid configuration: %v", err)
 	}
 
-	for _, discover := range []Discover{DiscoverPrivate, DiscoverAll} {
-		cfg := f.config()
-		cfg.Repositories = nil
-		cfg.Discover = discover
-		if _, err := New(cfg); err != nil {
-			t.Errorf("discover %s: %v", discover, err)
-		}
+	cfg := f.config()
+	cfg.Repositories = nil
+	cfg.Discover = true
+	cfg.DiscoverInterval = 10 * time.Second
+	if _, err := New(cfg); err != nil {
+		t.Errorf("discover: %v", err)
 	}
 
 	for name, tt := range map[string]struct {
@@ -47,7 +46,9 @@ func TestNew(t *testing.T) {
 		"no PEM":             {func(c *Config) { c.PrivateKey = canary }, "private key"},
 		"broken key":         {func(c *Config) { c.PrivateKey = strings.Replace(testKey(), "\nMII", "\n"+canary, 1) }, "private key"},
 		"no repository":      {func(c *Config) { c.Repositories = nil }, "no repository"},
-		"unknown discovery":  {func(c *Config) { c.Discover = "public" }, "not a way to discover"},
+		"only public":        {func(c *Config) { c.Repositories, c.DiscoverPublic = nil, true }, "no repository"},
+		"number as interval": {func(c *Config) { c.DiscoverInterval = 90 }, "at least 10s"},
+		"negative interval":  {func(c *Config) { c.DiscoverInterval = -time.Minute }, "at least 10s"},
 		"no runner set":      {func(c *Config) { c.RunnerSets = nil }, "no runner set"},
 		"repository twice":   {func(c *Config) { c.Repositories = []string{"octo/alpha", "Octo/Alpha"} }, "twice"},
 		"runner set twice":   {func(c *Config) { c.RunnerSets = map[string]RunnerSet{"a": {}, "A": {}} }, "two runner sets"},
@@ -78,7 +79,7 @@ func TestNew(t *testing.T) {
 	} {
 		cfg := f.config()
 		cfg.Repositories = append(cfg.Repositories, repository)
-		for _, cfg.Discover = range []Discover{DiscoverNone, DiscoverPrivate} {
+		for _, cfg.Discover = range []bool{false, true} {
 			if _, err := New(cfg); err == nil || !strings.Contains(err.Error(), "is not a repository") {
 				t.Errorf("repository %q: error = %v", repository, err)
 			}

@@ -54,7 +54,7 @@ func (p *Provider) Run(ctx context.Context, pool jobs.Pool) error {
 		return errors.New("github: Run was called before")
 	}
 	w := &workers{provider: p, pool: pool, running: map[jobs.Queue]*running{}}
-	if p.discover == DiscoverNone {
+	if !p.discover {
 		w.update(ctx)
 		<-ctx.Done()
 	} else {

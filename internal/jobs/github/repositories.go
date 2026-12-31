@@ -19,10 +19,11 @@ import (
 
 const (
 	apiHost = "api.github.com"
-	// discoverInterval is the time between two requests for the repositories.
-	discoverInterval = time.Minute
 	// pageSize is the largest one that GitHub allows.
 	pageSize = 100
+	// manyQueues is how many queues can get new tokens at once without reaching a
+	// limit of GitHub. All of them do after an outage.
+	manyQueues = 60
 )
 
 // repository is one that is or was served, or that the installation has access to.
@@ -49,7 +50,7 @@ func queueName(fullName string, id int64) string {
 // forged, so it is only compared with what GitHub or the configuration named. It
 // needs the lock.
 func (p *Provider) find(queue string) *repository {
-	if p.discover == DiscoverNone {
+	if !p.discover {
 		return p.repositories[queue]
 	}
 	_, id, _ := strings.CutLast(queue, "#")
@@ -168,7 +169,7 @@ func (p *Provider) servedQueues() map[jobs.Queue]bool {
 
 // allowsPublic decides whether a public repository is served.
 func (p *Provider) allowsPublic(name string) bool {
-	return p.discover == DiscoverAll || p.listed[name]
+	return p.discoverPublic || p.listed[name]
 }
 
 // discovery keeps the repositories up to date. Only the goroutine of Run uses it.
@@ -180,7 +181,9 @@ type discovery struct {
 	absent map[string]bool
 	// incomplete is true if the last list was not complete.
 	incomplete bool
-	numbers    numbers
+	// many is true if the last list led to more than manyQueues.
+	many    bool
+	numbers numbers
 }
 
 // numbers counts repositories. Those that are not active are archived or disabled,
@@ -209,7 +212,7 @@ func (d *discovery) run(ctx context.Context, w *workers) {
 		if ctx.Err() != nil {
 			return
 		}
-		delay := discoverInterval
+		delay := d.interval
 		if err != nil {
 			delay = failures.next(err)
 			d.log.Warn("cannot get the repositories from GitHub", "error", err, "delay", delay)
@@ -277,6 +280,14 @@ func (d *discovery) report(l listing, before, after map[string]string) {
 			"so none counts as missing until it is")
 	}
 	d.incomplete = !l.complete
+
+	queues := len(after) * len(d.images)
+	if queues > manyQueues && !d.many {
+		d.log.Warn("Discover is not well suited for this many repositories, because each "+
+			"one has its own sessions with GitHub",
+			"repositories", len(after), "queues", queues)
+	}
+	d.many = queues > manyQueues
 
 	names := map[string]bool{}
 	n := numbers{served: len(after)}

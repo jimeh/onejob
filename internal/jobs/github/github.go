@@ -50,27 +50,29 @@ type Config struct {
 	// Repositories are the names of the repositories, such as "owner/name". With
 	// Discover, a name here only makes a difference if the repository is public.
 	Repositories []string
-	// Discover also serves repositories that are not in Repositories.
-	Discover Discover
+	// Discover also serves all other repositories of the installation, except for
+	// public, archived and disabled ones. It is meant for the repositories of a
+	// personal account, and not well suited for many of them, because each one needs
+	// its own scale sets, sessions and connections.
+	Discover bool
+	// DiscoverPublic makes Discover serve public repositories too. Everyone can
+	// propose changes to those, and the workflows of such a change may run on a
+	// machine.
+	DiscoverPublic bool
+	// DiscoverInterval is the time between two requests of Discover for the
+	// repositories. The default is DefaultDiscoverInterval.
+	DiscoverInterval time.Duration
 	// RunnerSets are offered in every repository, under their names here.
 	RunnerSets map[string]RunnerSet
 	// Logger is optional.
 	Logger *slog.Logger
 }
 
-// Discover says which repositories of the installation are served without being
-// listed. Archived and disabled ones never are.
-type Discover string
-
 const (
-	// DiscoverNone serves only the repositories of the configuration.
-	DiscoverNone Discover = ""
-	// DiscoverPrivate serves all repositories of the installation that are not
-	// public.
-	DiscoverPrivate Discover = "private"
-	// DiscoverAll serves the public ones too. Everyone can propose changes to those,
-	// and the workflows of such a change may run on a machine.
-	DiscoverAll Discover = "all"
+	// DefaultDiscoverInterval is used if a Config has no DiscoverInterval.
+	DefaultDiscoverInterval = 90 * time.Second
+	// minDiscoverInterval protects the limits of GitHub from a wrong unit.
+	minDiscoverInterval = 10 * time.Second
 )
 
 // RunnerSet is a kind of runner.
@@ -83,7 +85,9 @@ type RunnerSet struct {
 type Provider struct {
 	// These do not change after New.
 	images         map[string]string // by runner set
-	discover       Discover
+	discover       bool
+	discoverPublic bool
+	interval       time.Duration   // of discover
 	listed         map[string]bool // the names in the configuration
 	installationID int64
 	jwt            scaleset.JWTProvider
@@ -148,9 +152,10 @@ func newProvider(cfg Config, client *http.Client) (*Provider, error) {
 		return nil, errors.New("github: the client ID is missing")
 	case cfg.InstallationID <= 0:
 		return nil, errors.New("github: the installation ID is missing or not valid")
-	case cfg.Discover != DiscoverNone && cfg.Discover != DiscoverPrivate && cfg.Discover != DiscoverAll:
-		return nil, fmt.Errorf("github: %q is not a way to discover repositories", cfg.Discover)
-	case len(cfg.Repositories) == 0 && cfg.Discover == DiscoverNone:
+	case cfg.DiscoverInterval != 0 && cfg.DiscoverInterval < minDiscoverInterval:
+		return nil, fmt.Errorf("github: the interval to discover repositories is %s, but must be at least %s",
+			cfg.DiscoverInterval, minDiscoverInterval)
+	case len(cfg.Repositories) == 0 && !cfg.Discover:
 		return nil, errors.New("github: there is no repository")
 	case len(cfg.RunnerSets) == 0:
 		return nil, errors.New("github: there is no runner set")
@@ -159,14 +164,20 @@ func newProvider(cfg Config, client *http.Client) (*Provider, error) {
 		cfg.Logger = slog.New(slog.DiscardHandler)
 	}
 
+	if cfg.DiscoverInterval == 0 {
+		cfg.DiscoverInterval = DefaultDiscoverInterval
+	}
+
 	p := &Provider{
 		images:         map[string]string{},
 		discover:       cfg.Discover,
+		discoverPublic: cfg.DiscoverPublic,
+		interval:       cfg.DiscoverInterval,
 		listed:         map[string]bool{},
 		installationID: cfg.InstallationID,
 		log:            cfg.Logger,
 		repositories:   map[string]*repository{},
-		loaded:         cfg.Discover == DiscoverNone,
+		loaded:         !cfg.Discover,
 		newClient: func() *http.Client {
 			if client == nil {
 				return newHTTPClient()
@@ -207,7 +218,7 @@ func newProvider(cfg Config, client *http.Client) (*Provider, error) {
 			return nil, fmt.Errorf("github: repository %q is there twice", fullName)
 		}
 		p.listed[name] = true
-		if cfg.Discover == DiscoverNone {
+		if !cfg.Discover {
 			p.repositories[name] = &repository{name: name, fullName: fullName, served: true}
 		}
 	}
