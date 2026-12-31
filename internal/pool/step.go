@@ -83,8 +83,8 @@ func (p *Pool) unusable(m *machine, now time.Time) string {
 	return ""
 }
 
-// track updates the place of a queue in the line, and since when it has more
-// runners than jobs.
+// track updates the place of a queue in the line, since when it has more runners
+// than jobs, and how many unused machines it needs.
 func (p *Pool) track(q *queue, now time.Time) {
 	covered := p.covered(q.set, q.name)
 
@@ -99,6 +99,17 @@ func (p *Pool) track(q *queue, now time.Time) {
 		q.surplusSince = time.Time{}
 	} else if q.surplusSince.IsZero() {
 		q.surplusSince = now
+	}
+
+	// When a job ends, the demand falls before its machine powers off. Until then,
+	// that machine seems to cover a job that still waits.
+	q.needed = min(q.needed, q.demand)
+	switch waiting := p.waiting(q); {
+	case waiting >= q.needed, covered == 0,
+		!q.lessSince.IsZero() && now.Sub(q.lessSince) >= p.cfg.RetireAfter:
+		q.needed, q.lessSince = waiting, time.Time{}
+	case q.lessSince.IsZero():
+		q.lessSince = now
 	}
 }
 
@@ -171,6 +182,7 @@ func (p *Pool) assign(ctx context.Context, now time.Time) {
 		m.phase = starting
 		m.queue = q.name
 		q.place = 0 // It joins the end of the line if it still waits.
+		q.needed = max(0, q.needed-1)
 		p.track(q, now)
 		p.newRunner(ctx, m, q)
 	}
@@ -213,7 +225,7 @@ func (p *Pool) shrink(now time.Time) {
 			p.trim(of(s), s.max-p.taken(of(s)))
 		}
 		if !p.held(s) {
-			p.trim(p.reliable(s, now), p.waitingIn(s)+s.min)
+			p.trim(p.reliable(s, now), p.neededIn(s)+s.min)
 		}
 	}
 }
@@ -347,7 +359,7 @@ func (p *Pool) roomMaker(now time.Time) func([]*target) bool {
 	needed := map[*set]int{}
 	for _, q := range p.queues {
 		if !p.recent(q.failedAt, now) {
-			needed[q.set] += p.waiting(q)
+			needed[q.set] += q.needed
 		}
 	}
 	planned := map[*service]int{}

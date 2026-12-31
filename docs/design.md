@@ -165,6 +165,12 @@ reduce the number of concurrent jobs. At full load there are fewer than `min`
 idle machines. Machines that are not needed are deleted, those that still boot
 first.
 
+When a job ends, the demand falls some seconds before its machine powers off.
+Until then, that machine seems to cover a job that still waits, and the machine
+that boots for that job seems to be one too many. While a queue has runners, the
+machines that it waits for are therefore kept for one more minute after fewer of
+its jobs wait. Otherwise each job that ends could cost another job its machine.
+
 A machine **covers** one job of the queue that it was given to. A queue with
 more jobs than machines waits in line. There is one line for all runner sets:
 

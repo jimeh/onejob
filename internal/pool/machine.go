@@ -175,12 +175,12 @@ func (p *Pool) waiting(q *queue) int {
 	return max(0, q.demand-p.covered(q.set, q.name))
 }
 
-// waitingIn returns how many jobs of the runner set have no machine yet.
-func (p *Pool) waitingIn(s *set) int {
+// neededIn returns for how many jobs of the runner set unused machines are kept.
+func (p *Pool) neededIn(s *set) int {
 	n := 0
 	for _, q := range p.queues {
 		if q.set == s {
-			n += p.waiting(q)
+			n += q.needed
 		}
 	}
 	return n

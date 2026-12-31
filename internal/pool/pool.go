@@ -96,6 +96,11 @@ type queue struct {
 	// surplusSince is when the queue got more runners than jobs. It is zero if
 	// it does not have more.
 	surplusSince time.Time
+	// needed is for how many of its jobs unused machines are kept. It falls later
+	// than the number of jobs that wait, and lessSince is when that became lower. It
+	// is zero if it is not.
+	needed    int
+	lessSince time.Time
 }
 
 // New returns a pool that does nothing until Run is called.
