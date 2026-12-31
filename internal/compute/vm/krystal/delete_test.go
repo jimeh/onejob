@@ -5,6 +5,7 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"slices"
 	"strings"
 	"testing"
 	"testing/synctest"
@@ -23,11 +24,12 @@ func deleteAll(t *testing.T, d *Driver, id string) {
 			return
 		}
 		if !errors.Is(err, context.DeadlineExceeded) {
-			t.Fatalf("Delete: %v", err)
+			t.Errorf("Delete: %v", err)
+			return
 		}
-		pass(10 * time.Second)
+		time.Sleep(10 * time.Second)
 	}
-	t.Fatal("the machine was never deleted")
+	t.Errorf("%s was never deleted", id)
 }
 
 func create(t *testing.T, d *Driver) vm.Machine {
@@ -51,8 +53,8 @@ func TestDelete(t *testing.T) {
 		if m.exists() || !other.exists() {
 			t.Errorf("exists = %v, want false; the other one = %v, want true", m.exists(), other.exists())
 		}
-		if got := c.count(""); got != 6 {
-			t.Errorf("%d requests, want 6", got)
+		if got := c.count(""); got != 7 {
+			t.Errorf("%d requests, want 7", got)
 		}
 		if err := d.Delete(limit(t, time.Minute), m.id); err != nil {
 			t.Errorf("deleting it again: %v", err)
@@ -149,6 +151,130 @@ func TestDeleteDuringBuild(t *testing.T) {
 	})
 }
 
+// Only a build that has certainly ended does not hold up the deletion.
+func TestDeleteBuildStates(t *testing.T) {
+	for state, ended := range map[string]bool{
+		"draft": false, "pending": false, "building": false, "new_state": false,
+		"complete": true, "failed": true,
+	} {
+		t.Run(state, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				c, d := newCloud(t)
+				m := create(t, d)
+				c.vms[0].state = "started"
+				pass(builtAfter) // so that the fake accepts the deletion
+				c.intercept["build"] = always(200,
+					`{"virtual_machine_build":{"id":"build_vm_1","state":"`+state+`"}}`)
+				err := d.Delete(limit(t, time.Minute), m.ID)
+				if (err == nil) != ended || (c.count("delete") > 0) != ended {
+					t.Errorf("error = %v after %d deletions, want a deletion: %v", err, c.count("delete"), ended)
+				}
+			})
+		})
+	}
+}
+
+// What the driver knows about a machine must last until its build has ended, also
+// if the machine appears late and others are created meanwhile.
+func TestDeleteKeepsBuild(t *testing.T) {
+	for name, delay := range map[string]time.Duration{"soon": 0, "late": 15 * time.Minute} {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				c, d := newCloud(t)
+				c.intercept["create"] = func(n int, next exchange, _ *http.Request) (*http.Response, error) {
+					resp, err := next()
+					if n == 1 {
+						c.vms[0].requested = c.vms[0].requested.Add(delay)
+						c.vms[0].created = c.vms[0].created.Add(delay)
+					}
+					return resp, err
+				}
+				_, err := d.Create(limit(t, createTimeout), createRequest())
+				if (err != nil) != (delay > 0) {
+					t.Fatalf("Create: %v", err)
+				}
+				pass(time.Until(c.vms[0].created))
+				create(t, d)
+				c.vms[0].state = "started"
+				deleteAll(t, d, c.vms[0].id)
+				if c.vms[0].exists() || c.leaked > 0 {
+					t.Errorf("exists = %v, %d machines left a disk behind", c.vms[0].exists(), c.leaked)
+				}
+			})
+		})
+	}
+}
+
+// Another call can delete the machine between the look at it and the deletion.
+func TestDeleteAtTheSameTime(t *testing.T) {
+	for name, move := range map[string]func(*fakeVM){
+		"in the trash": func(v *fakeVM) { v.deleted = time.Now() },
+		"gone":         func(v *fakeVM) { v.gone = time.Now() },
+	} {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				c, d := newCloud(t)
+				m := c.add(newName(), "stopped", time.Hour)
+				c.intercept["delete"] = func(_ int, next exchange, _ *http.Request) (*http.Response, error) {
+					move(m)
+					return next()
+				}
+				if err := d.Delete(limit(t, time.Minute), m.id); err != nil {
+					t.Errorf("Delete: %v", err)
+				}
+				c.wantEmpty()
+			})
+		})
+	}
+}
+
+// The driver must not use up the limit of requests if the machine is still there
+// after its deletion.
+func TestDeleteTakesEffectLate(t *testing.T) {
+	for name, tt := range map[string]struct {
+		status int
+		body   string
+	}{
+		"accepted":  {200, "{}"},
+		"not found": {404, `{"error":{"code":"virtual_machine_not_found"}}`},
+	} {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				c, d := newCloud(t)
+				m := c.add(newName(), "stopped", time.Hour)
+				start := time.Now()
+				c.intercept["delete"] = first(2, tt.status, tt.body)
+				if err := d.Delete(limit(t, time.Minute), m.id); err != nil {
+					t.Errorf("Delete: %v", err)
+				}
+				c.wantEmpty()
+				if got := c.times("delete", start); !slices.Equal(got, []int{0, 10, 20}) {
+					t.Errorf("deletions after %v seconds, want 0, 10 and 20", got)
+				}
+			})
+		})
+	}
+}
+
+// The error must not name a reason that is over.
+func TestDeleteReason(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		c, d := newCloud(t)
+		m := c.add(newName(), "allocating", time.Minute)
+		c.intercept["get"] = func(n int, next exchange, _ *http.Request) (*http.Response, error) {
+			if n == 2 {
+				m.state = "stopped"
+			}
+			return next()
+		}
+		err := d.Delete(limit(t, pollInterval+time.Second), m.id)
+		if !errors.Is(err, context.DeadlineExceeded) || !strings.Contains(err.Error(), "purge") ||
+			strings.Contains(err.Error(), "not booted") {
+			t.Errorf("error = %v, want only that the purge has not ended", err)
+		}
+	})
+}
+
 // A new process finds a machine that an old one moved to the trash.
 func TestDeleteResumes(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
@@ -172,10 +298,7 @@ func TestDeleteLostAnswer(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		c, d := newCloud(t)
 		m := c.add(newName(), "stopped", time.Hour)
-		c.intercept["delete"] = func(_ int, next exchange, _ *http.Request) (*http.Response, error) {
-			_, _ = next()
-			return nil, io.ErrUnexpectedEOF
-		}
+		c.intercept["delete"] = loseAnswer
 		if err := d.Delete(limit(t, time.Minute), m.id); !errors.Is(err, io.ErrUnexpectedEOF) {
 			t.Errorf("error = %v, want the lost connection", err)
 		}
@@ -219,6 +342,9 @@ func TestDeleteUnexpectedAnswers(t *testing.T) {
 		fails  bool // or else the next round succeeds
 	}{
 		"unknown 404": {"get", 404, `{"error":{"code":"route_not_found"}}`, true},
+		"no group": {
+			"get", 200, `{"virtual_machine":{"id":"vm_1","hostname":"a","state":"stopped","created_at":1}}`, true,
+		},
 		"trash object of another machine": {
 			"get", 406, inTrash(`{"id":"trash_vm_9","object_id":"vm_9","object_type":"VirtualMachine"}`), true,
 		},

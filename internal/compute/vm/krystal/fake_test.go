@@ -52,7 +52,9 @@ const (
 	builtAfter    = 50 * time.Second
 	allocateAfter = 53 * time.Second
 	startedAfter  = 70 * time.Second
-	purgeTime     = 4 * time.Second
+	purgeTime     = 9 * time.Second
+	// diskGoneFirst is how long a machine still exists after its disk was purged.
+	diskGoneFirst = 6 * time.Second
 	// stopTime is how long a machine needs to stop after it was deleted.
 	stopTime = 30 * time.Second
 )
@@ -64,8 +66,7 @@ type fakeVM struct {
 	state               string    // empty if it follows from the time of the request
 	requested           time.Time // zero if a test added it
 	created             time.Time
-	foreign             bool // onejob did not create it
-	noDisk              bool
+	foreign             bool      // onejob did not create it
 	running             bool      // it had power when it was deleted
 	deleted             time.Time // when it was moved to the trash
 	gone                time.Time // when its purge ends
@@ -88,6 +89,10 @@ func (v *fakeVM) exists() bool {
 	return !time.Now().Before(v.created) && (v.gone.IsZero() || time.Now().Before(v.gone))
 }
 
+func (v *fakeVM) hasDisk() bool {
+	return v.exists() && (v.gone.IsZero() || time.Now().Before(v.gone.Add(-diskGoneFirst)))
+}
+
 type fakeTask struct {
 	ends   time.Time
 	result string
@@ -105,9 +110,16 @@ type exchange func() (*http.Response, error)
 // something that is not its own.
 type cloud struct {
 	t *testing.T
-	// pageSize limits the pages, and noTotal leaves out their number.
+	// pageSize limits the pages, and noTotal leaves out their number and that of
+	// the items.
 	pageSize int
 	noTotal  bool
+	// ahead is how far the clock of Krystal is ahead of the local one. noDate
+	// leaves out the header that shows it.
+	ahead  time.Duration
+	noDate bool
+	// perMinute limits the requests of all drivers in each minute, if it is set.
+	perMinute int
 	// hangs makes builds stay as they are.
 	hangs bool
 	// intercept runs in place of an operation. It gets the number of the request,
@@ -122,6 +134,7 @@ type cloud struct {
 	requests       []request
 	specs          []buildspec.VirtualMachineSpec
 	leaked         int // disks and addresses that a deletion left behind
+	refused        int // requests beyond the limit
 }
 
 func newCloud(t *testing.T) (*cloud, *Driver) {
@@ -238,7 +251,11 @@ func (c *cloud) RoundTrip(req *http.Request) (*http.Response, error) {
 	c.mu.Lock()
 	c.requests = append(c.requests, request{op, time.Now()})
 	intercept := c.intercept[op]
+	tooMany := c.exceeded()
 	c.mu.Unlock()
+	if tooMany {
+		return refusal(429, "rate_limit_reached", nil), nil
+	}
 	next := func() (*http.Response, error) { return c.serve(op, req, body), nil }
 	if intercept != nil {
 		return intercept(c.count(op), next, req)
@@ -246,9 +263,33 @@ func (c *cloud) RoundTrip(req *http.Request) (*http.Response, error) {
 	return next()
 }
 
+// exceeded reports whether the last request was beyond the limit.
+func (c *cloud) exceeded() bool {
+	minute, n := time.Now().Truncate(time.Minute), 0
+	for _, r := range c.requests {
+		if !r.at.Before(minute) {
+			n++
+		}
+	}
+	if c.perMinute == 0 || n <= c.perMinute {
+		return false
+	}
+	c.refused++
+	return true
+}
+
+// serve has the usual effect of an operation and returns its answer.
 func (c *cloud) serve(op string, req *http.Request, body []byte) *http.Response {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	resp := c.operate(op, req, body)
+	if !c.noDate {
+		resp.Header.Set("Date", time.Now().Add(c.ahead).UTC().Format(http.TimeFormat))
+	}
+	return resp
+}
+
+func (c *cloud) operate(op string, req *http.Request, body []byte) *http.Response {
 	query := req.URL.Query()
 	switch op {
 	case "create":
@@ -272,7 +313,7 @@ func (c *cloud) serve(op string, req *http.Request, body []byte) *http.Response 
 		if refusal != nil {
 			return refusal
 		}
-		return answer(200, map[string]any{"virtual_machine": v.details()})
+		return answer(200, map[string]any{"virtual_machine": c.details(v)})
 	case "delete":
 		return c.delete(body)
 	case "trash":
@@ -293,7 +334,7 @@ func (c *cloud) serve(op string, req *http.Request, body []byte) *http.Response 
 	case "disks":
 		found := []any{map[string]any{"id": "disk_unused", "virtual_machine_disk": nil}}
 		for _, v := range c.vms {
-			if v.exists() && !v.noDisk {
+			if v.hasDisk() {
 				found = append(found, map[string]any{
 					"id": "disk_" + v.id, "virtual_machine_disk": map[string]any{
 						"virtual_machine": map[string]any{
@@ -310,14 +351,14 @@ func (c *cloud) serve(op string, req *http.Request, body []byte) *http.Response 
 	panic("unknown operation " + op)
 }
 
-func (v *fakeVM) details() map[string]any {
+func (c *cloud) details(v *fakeVM) map[string]any {
 	var group any
 	if v.group != "" {
 		group = map[string]any{"id": v.group}
 	}
 	return map[string]any{
 		"id": v.id, "hostname": v.hostname, "name": v.hostname, "state": v.powerState(),
-		"created_at": v.created.Unix(), "group": group,
+		"created_at": v.created.Add(c.ahead).Unix(), "group": group,
 		"ip_addresses": []any{
 			map[string]any{"address": "2001:db8::1"},
 			map[string]any{"address": "192.0.2.1"},
@@ -432,7 +473,7 @@ func (c *cloud) delete(body []byte) *http.Response {
 	v.running = v.powerState() == "started"
 	v.deleted = time.Now()
 	return answer(200, map[string]any{
-		"trash_object": v.trashObject(), "virtual_machine": v.details(),
+		"trash_object": v.trashObject(), "virtual_machine": c.details(v),
 	})
 }
 
@@ -467,12 +508,12 @@ func (c *cloud) page(req *http.Request, key string, items []any) *http.Response 
 	}
 	var page int
 	_, _ = fmt.Sscan(query.Get("page"), &page)
-	total := max(1, (len(items)+c.pageSize-1)/c.pageSize)
+	pages := (len(items) + c.pageSize - 1) / c.pageSize
 	from := min(max(page-1, 0)*c.pageSize, len(items))
 	part := items[from:min(from+c.pageSize, len(items))]
-	pagination := map[string]any{"current_page": page, "total_pages": total}
+	pagination := map[string]any{"current_page": page, "total_pages": pages, "total": len(items)}
 	if c.noTotal {
-		pagination["total_pages"] = nil
+		pagination["total_pages"], pagination["total"] = nil, nil
 	}
 	return answer(200, map[string]any{key: append([]any{}, part...), "pagination": pagination})
 }
@@ -516,4 +557,10 @@ func first(count, status int, body string) func(int, exchange, *http.Request) (*
 		}
 		return next()
 	}
+}
+
+// loseAnswer has the usual effect, but the driver does not get the answer.
+func loseAnswer(_ int, next exchange, _ *http.Request) (*http.Response, error) {
+	_, _ = next()
+	return nil, io.ErrUnexpectedEOF
 }

@@ -30,7 +30,7 @@ func (d *Driver) List(ctx context.Context) ([]vm.Machine, error) {
 		case err != nil:
 			return nil, err
 		}
-		machines[id] = m
+		machines[id] = m.Machine
 	}
 
 	// The trash comes last, so that a machine that moves there meanwhile is found.
@@ -64,23 +64,30 @@ func (d *Driver) trashed(ctx context.Context) (map[string]vm.Machine, error) {
 	}
 
 	type disk struct {
-		Attachment *struct {
+		Attachment nullable[struct {
 			VirtualMachine *struct {
 				ID   string `json:"id"`
 				FQDN string `json:"fqdn"`
 			} `json:"virtual_machine"`
-		} `json:"virtual_machine_disk"`
+		}] `json:"virtual_machine_disk"`
 	}
-	disks, err := list[disk](ctx, d, "list disks", "disks", "disk", nil)
+	const listDisks = "list disks"
+	disks, err := list[disk](ctx, d, listDisks, "disks", "disk", nil)
 	if err != nil {
 		return nil, err
 	}
 	machines := make(map[string]vm.Machine)
 	for _, disk := range disks {
-		if disk.Attachment == nil || disk.Attachment.VirtualMachine == nil {
+		attachment := disk.Attachment.value
+		if disk.Attachment.present && attachment == nil {
 			continue
 		}
-		v := disk.Attachment.VirtualMachine
+		// A machine that cannot be recognized would stay in the trash unnoticed.
+		if attachment == nil || attachment.VirtualMachine == nil || attachment.VirtualMachine.ID == "" ||
+			inTrash[attachment.VirtualMachine.ID] && attachment.VirtualMachine.FQDN == "" {
+			return nil, fmt.Errorf("krystal: %s: %w", listDisks, errAnswer)
+		}
+		v := attachment.VirtualMachine
 		hostname, _, _ := strings.Cut(v.FQDN, ".")
 		if !inTrash[v.ID] || !compute.IsName(d.cfg.Name, hostname) {
 			continue

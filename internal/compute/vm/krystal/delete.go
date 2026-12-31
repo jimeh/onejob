@@ -10,7 +10,6 @@ import (
 	"time"
 
 	"github.com/jimeh/onejob/internal/compute"
-	"github.com/jimeh/onejob/internal/compute/vm"
 )
 
 // taskInterval is the time between two looks at a task.
@@ -20,27 +19,29 @@ const taskInterval = 5 * time.Second
 // it there. Each round begins with what Krystal says about the machine, so that
 // another call, or another process, can continue at every point.
 func (d *Driver) Delete(ctx context.Context, id string) error {
-	var reason string // why the machine still exists
+	var reason string // why the machine still exists, if that takes time
+	var deleted bool  // since the last wait
 	for {
-		var next string // the reason to wait before the next round, if there is one
 		m, err := d.machine(ctx, id)
 		switch {
 		case isGone(err):
 			return nil
 		case isTrashed(err):
-			next, err = d.purge(ctx, id, err)
+			reason, err = d.purge(ctx, id, err)
 		case err == nil:
-			next, err = d.building(ctx, m)
-			if err == nil && next == "" {
+			reason, err = d.building(ctx, m)
+			switch {
+			case err != nil || reason != "":
+			case deleted:
+				reason = "its deletion has no effect yet"
+			default:
 				err = d.trash(ctx, id)
+				deleted = true
 			}
 		}
-		if err == nil && next == "" {
-			continue
-		}
-		if err == nil {
-			reason = next
+		if err == nil && reason != "" {
 			err = wait(ctx, pollInterval)
+			deleted = false
 		}
 		switch {
 		case err == nil:
@@ -54,30 +55,32 @@ func (d *Driver) Delete(ctx context.Context, id string) error {
 
 // building returns a reason if the machine may still be building. Its disk and an
 // IP address would remain, and nothing shows whose they were.
-func (d *Driver) building(ctx context.Context, m vm.Machine) (string, error) {
-	n := d.note(m.Name)
+func (d *Driver) building(ctx context.Context, m machine) (string, error) {
+	buildID := d.note(m.Name).build
 	switch {
-	case !n.young(m, time.Now()):
+	case !m.young():
 		return "", nil
 	case m.State == compute.StatePending:
 		return "it has not booted", nil
-	case n.build == "":
+	case buildID == "":
 		return "", nil
 	}
-	b, err := d.build(ctx, n.build)
-	if err != nil {
+	b, err := d.build(ctx, buildID)
+	if err != nil || b.State == "complete" || b.State == "failed" {
 		return "", err
 	}
-	switch b.State {
-	case "draft", "pending", "building":
-		return "its build has not ended", nil
-	}
-	return "", nil
+	return "its build has not ended", nil
 }
 
+// trash moves the machine to the trash. It is no error if another call was faster,
+// because the next look at the machine shows what happened.
 func (d *Driver) trash(ctx context.Context, id string) error {
-	return d.call(ctx, "delete machine", change(http.MethodDelete, pathMachine,
+	err := d.call(ctx, "delete machine", change(http.MethodDelete, pathMachine,
 		map[string]object{"virtual_machine": {id}}), nil)
+	if isGone(err) || isTrashed(err) {
+		return nil
+	}
+	return err
 }
 
 // purge deletes the machine for good, given the answer that it is in the trash. It

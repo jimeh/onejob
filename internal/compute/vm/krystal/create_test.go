@@ -133,15 +133,17 @@ func TestCreateOutcome(t *testing.T) {
 		answer     func(*http.Request) (*http.Response, error)
 		notCreated bool
 	}{
-		"400":              {withStatus(400, code), true},
-		"401":              {withStatus(401, code), true},
-		"403":              {withStatus(403, code), true},
-		"404":              {withStatus(404, code), true},
-		"422":              {withStatus(422, code), true},
+		"400":              {withStatus(400, code), false},
+		"401":              {withStatus(401, code), false},
+		"403":              {withStatus(403, code), false},
+		"404":              {withStatus(404, code), false},
+		"406":              {withStatus(406, code), false},
+		"409":              {withStatus(409, code), false},
+		"422":              {withStatus(422, code), false},
 		"400 without code": {withStatus(400, "{}"), false},
-		"422 host name in use": {withStatus(422, `{"error":{"code":"validation_error","detail":`+
-			`{"errors":["Hostname (`+name+`) is already in use"]}}}`), false},
-		"406":            {withStatus(406, code), false},
+		"code of another status": {
+			withStatus(403, `{"error":{"code":"organization_not_found"}}`), false,
+		},
 		"500":            {withStatus(500, code), false},
 		"503":            {withStatus(503, code), false},
 		"201 not JSON":   {withStatus(201, "<html>"), false},
@@ -173,6 +175,57 @@ func TestCreateOutcome(t *testing.T) {
 				}
 				if got := c.count("create"); got != 1 {
 					t.Errorf("%d build requests, want 1", got)
+				}
+			})
+		})
+	}
+}
+
+// These are the refusals that the API documents for the build request.
+func TestCreateRefused(t *testing.T) {
+	name := newName()
+	reasons := func(list string) string { return `{"errors":` + list + `}` }
+	for label, tt := range map[string]struct {
+		status     int
+		code       string
+		detail     string
+		notCreated bool
+	}{
+		"no token":          {400, "missing_api_token", "{}", true},
+		"invalid spec":      {400, "invalid_spec_xml", reasons(`"Made up"`), true},
+		"network":           {403, "unauthorized_network_for_api_token", "{}", true},
+		"invalid token":     {403, "invalid_api_token", "{}", true},
+		"capabilities":      {403, "invalid_capabilities_token", "{}", true},
+		"scope":             {403, "scope_not_granted", "{}", true},
+		"suspended":         {403, "organization_suspended", "{}", true},
+		"not activated":     {403, "organization_not_activated", "{}", true},
+		"permission":        {403, "permission_denied", "{}", true},
+		"organization":      {404, "organization_not_found", "{}", true},
+		"validation":        {422, "validation_error", reasons(`["Too small","Too big"]`), true},
+		"no detail":         {422, "validation_error", "null", false},
+		"no reasons":        {422, "validation_error", reasons(`[]`), false},
+		"reasons null":      {422, "validation_error", reasons(`null`), false},
+		"a reason is null":  {422, "validation_error", reasons(`["Too small",null]`), false},
+		"unreadable reason": {422, "validation_error", reasons(`["Too small",{"hostname":"in use"}]`), false},
+		"name in use":       {422, "validation_error", reasons(`["Too small","Hostname (` + name + `) is in use"]`), false},
+		"name escaped": {
+			422, "validation_error",
+			reasons(`["Hostname (` + strings.ReplaceAll(name, "-", `\u002d`) + `) is in use"]`), false,
+		},
+		"name in capitals": {
+			422, "validation_error", reasons(`["Hostname (` + strings.ToUpper(name) + `) is in use"]`), false,
+		},
+	} {
+		t.Run(label, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				c, d := newCloud(t)
+				c.intercept["create"] = always(tt.status,
+					`{"error":{"code":"`+tt.code+`","detail":`+tt.detail+`}}`)
+				req := createRequest()
+				req.Name = name
+				_, err := d.Create(limit(t, createTimeout), req)
+				if err == nil || errors.Is(err, compute.ErrNotCreated) != tt.notCreated {
+					t.Errorf("error = %v, want ErrNotCreated: %v", err, tt.notCreated)
 				}
 			})
 		})
@@ -212,7 +265,7 @@ func TestCreateTooManyRequests(t *testing.T) {
 	t.Run("no time left", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			c, d := newCloud(t)
-			c.intercept["create"] = always(429, "")
+			c.intercept["create"] = always(429, `{"error":{"code":"made_up"}}`)
 			start := time.Now()
 			_, err := d.Create(limit(t, createTimeout), createRequest())
 			if !errors.Is(err, compute.ErrNotCreated) {
@@ -251,7 +304,14 @@ func TestCreateAfterBuildRequest(t *testing.T) {
 			`{"virtual_machine_build":{"id":"build_vm_1","state":"failed"}}`), "failed"},
 		"build ends without a machine": {"build", always(200,
 			`{"virtual_machine_build":{"id":"build_vm_1","state":"complete"}}`), "complete"},
-		"failed looks at the build":   {"build", first(3, 500, ""), ""},
+		"failed looks at the build": {"build", first(3, 500, ""), ""},
+		"look that hangs": {"build", func(n int, next exchange, req *http.Request) (*http.Response, error) {
+			if n == 1 {
+				<-req.Context().Done()
+				return nil, req.Context().Err()
+			}
+			return next()
+		}, ""},
 		"failed looks at the list":    {"list", first(2, 404, ""), ""},
 		"failed looks at the machine": {"get", first(2, 503, ""), ""},
 		"never in the list":           {"list", always(200, `{"virtual_machines":[],`+page), "not in the list"},
@@ -279,18 +339,26 @@ func TestCreateAfterBuildRequest(t *testing.T) {
 	}
 }
 
-func TestCreateMachineOfAnotherGroup(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		c, d := newCloud(t)
-		c.intercept["create"] = func(_ int, next exchange, _ *http.Request) (*http.Response, error) {
-			resp, err := next()
-			c.vms[0].group = "vmg_other"
-			return resp, err
-		}
-		_, err := d.Create(limit(t, createTimeout), createRequest())
-		if !errors.Is(err, errNotOurs) || !errors.Is(err, context.DeadlineExceeded) ||
-			errors.Is(err, compute.ErrNotCreated) {
-			t.Errorf("error = %v, want one that says that the machine is not ours", err)
-		}
-	})
+func TestCreateAnotherMachine(t *testing.T) {
+	for name, change := range map[string]func(*fakeVM){
+		"another group": func(v *fakeVM) { v.group = "vmg_other" },
+		// The compute config may have a machine with that name too.
+		"another name": func(v *fakeVM) { v.hostname = newName() },
+	} {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				c, d := newCloud(t)
+				c.intercept["create"] = func(_ int, next exchange, _ *http.Request) (*http.Response, error) {
+					resp, err := next()
+					change(c.vms[0])
+					return resp, err
+				}
+				_, err := d.Create(limit(t, createTimeout), createRequest())
+				if !errors.Is(err, errNotOurs) || !errors.Is(err, context.DeadlineExceeded) ||
+					errors.Is(err, compute.ErrNotCreated) {
+					t.Errorf("error = %v, want one that says that the machine is not ours", err)
+				}
+			})
+		})
+	}
 }

@@ -61,6 +61,12 @@ func TestListTrash(t *testing.T) {
 		if got.ID != trashed.id || !got.CreatedAt.Equal(time.Now()) {
 			t.Errorf("got %+v, want %s, created now", got, trashed.id)
 		}
+
+		// Only a machine in the trash needs a name there.
+		c.intercept["disks"] = always(200, `{"disk":[{"virtual_machine_disk":null},`+
+			`{"virtual_machine_disk":{"virtual_machine":{"id":"vm_9","fqdn":""}}}],`+
+			`"pagination":{"total_pages":1}}`)
+		wantList(t, d, map[string]compute.State{running.hostname: compute.StateRunning})
 	})
 }
 
@@ -94,12 +100,46 @@ func TestListWhileMachinesMove(t *testing.T) {
 	}
 }
 
+// A machine that disappears between two pages moves another one out of view.
+func TestListWhilePagesMove(t *testing.T) {
+	for _, op := range []string{"list", "trash", "disks"} {
+		t.Run(op, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				c, d := newCloud(t)
+				c.pageSize = 2
+				want := make(map[string]compute.State)
+				for range 5 {
+					m := c.add(newName(), "started", time.Hour)
+					want[m.hostname] = compute.StateRunning
+					if op != "list" {
+						m.deleted = time.Now()
+						want[m.hostname] = compute.StateStopped
+					}
+				}
+				c.intercept[op] = func(n int, next exchange, _ *http.Request) (*http.Response, error) {
+					if n == 2 {
+						c.vms[0].gone = time.Now()
+					}
+					return next()
+				}
+				machines, err := d.List(limit(t, time.Minute))
+				if err == nil || !strings.Contains(err.Error(), "changed while it was read") || machines != nil {
+					t.Errorf("List = %v, %v, want only an error that says that the list changed", machines, err)
+				}
+				delete(want, c.vms[0].hostname)
+				wantList(t, d, want)
+			})
+		})
+	}
+}
+
 // The pool forgets machines that are missing, so List must fail instead.
 func TestListIsNeverPartial(t *testing.T) {
 	const page = `"pagination":{"total_pages":1}}`
 	machine := func(id, fields string) string {
 		return `{"virtual_machine":{"id":"` + id + `",` + fields + `}}`
 	}
+	disk := func(fields string) string { return `{"disk":[{"id":"disk_9"` + fields + `}],` + page }
 	for name, tt := range map[string]struct {
 		op     string
 		only   int // the number of the request that has another answer
@@ -112,15 +152,22 @@ func TestListIsNeverPartial(t *testing.T) {
 		"list missing":                 {"list", 1, 200, "{" + page},
 		"list null":                    {"list", 1, 200, `{"virtual_machines":null,` + page},
 		"machine without ID":           {"list", 1, 200, `{"virtual_machines":[{}],` + page},
-		"another machine":              {"get", 1, 200, machine("vm_9", `"hostname":"a","state":"started","created_at":1`)},
-		"no host name":                 {"get", 1, 200, machine("vm_1", `"state":"started","created_at":1`)},
-		"no state":                     {"get", 1, 200, machine("vm_1", `"hostname":"a","created_at":1`)},
-		"no creation time":             {"get", 1, 200, machine("vm_1", `"hostname":"a","state":"started"`)},
+		"another machine":              {"get", 1, 200, machine("vm_9", `"group":null,"hostname":"a","state":"started","created_at":1`)},
+		"no host name":                 {"get", 1, 200, machine("vm_1", `"group":null,"state":"started","created_at":1`)},
+		"no state":                     {"get", 1, 200, machine("vm_1", `"group":null,"hostname":"a","created_at":1`)},
+		"no creation time":             {"get", 1, 200, machine("vm_1", `"group":null,"hostname":"a","state":"started"`)},
+		"no group":                     {"get", 1, 200, machine("vm_1", `"hostname":"a","state":"started","created_at":1`)},
+		"group without ID":             {"get", 1, 200, machine("vm_1", `"group":{},"hostname":"a","state":"started","created_at":1`)},
 		"trash fails":                  {"trash", 1, 500, ""},
 		"trash missing":                {"trash", 1, 200, "{" + page},
 		"trash object without machine": {"trash", 1, 200, `{"trash_objects":[{"object_type":"VirtualMachine"}],` + page},
 		"disks fail":                   {"disks", 1, 500, ""},
 		"disks missing":                {"disks", 1, 200, "{" + page},
+		"disk without attachment":      {"disks", 1, 200, disk("")},
+		"disk without machine":         {"disks", 1, 200, disk(`,"virtual_machine_disk":{}`)},
+		"disk with machine null":       {"disks", 1, 200, disk(`,"virtual_machine_disk":{"virtual_machine":null}`)},
+		"disk with machine without ID": {"disks", 1, 200, disk(`,"virtual_machine_disk":{"virtual_machine":{"fqdn":"a"}}`)},
+		"trashed machine without name": {"disks", 1, 200, disk(`,"virtual_machine_disk":{"virtual_machine":{"id":"vm_3"}}`)},
 	} {
 		t.Run(name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {

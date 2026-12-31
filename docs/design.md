@@ -755,7 +755,10 @@ disk template of a machine belong to the variant. Both are permalinks.
   and takes a third more space there. Everyone who can read the machine through
   the API can read it.
 - Some answers contain the user data or the initial root password. The provider
-  never decodes them, and its errors never quote an answer that could.
+  never decodes them.
+- An error contains the status and the code of an answer, the scopes that the
+  token lacks, and those reasons that are known not to quote the user data, such
+  as an unknown package. If there is another reason, the error only says so.
 
 ### Name of a machine
 
@@ -788,13 +791,16 @@ The API answers a request with a build. The machine and its ID appear later,
 usually within a minute. `Create` waits until the machine is in the list, but
 not until it boots. It looks every 10 seconds, which costs no time, because a
 machine took 57 to 101 seconds to boot in tests. A look that fails does not end
-the call. `Create` returns an error if the build fails.
+the call. `Create` returns an error if the build fails. It only returns a
+machine that has exactly the requested name.
 
 A request whose answer was lost is never repeated. The machine that it may have
 created appears in the list under its name. `Create` is only certain that there
-is no machine if Krystal refused the request with an error that the API
-documents for it, or because of the limit. If the host name is in use, there may
-be a machine from an earlier request.
+is no machine if Krystal refused the request because of the limit, or with a
+status and a code that the API documents together for this request. A validation
+error only counts if its reasons can be read and none of them contains the
+requested name. If the host name is in use, there may be a machine from an
+earlier request.
 
 `CreateTimeout` returns 90 seconds, because the machine took up to 51 seconds to
 appear in tests. The provider does not request a machine if less than 60 seconds
@@ -822,15 +828,19 @@ therefore reports a `stopped` machine as pending until it has seen it in another
 state, or until the machine is 5 minutes old. The state of the build does not
 help, because it can be complete before the machine starts.
 
+The local clock can be wrong. The age is therefore the difference between two
+times that Krystal sets: the `Date` header of the answer and the creation time
+in the same answer. The local clock only counts if the header is missing or
+cannot be read.
+
 An answer can be older than what another call saw meanwhile, so only what was
-seen before the request counts. The 5 minutes must also have passed since this
-process first knew of the machine, so that a wrong clock does not make a new
-machine look old. A state that the API does not document is pending, but does
-not prove that the machine has booted.
+seen before the request counts. A state that the API does not document is
+pending, but does not prove that the machine has booted.
 
 What the provider has seen is only in memory, together with the builds that it
-requested. It is dropped after about 10 minutes, because it does not matter for
-older machines. After a restart, only the state and the age count.
+requested. It only matters while a machine is less than 5 minutes old. It is
+kept for at least an hour, because a machine can appear long after it was
+requested. After a restart, only the state and the age count.
 
 ### Listing machines
 
@@ -853,7 +863,14 @@ so `List` returns the current time.
 
 If any request fails or an answer lacks something that it must have, `List`
 returns an error and no machines. The pool would otherwise forget those that are
-missing.
+missing. If a machine has no group, or a disk no machine, the answer must say so
+with null. It is an error if the field is missing.
+
+A list with more than 100 entries has several pages. If an entry disappears
+between two requests, another one can move to a page that was read before. The
+provider therefore returns an error if the total number of entries changes. The
+next call reads the list again. It does not notice if one entry is added and
+another one removed at the same time.
 
 ### Deleting a machine
 
@@ -867,7 +884,9 @@ continue at every point, also in a new process:
 
 - The machine exists: `Delete` moves it to the trash, but not while it may still
   be building. If the machine does not belong to the compute config, it returns
-  an error and deletes nothing.
+  an error and deletes nothing. If the machine is still there after its deletion
+  was accepted, `Delete` waits 10 seconds before it looks again and repeats the
+  deletion.
 - The machine is in the trash: `Delete` purges it and waits for the result. It
   first checks that the trash object is the one of this machine.
 - The machine is not found: it is deleted.
@@ -875,7 +894,8 @@ continue at every point, also in a new process:
 Deleting a machine that is still being built leaves its disk and an IP address
 behind, which may cost money and do not show whose they were. `Delete` therefore
 first waits until the provider no longer reports the machine as pending, and
-until its build has ended if the provider knows the build. It does not wait for
+until its build has ended if the provider knows the build. Only the states
+`complete` and `failed` mean that a build has ended. `Delete` does not wait for
 a machine that is more than 5 minutes old, so that a build that hangs cannot
 keep the machine forever. If the time for the call runs out first, `Delete`
 returns an error, and the pool tries again. This is common for a machine that
@@ -906,8 +926,10 @@ The group covers a new machine from its first boot, applies to IPv4 and IPv6,
 and blocks other runner machines too. IPv6 ping is not blocked. Changes to a
 group take up to about half a minute to apply.
 
-A machine without any security group is open to the internet. The provider
-therefore checks before each creation that the virtual machine group has one,
+The firewall that each machine loads during boot is a second layer. It does not
+protect the machine before it is loaded, and without a security group everything
+from the internet would reach the machine until then. The provider therefore
+checks before each creation that the virtual machine group has a security group,
 and returns an error if not. It does not check the rules, which are up to the
 operator.
 

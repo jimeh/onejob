@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -22,8 +23,6 @@ const (
 	// The longest delay keeps callers from using up the limit with repetitions.
 	firstDelay = 5 * time.Second
 	maxDelay   = 40 * time.Second
-	// maxMessage keeps messages that may quote a request out of errors.
-	maxMessage = 200
 )
 
 const (
@@ -41,11 +40,11 @@ type (
 		ID string `json:"id"`
 	}
 	virtualMachine struct {
-		ID          string  `json:"id"`
-		Hostname    string  `json:"hostname"`
-		State       string  `json:"state"`
-		CreatedAt   int64   `json:"created_at"`
-		Group       *object `json:"group"`
+		ID          string           `json:"id"`
+		Hostname    string           `json:"hostname"`
+		State       string           `json:"state"`
+		CreatedAt   int64            `json:"created_at"`
+		Group       nullable[object] `json:"group"`
 		IPAddresses []struct {
 			Address string `json:"address"`
 		} `json:"ip_addresses"`
@@ -65,6 +64,19 @@ type (
 		Status string `json:"status"`
 	}
 )
+
+// nullable tells a value that Krystal says is null from one that is missing.
+type nullable[T any] struct {
+	present bool
+	value   *T // nil if it is null
+}
+
+// UnmarshalJSON implements json.Unmarshaler. It is only called for a value that is
+// present.
+func (n *nullable[T]) UnmarshalJSON(data []byte) error {
+	n.present = true
+	return json.Unmarshal(data, &n.value)
+}
 
 var (
 	errAnswer  = errors.New("unexpected answer")
@@ -94,35 +106,58 @@ func newAPIError(resp *katapult.Response) *apiError {
 	}
 	e.code, e.detail = resp.Error.Code, resp.Error.Detail
 
-	var detail struct {
-		Errors []string `json:"errors"`
-		Scopes []string `json:"scopes"`
-	}
-	messages := []string{resp.Error.Description}
-	switch e.code {
-	case "validation_error":
-		_ = json.Unmarshal(e.detail, &detail) // The code alone has to do then.
-		messages = append(messages, detail.Errors...)
-	case "scope_not_granted":
-		_ = json.Unmarshal(e.detail, &detail)
-		messages = append(messages, strings.Join(detail.Scopes, ", "))
-	case "invalid_spec_xml":
-		// This one names a setting that is wrong, such as the package. Others could
-		// quote the user data.
-		var reason struct {
-			Errors string `json:"errors"`
+	if e.code == "scope_not_granted" {
+		var detail struct {
+			Scopes []string `json:"scopes"`
 		}
-		_ = json.Unmarshal(e.detail, &reason)
-		if strings.HasPrefix(reason.Errors, "Could not find suitable ") {
-			messages = append(messages, reason.Errors)
+		if json.Unmarshal(e.detail, &detail) == nil && len(detail.Scopes) > 0 {
+			e.message = ": " + strings.Join(detail.Scopes, ", ")
+		}
+		return e
+	}
+	hidden := false
+	for _, reason := range e.reasons() {
+		if isSafe(reason) {
+			e.message += ": " + reason
+		} else {
+			hidden = true
 		}
 	}
-	for _, message := range messages {
-		if message != "" && len(message) <= maxMessage {
-			e.message += ": " + message
-		}
+	if hidden {
+		e.message += ": a reason is not shown, because it could quote the request"
 	}
 	return e
+}
+
+// reasons returns why Krystal rejected the request for a machine. It returns none
+// if one of them cannot be read.
+func (e *apiError) reasons() []string {
+	switch e.code {
+	case "invalid_spec_xml":
+		var detail struct {
+			Errors string `json:"errors"`
+		}
+		if json.Unmarshal(e.detail, &detail) == nil && detail.Errors != "" {
+			return []string{detail.Errors}
+		}
+	case "validation_error":
+		var detail struct {
+			Errors []string `json:"errors"`
+		}
+		if json.Unmarshal(e.detail, &detail) == nil && !slices.Contains(detail.Errors, "") {
+			return detail.Errors
+		}
+	}
+	return nil
+}
+
+// isSafe reports whether a reason is one that is known not to quote the user data.
+func isSafe(reason string) bool {
+	return slices.ContainsFunc([]string{
+		"Could not find suitable ", // such as a package
+		"cloud-init user data can be no longer than ",
+		"Hostname (",
+	}, func(prefix string) bool { return strings.HasPrefix(reason, prefix) })
 }
 
 // isAnswer reports whether Krystal answered with that status and code.
@@ -154,16 +189,19 @@ func change(method, path string, body any) *katapult.Request {
 func (d *Driver) call(
 	ctx context.Context, operation string, req *katapult.Request, answer any,
 ) error {
-	return d.callUntil(ctx, ctx, operation, req, answer)
+	_, err := d.callUntil(ctx, ctx, operation, req, answer)
+	return err
 }
 
 // callUntil is like call, but does not repeat the request after repeat has ended.
+// It returns the time of the answer by the clock of Krystal, or the zero Time if
+// the answer does not show it.
 //
 // A request is only repeated if it exceeded the limit of requests, because it
 // certainly had no effect then.
 func (d *Driver) callUntil(
 	ctx, repeat context.Context, operation string, req *katapult.Request, answer any,
-) error {
+) (time.Time, error) {
 	for delay := firstDelay; ; delay = min(2*delay, maxDelay) {
 		resp, err := d.client.Do(ctx, req, answer)
 		switch {
@@ -180,12 +218,13 @@ func (d *Driver) callUntil(
 		}
 		switch {
 		case err == nil:
-			return nil
+			at, _ := http.ParseTime(resp.Header.Get("Date"))
+			return at, nil
 		case ctx.Err() != nil:
 			// The error does not always show that this is the reason.
-			return fmt.Errorf("krystal: %s: %w: %w", operation, ctx.Err(), err)
+			return time.Time{}, fmt.Errorf("krystal: %s: %w: %w", operation, ctx.Err(), err)
 		}
-		return fmt.Errorf("krystal: %s: %w", operation, err)
+		return time.Time{}, fmt.Errorf("krystal: %s: %w", operation, err)
 	}
 }
 
@@ -199,7 +238,9 @@ func wait(ctx context.Context, d time.Duration) error {
 }
 
 // list returns all pages of a list of the organization, which is under the key in
-// the answers.
+// the answers. It fails if the length of the list changes meanwhile, because an
+// entry could then move to a page that was read before. It does not notice if one
+// is added and another one removed.
 func list[T any](
 	ctx context.Context, d *Driver, operation, path, key string, query url.Values,
 ) ([]T, error) {
@@ -209,6 +250,7 @@ func list[T any](
 	query.Set("organization[id]", d.cfg.Organization)
 	query.Set("per_page", "100")
 	var all []T
+	var total int
 	for page := 1; ; page++ {
 		query.Set("page", strconv.Itoa(page))
 		var answer map[string]json.RawMessage
@@ -222,6 +264,12 @@ func list[T any](
 		if json.Unmarshal(answer[key], &items) != nil || items == nil ||
 			json.Unmarshal(answer["pagination"], &pagination) != nil {
 			return nil, fmt.Errorf("krystal: %s: %w", operation, errAnswer)
+		}
+		if page == 1 {
+			total = pagination.Total
+		}
+		if pagination.Total != total {
+			return nil, fmt.Errorf("krystal: %s: the list changed while it was read", operation)
 		}
 		all = append(all, items...)
 		// The number of pages can be missing.
@@ -258,27 +306,41 @@ func (d *Driver) machineIDs(ctx context.Context) ([]string, error) {
 	return ids, nil
 }
 
+// machine is a machine and how old it was when Krystal answered.
+type machine struct {
+	vm.Machine
+	age time.Duration
+}
+
+// young reports whether the machine may still be building.
+func (m machine) young() bool { return m.age < buildTime }
+
 // machine returns a machine, or errNotOurs if it does not belong to the compute
 // config.
-func (d *Driver) machine(ctx context.Context, id string) (vm.Machine, error) {
+func (d *Driver) machine(ctx context.Context, id string) (machine, error) {
 	const operation = "get machine"
 	var answer struct {
 		VirtualMachine virtualMachine `json:"virtual_machine"`
 	}
 	began := time.Now()
-	err := d.call(ctx, operation, get(pathMachine, url.Values{"virtual_machine[id]": {id}}), &answer)
+	at, err := d.callUntil(ctx, ctx, operation,
+		get(pathMachine, url.Values{"virtual_machine[id]": {id}}), &answer)
 	if err != nil {
-		return vm.Machine{}, err
+		return machine{}, err
 	}
 	v := answer.VirtualMachine
 	// Without a creation time, the pool would delete the machine for its age.
-	if v.ID != id || v.Hostname == "" || v.State == "" || v.CreatedAt <= 0 {
-		return vm.Machine{}, fmt.Errorf("krystal: %s: %w", operation, errAnswer)
+	if v.ID != id || v.Hostname == "" || v.State == "" || v.CreatedAt <= 0 ||
+		!v.Group.present || v.Group.value != nil && v.Group.value.ID == "" {
+		return machine{}, fmt.Errorf("krystal: %s: %w", operation, errAnswer)
 	}
 	if !d.owns(v) {
-		return vm.Machine{}, fmt.Errorf("krystal: %w", errNotOurs)
+		return machine{}, fmt.Errorf("krystal: %w", errNotOurs)
 	}
-	return d.convert(v, began), nil
+	if at.IsZero() {
+		at = began
+	}
+	return d.convert(v, began, at), nil
 }
 
 func (d *Driver) build(ctx context.Context, id string) (build, error) {

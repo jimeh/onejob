@@ -3,10 +3,12 @@ package krystal
 import (
 	"context"
 	"errors"
+	"io"
 	"net/http"
 	"net/netip"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -108,6 +110,7 @@ func TestState(t *testing.T) {
 		"unknown":                   {"", "new_state", old, compute.StatePending},
 		"started":                   {"", "started", young, compute.StateRunning},
 		"failed":                    {"", "failed", young, compute.StateStopped},
+		"failed, then stopped":      {"failed", "stopped", young, compute.StateStopped},
 		"starting":                  {"", "starting", young, compute.StatePending},
 		"shutting down":             {"started", "shutting_down", old, compute.StatePending},
 	} {
@@ -126,23 +129,105 @@ func TestState(t *testing.T) {
 			})
 		})
 	}
+}
 
-	t.Run("a wrong clock makes a new machine look old", func(t *testing.T) {
-		synctest.Test(t, func(t *testing.T) {
-			c, d := newCloud(t)
-			c.intercept["create"] = func(_ int, next exchange, _ *http.Request) (*http.Response, error) {
-				resp, err := next()
-				c.vms[0].created = time.Now().Add(-time.Hour)
-				return resp, err
-			}
-			m, err := d.Create(limit(t, createTimeout), createRequest())
-			if err != nil || m.State != compute.StatePending {
-				t.Errorf("Create = %q, %v, want a pending machine", m.State, err)
-			}
-			c.vms[0].state = "stopped"
-			pass(buildTime)
-			wantList(t, d, map[string]compute.State{m.Name: compute.StateStopped})
+// The age of a machine must not depend on the local clock, nor on what this
+// process knows about the machine.
+func TestWrongClock(t *testing.T) {
+	for name, tt := range map[string]struct {
+		ahead  time.Duration
+		noDate bool
+	}{
+		"Krystal is ahead":  {ahead: time.Hour},
+		"Krystal is behind": {ahead: -time.Hour},
+		"no header":         {noDate: true},
+	} {
+		t.Run(name+", after a restart", func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				c, d := newCloud(t)
+				c.ahead, c.noDate = tt.ahead, tt.noDate
+				m := create(t, d)
+				if want := c.vms[0].created.Add(tt.ahead); !m.CreatedAt.Equal(want) {
+					t.Errorf("CreatedAt = %v, want what Krystal says, %v", m.CreatedAt, want)
+				}
+				d = c.driver()
+				wantList(t, d, map[string]compute.State{m.Name: compute.StatePending})
+				deleteAll(t, d, m.ID)
+				c.wantEmpty()
+			})
 		})
+
+		t.Run(name+", after a lost answer", func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				c, d := newCloud(t)
+				c.ahead, c.noDate = tt.ahead, tt.noDate
+				c.intercept["create"] = loseAnswer
+				req := createRequest()
+				if _, err := d.Create(limit(t, createTimeout), req); !errors.Is(err, io.ErrUnexpectedEOF) {
+					t.Fatalf("error = %v, want the lost connection", err)
+				}
+				pass(existsAfter)
+				m := wantList(t, d, map[string]compute.State{req.Name: compute.StatePending})[req.Name]
+				deleteAll(t, d, m.ID)
+				c.wantEmpty()
+			})
+		})
+
+		t.Run(name+", when it is old enough", func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				c, d := newCloud(t)
+				c.ahead, c.noDate = tt.ahead, tt.noDate
+				m := c.add(newName(), "stopped", buildTime-time.Second)
+				wantList(t, d, map[string]compute.State{m.hostname: compute.StatePending})
+				pass(time.Second)
+				wantList(t, d, map[string]compute.State{m.hostname: compute.StateStopped})
+				if err := d.Delete(limit(t, 30*time.Second), m.id); err != nil {
+					t.Errorf("Delete: %v", err)
+				}
+				c.wantEmpty()
+			})
+		})
+	}
+}
+
+// The limit of requests holds for all drivers together. They must cope with it
+// even if they create and delete many machines at once.
+func TestSharedLimit(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		c, d := newCloud(t)
+		c.perMinute = 200
+		done := make(chan struct{})
+		var lists, machines sync.WaitGroup
+		for _, d := range []*Driver{d, c.driver()} {
+			lists.Go(func() {
+				for {
+					// One that fails is repeated like any other.
+					_, _ = d.List(limit(t, time.Minute))
+					select {
+					case <-done:
+						return
+					case <-time.After(10 * time.Second):
+					}
+				}
+			})
+			for range 8 {
+				machines.Go(func() {
+					m, err := d.Create(limit(t, createTimeout), createRequest())
+					if err != nil {
+						t.Errorf("Create: %v", err)
+						return
+					}
+					deleteAll(t, d, m.ID)
+				})
+			}
+		}
+		machines.Wait()
+		close(done)
+		lists.Wait()
+		c.wantEmpty()
+		if c.refused == 0 {
+			t.Error("the drivers did not reach the limit")
+		}
 	})
 }
 
@@ -210,7 +295,7 @@ func TestTooManyRequests(t *testing.T) {
 // What Krystal answers can quote the request or contain credentials.
 func TestErrorsHaveNoSecrets(t *testing.T) {
 	const secrets = tokenCanary + userDataCanary + passwordCanary
-	long := secrets + strings.Repeat("x", maxMessage)
+	const hidden = "a reason is not shown, because it could quote the request"
 	for name, tt := range map[string]struct {
 		op     string
 		status int
@@ -219,18 +304,35 @@ func TestErrorsHaveNoSecrets(t *testing.T) {
 	}{
 		"invalid spec": {
 			"create", 400,
-			`{"error":{"code":"invalid_spec_xml","description":"Bad","detail":{"errors":"` + secrets + `"}}}`,
-			"400 invalid_spec_xml: Bad",
+			`{"error":{"code":"invalid_spec_xml","description":"` + secrets + `","detail":{"errors":"` + secrets + `"}}}`,
+			"400 invalid_spec_xml: " + hidden,
 		},
 		"wrong package": {
 			"create", 400,
-			`{"error":{"code":"invalid_spec_xml","description":"Bad","detail":{"errors":"Could not find suitable package"}}}`,
-			"400 invalid_spec_xml: Bad: Could not find suitable package",
+			`{"error":{"code":"invalid_spec_xml","detail":{"errors":"Could not find suitable package"}}}`,
+			"400 invalid_spec_xml: Could not find suitable package",
 		},
-		"long message": {
+		"invalid user data": {
 			"create", 422,
-			`{"error":{"code":"validation_error","detail":{"errors":["Too small","` + long + `"]}}}`,
-			"422 validation_error: Too small",
+			`{"error":{"code":"validation_error","detail":{"errors":["` + secrets + ` is invalid"]}}}`,
+			"422 validation_error: " + hidden,
+		},
+		"several reasons": {
+			"create", 422,
+			`{"error":{"code":"validation_error","detail":{"errors":["Hostname (a) is already in use","` + secrets +
+				`","cloud-init user data can be no longer than 9 characters","` + secrets + `"]}}}`,
+			"422 validation_error: Hostname (a) is already in use: " +
+				"cloud-init user data can be no longer than 9 characters: " + hidden,
+		},
+		"unreadable reasons": {
+			"create", 422,
+			`{"error":{"code":"validation_error","detail":{"errors":{"user_data":"` + secrets + `"}}}}`,
+			"422 validation_error",
+		},
+		"another code": {
+			"create", 403,
+			`{"error":{"code":"permission_denied","description":"` + secrets + `","detail":{"errors":"` + secrets + `"}}}`,
+			"403 permission_denied",
 		},
 		"missing scope": {
 			"create", 403,

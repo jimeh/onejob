@@ -27,9 +27,9 @@ const (
 	// buildTime is how long a machine may still be building. After that, it is
 	// what its state says, so that a build that hangs cannot keep it forever.
 	buildTime = 5 * time.Minute
-	// noteLifetime is longer than buildTime, because nobody needs a note about an
-	// older machine.
-	noteLifetime = 10 * time.Minute
+	// noteLifetime is much longer than buildTime, because a machine can appear long
+	// after it was requested.
+	noteLifetime = time.Hour
 )
 
 // Config is the configuration of a Driver.
@@ -132,16 +132,19 @@ func (c Config) validate() error {
 // owns reports whether a machine belongs to the compute config. The group alone
 // does not prove it, because someone can put another machine there.
 func (d *Driver) owns(v virtualMachine) bool {
-	return v.Group != nil && v.Group.ID == d.cfg.Group && compute.IsName(d.cfg.Name, v.Hostname)
+	group := v.Group.value
+	return group != nil && group.ID == d.cfg.Group && compute.IsName(d.cfg.Name, v.Hostname)
 }
 
-// convert returns what Krystal said about a machine in an answer to a request
-// that began at that time.
-func (d *Driver) convert(v virtualMachine, began time.Time) vm.Machine {
-	m := vm.Machine{
-		ID:        v.ID,
-		Name:      v.Hostname,
-		CreatedAt: time.Unix(v.CreatedAt, 0),
+// convert returns what Krystal said about a machine. The request began at the
+// first time, by the local clock. Krystal answered at the second one, by its own
+// clock, which also sets the creation time. The local clock can be wrong, so it
+// does not count for the age.
+func (d *Driver) convert(v virtualMachine, began, answered time.Time) machine {
+	created := time.Unix(v.CreatedAt, 0)
+	m := machine{
+		Machine: vm.Machine{ID: v.ID, Name: v.Hostname, CreatedAt: created},
+		age:     answered.Sub(created),
 	}
 	m.State = d.state(m, v.State, began)
 	for _, ip := range v.IPAddresses {
@@ -153,13 +156,12 @@ func (d *Driver) convert(v virtualMachine, began time.Time) vm.Machine {
 	return m
 }
 
-func (d *Driver) state(m vm.Machine, state string, began time.Time) compute.State {
+func (d *Driver) state(m machine, state string, began time.Time) compute.State {
 	switch state {
 	case "stopped":
 		// A machine that has not booted yet is stopped too. What another call saw
 		// after this one began does not count, because this answer can be older.
-		n := d.note(m.Name)
-		if n.bootedBefore(began) || !n.young(m, began) {
+		if d.note(m.Name).bootedBefore(began) || !m.young() {
 			return compute.StateStopped
 		}
 		return compute.StatePending
@@ -181,20 +183,14 @@ func (d *Driver) state(m vm.Machine, state string, began time.Time) compute.Stat
 // note is what this process knows about a machine that Krystal does not show. It
 // only matters while the machine is young.
 type note struct {
-	added time.Time
-	build string // the ID of its build, if this process requested it
+	added time.Time // only for its removal
+	build string    // the ID of its build, if this process requested it
 	// booted is when the machine was first seen in another state than stopped.
 	booted time.Time
 }
 
 func (n note) bootedBefore(t time.Time) bool {
 	return !n.booted.IsZero() && n.booted.Before(t)
-}
-
-// young reports whether the machine may still be building at that time. The note
-// must be old enough too, because a wrong clock can make a new machine look old.
-func (n note) young(m vm.Machine, at time.Time) bool {
-	return at.Sub(m.CreatedAt) < buildTime || at.Sub(n.added) < buildTime
 }
 
 func (d *Driver) note(name string) note {
