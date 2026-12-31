@@ -146,8 +146,8 @@ func TestExamples(t *testing.T) {
 			Name: "london", Token: "canary-krystal_token", Organization: "org_example", Group: "vmgrp_example",
 			DataCenter: "uk-lon-01", Network: "uk-lon-01-public",
 			Variants: map[string]krystal.Variant{
-				"small": {Package: "example-small", DiskTemplate: "templates/ubuntu-24-04"},
-				"large": {Package: "example-large", DiskTemplate: "templates/ubuntu-24-04"},
+				"small": {Package: "example-small", DiskTemplate: "templates/ubuntu-24-04-cloud"},
+				"large": {Package: "example-large", DiskTemplate: "templates/ubuntu-24-04-cloud"},
 			},
 		}},
 		GitHub: map[string]github.Config{"personal": {
@@ -357,6 +357,22 @@ func TestProblems(t *testing.T) {
 			"ssh.allowed_sources[0]: must be an address with the length of its prefix, such as 203.0.113.10/32",
 		},
 
+		"only sources without IPv4": {
+			"[203.0.113.10/32] => ['2001:db8::/32', '::/0']", `["203.0.113.10/32"] => ["2001:db8::/32", "::/0"]`, "ssh.allowed_sources: " +
+				"must have an IPv4 prefix, such as 203.0.113.10/32, because onejob reaches machines at Krystal over IPv4",
+		},
+		"a malformed source and one without IPv4": {
+			"[203.0.113.10/32] => [canary, '2001:db8::/32']", `["203.0.113.10/32"] => ["canary", "2001:db8::/32"]`,
+			"ssh.allowed_sources[0]: must be an address with the length of its prefix, such as 203.0.113.10/32",
+		},
+		"a number as a source": {
+			"[203.0.113.10/32] => [1]", `["203.0.113.10/32"] => [1]`,
+			"ssh.allowed_sources[0]: " + text + "; put it in quotes if it looks like something else",
+		},
+		"sources that are not a list": {
+			"[203.0.113.10/32] => canary", `["203.0.113.10/32"] => "canary"`, "ssh.allowed_sources: must be a list",
+		},
+
 		"no ssh": {
 			"ssh:\n  key_file: ssh_key\n  allowed_sources: [203.0.113.10/32]\n => ",
 			"[ssh]\nkey_file = \"ssh_key\"\nallowed_sources = [\"203.0.113.10/32\"]\n => ", "ssh: is missing",
@@ -364,6 +380,12 @@ func TestProblems(t *testing.T) {
 		"no variant of that name": {
 			"variant: small => variant: smal", `variant = "small" => variant = "smal"`,
 			`jobs.personal.runner_sets.linux.targets[0]: the compute config "london" has no variant "smal"`,
+		},
+		"a wrong variant after a target that is not a table": {
+			"- {compute: london, variant: small} => [canary, {compute: london, variant: smal}]",
+			`[{compute = "london", variant = "small"}] => ["canary", {compute = "london", variant = "smal"}]`,
+			"jobs.personal.runner_sets.linux.targets[0]: must be a table, which is a mapping in YAML\n" +
+				`jobs.personal.runner_sets.linux.targets[1]: the compute config "london" has no variant "smal"`,
 		},
 		"no repositories": {
 			"      repositories: [octo/alpha]\n => ", "repositories = [\"octo/alpha\"]\n => ", "jobs.personal.github.repositories: is missing",
@@ -390,6 +412,30 @@ func TestProblems(t *testing.T) {
 			"      linux: =>       \"a.b\\n\": {}\n      linux:", "[jobs.personal.runner_sets.linux] => " +
 				"[jobs.personal.runner_sets.\"a.b\\n\"]\n[jobs.personal.runner_sets.linux]",
 			`jobs.personal.runner_sets."a.b\n".targets: is missing`,
+		},
+
+		"an alias as a name": {
+			"max: 8 => &m max: 1\n    *m : 80", "", "FILE: line N: aliases and merges are not supported",
+		},
+		"an alias as a value": {
+			"max: 8\n => max: &m 8\n    x: *m\n", "", "FILE: line N: aliases and merges are not supported",
+		},
+		"a merge of an alias": {
+			"small: {package: example-small, disk_template: ubuntu} => " +
+				"small: &s {package: a, disk_template: b}\n        large: {<<: *s, package: c}", "",
+			"FILE: line N: aliases and merges are not supported",
+		},
+		"a merge of a map": {
+			"max: 8 => max: 8\n    <<: {max: 80}", "", "FILE: line N: aliases and merges are not supported",
+		},
+		"a merge with a number as a name": {
+			"      linux: =>       <<: {2404: {}}\n      linux:", "", "FILE: line N: aliases and merges are not supported",
+		},
+		"a merge by its tag": {
+			"max: 8 => max: 8\n    !!merge x: {max: 80}", "", "FILE: line N: aliases and merges are not supported",
+		},
+		"a repeated name in base64": {
+			"max: 8 => max: 8\n    !!binary bWF4: 80", "", `compute.london: has a name that is not text; put it in quotes, such as "2404"`,
 		},
 
 		"a number as a name":  {"      linux: =>       2404: {}\n      linux:", "", `jobs.personal.runner_sets: has a name that is not text; put it in quotes, such as "2404"`},
@@ -425,10 +471,44 @@ func TestProblems(t *testing.T) {
 	}
 }
 
+// Someone can paste a private key into the wrong setting.
+func TestPrivateKeyInOtherSetting(t *testing.T) {
+	const problem = ": must be one line of text, and not a private key"
+	const start, end = "-----BEGIN PRIVATE KEY-----", "-----END PRIVATE KEY-----"
+	dir := secrets(t)
+	for change, setting := range map[string]string{
+		"key_file: ssh_key => key_file: KEY":                       "ssh.key_file",
+		"[203.0.113.10/32] => [KEY]":                               "ssh.allowed_sources[0]",
+		"token_file: krystal_token => token_file: KEY":             "compute.london.krystal.token_file",
+		"group: vmgrp_example => group: KEY":                       "compute.london.krystal.group",
+		"package: example-small => package: KEY":                   "compute.london.krystal.variants.small.package",
+		"client_id: Iv1.example => client_id: KEY":                 "jobs.personal.github.client_id",
+		"[octo/alpha] => [octo/alpha, KEY]":                        "jobs.personal.github.repositories[1]",
+		"        targets: =>         image: KEY\n        targets:": "jobs.personal.runner_sets.linux.image",
+		"{compute: london, => {compute: KEY,":                      "jobs.personal.runner_sets.linux.targets[0].compute",
+		"variant: small} => variant: KEY}":                         "jobs.personal.runner_sets.linux.targets[0].variant",
+	} {
+		for form, key := range map[string]string{
+			"lines":                `"` + start + `\ncanary\n` + end + `\n"`,
+			"lines without a head": `"canary\ncanary"`,
+			"carriage returns":     `"canary\rcanary"`,
+			// YAML turns these line breaks into spaces.
+			"folded": start + "\n            canary\n            " + end,
+		} {
+			content := replace(t, minimalYAML, strings.Replace(change, "KEY", key, 1))
+			if _, _, got := load(t, filepath.Join(dir, "onejob.yaml"), content); got != setting+problem {
+				t.Errorf("%s: error = %s\nwant %s", form, got, setting+problem)
+			}
+		}
+	}
+}
+
 func TestLineOfProblem(t *testing.T) {
 	dir := secrets(t)
 	for name, tt := range map[string]struct{ file, content string }{
 		"YAML syntax":   {"a.yaml", "ssh:\n  port: 22\n  key: *canary\n"},
+		"YAML alias":    {"c.yaml", "ssh: &canary\n  port: 22\n  key: *canary\n"},
+		"YAML merge":    {"d.yaml", "ssh:\n  port: 22\n  <<: {port: 80}\n"},
 		"YAML repeated": {"b.yaml", "ssh:\n  port: 22\n  port: 22\n"},
 		"TOML syntax":   {"a.toml", "[ssh]\nport = 22\nkey = canary\n"},
 		"TOML repeated": {"b.toml", "[ssh]\nport = 22\nport = 22\n"},
@@ -511,7 +591,7 @@ func TestSecretFiles(t *testing.T) {
 		"empty":                                  {func(t *testing.T, dir string) { write(t, filepath.Join(dir, "empty"), " \n", 0o600) }, "empty", "the file is empty"},
 		"the secret itself":                      {nil, "canary/x", "the file does not exist" + relative},
 		"the secret itself, too long for a path": {nil, long, "the file cannot be read" + relative},
-		"the secret itself, in several lines":    {nil, `-----BEGIN-----\ncanary\n-----END-----\n`, "the file does not exist" + relative},
+		"the secret itself, in several lines":    {nil, `-----BEGIN-----\ncanary\n-----END-----\n`, "must be one line of text, and not a private key"},
 		"without permission": {func(t *testing.T, dir string) {
 			write(t, filepath.Join(dir, "secret"), canary, 0)
 			if os.Geteuid() == 0 {
@@ -541,15 +621,10 @@ func TestSecretFiles(t *testing.T) {
 
 	t.Run("the SSH key", func(t *testing.T) {
 		dir := secrets(t)
-		for name, path := range map[string]string{
-			"missing": "missing", "itself": `-----BEGIN OPENSSH PRIVATE KEY-----\ncanary\n-----END OPENSSH PRIVATE KEY-----\n`,
-		} {
-			content := replace(t, minimalYAML, `key_file: ssh_key => key_file: "`+path+`"`)
-			_, _, got := load(t, filepath.Join(dir, "onejob.yaml"), content)
-			if !strings.Contains(got, "ssh.key_file: the file does not exist") ||
-				!strings.Contains(got, "ssh-keygen -t ed25519 -N '' -f FILE") || !strings.Contains(got, "restore the lost key") {
-				t.Errorf("%s: error = %s, want how to create a key", name, got)
-			}
+		_, _, got := load(t, filepath.Join(dir, "onejob.yaml"), replace(t, minimalYAML, "key_file: ssh_key => key_file: missing"))
+		if !strings.Contains(got, "ssh.key_file: the file does not exist") ||
+			!strings.Contains(got, "ssh-keygen -t ed25519 -N '' -f FILE") || !strings.Contains(got, "restore the lost key") {
+			t.Errorf("error = %s, want how to create a key", got)
 		}
 		if entries, _ := os.ReadDir(dir); len(entries) != 4 {
 			t.Errorf("%d files, want only the config and the 3 secrets", len(entries))

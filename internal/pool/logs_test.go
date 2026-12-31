@@ -69,6 +69,22 @@ func TestNotReadyReason(t *testing.T) {
 		})
 	}
 
+	// Its setup failed, so the reason of the last check is not the cause.
+	t.Run("a machine that stopped", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			w := newWorld(t, single(0, 1))
+			w.setReason(reason)
+			p := w.start("a", 1)
+			pass(bootTime + 2*time.Minute)
+			w.mu.Lock()
+			w.vms[0].State = compute.StateStopped
+			w.mu.Unlock()
+			pass(20 * time.Second)
+			p.wantLogged(t, "after it stopped", 1, "level=WARN", "never ready", "reason=stopped")
+			p.wantLogged(t, "after it stopped", 0, "last_check")
+		})
+	})
+
 	t.Run("not anymore when it is replaced", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			w := newWorld(t, single(0, 1))

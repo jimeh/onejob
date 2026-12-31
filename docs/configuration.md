@@ -25,12 +25,16 @@ starts.
 - Relative paths start at the directory of the config file.
 - Some names are up to you: those of compute configs, variants, jobs providers
   and runner sets. In YAML, put a name that looks like a number in quotes.
+- Aliases and merges of YAML are not supported.
 - The names of compute configs, jobs providers and runner sets are part of the
   names of the machines. Renaming one is the same as removing it, so read
   [what happens then](design.md#restart) first.
 
-An error names the setting, but not its value, because that could be a secret.
-If the syntax is wrong, the error only has the line.
+Errors never show a secret setting, a value of the wrong type or a path that
+cannot be opened. If the syntax is wrong, the error only has the line. Names,
+repositories and images can be in an error, as they are in the log. A private
+key in a setting for something else is an error that does not show it, and so is
+every other text with a line break.
 
 ## Secrets
 

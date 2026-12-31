@@ -21,7 +21,7 @@ const (
 )
 
 // reader collects everything that is wrong with a config. Its problems name a
-// setting, but never its value, because someone can have put a secret there.
+// setting, but not a value that could be a secret in the wrong place.
 type reader struct {
 	file     string
 	inline   bool // the config file has a secret
@@ -147,13 +147,25 @@ func (t table) text(name string, need needed) string {
 	return text
 }
 
+// asText returns the text of a setting that is not a secret, or nothing if it is not
+// valid. Errors can show it, so it must not be a private key. YAML can turn the line
+// breaks of one into spaces.
 func (r *reader) asText(path string, value any) (string, bool) {
+	text, ok := r.asSecret(path, value)
+	if strings.ContainsAny(text, "\r\n") || strings.Contains(text, "-----BEGIN ") {
+		r.fail(path, "must be one line of text, and not a private key")
+		return "", false
+	}
+	return text, ok
+}
+
+func (r *reader) asSecret(path string, value any) (string, bool) {
 	text, ok := value.(string)
 	if !ok {
 		r.fail(path, "must be text; put it in quotes if it looks like something else")
 	} else if strings.TrimSpace(text) == "" {
 		r.fail(path, "is empty")
-		ok = false
+		return "", false
 	}
 	return text, ok
 }
@@ -216,7 +228,7 @@ func (t table) secret(name, advice string) (secret, file string) {
 	case inline && inFile:
 		t.fail(t.at(name), fmt.Sprintf("must not be there together with %s_file", name))
 	case inline:
-		secret, _ = t.asText(t.at(name), value)
+		secret, _ = t.asSecret(t.at(name), value)
 	case inFile:
 		if text, ok := t.asText(t.at(name+"_file"), path); ok {
 			return t.secretFile(t.at(name+"_file"), t.resolve(text), advice)

@@ -75,6 +75,8 @@ machines of the first one. The lock is only a guard against an accident, and has
 limits:
 
 - It does not help if the processes run on different computers.
+- A copy of the key file is another file. A second process with a copy of the
+  whole directory is therefore not stopped either.
 - If the file cannot be locked for another reason, such as a file system without
   locks, onejob logs a warning and goes on.
 - A file that is replaced by renaming another one over it is a new file, which
@@ -105,10 +107,17 @@ reads those. The two formats can therefore not differ in what they accept.
 - Unknown, repeated and missing settings are errors, and so are values of
   another type. All problems that `internal/config` finds are reported at once.
   The parts then check their own settings.
-- An error names the setting, but never its value. Someone can put a secret in
-  the wrong place, so this also applies to the names of unknown settings that
-  could be one, to paths of files that cannot be opened, and to errors of the
-  parsers, of which only the line is shown.
+- Aliases and merges of YAML are errors. TOML has neither, and the parser does
+  not notice a setting that one of them repeats.
+- Errors never show a secret setting, the text around a syntax error, a value of
+  the wrong type or a path that cannot be opened. Names, repositories and images
+  can be in an error, as they are in the log.
+- Someone can put a secret in the wrong place. The name of an unknown setting is
+  therefore only shown if it cannot be one. A text setting that is not a secret
+  must not have a line break or the start of a PEM block, and the error does not
+  show its value.
+- If there is a compute config at Krystal, `allowed_sources` needs an IPv4
+  prefix, because onejob reaches those machines over IPv4.
 - Each secret is in the config or in a file of its own. If others have access to
   such a file or its group can change it, onejob logs a warning.
 
@@ -386,9 +395,11 @@ How a provider can answer depends on the CI system:
   deletes it at the compute service. The cause may be a firewall or a wrong
   port. A compute provider can therefore give a reason why a machine is not
   ready. If all checks of 5 minutes in a row had one, the pool logs the last one
-  as a warning, for new machines and for those of an earlier process. It is also
-  in the warning about a machine that is replaced. A machine normally answers
-  after about 100 seconds, so this causes no false alarm.
+  as a warning, for new machines and for those of an earlier process. A machine
+  normally answers after about 100 seconds, so this causes no false alarm. The
+  reason is also in the warning about a machine that was not ready in time. It
+  is not in the one about a machine that stopped, because the cause is then its
+  setup and not the connection.
 - **Never interrupt a job by restarting.** Before a machine starts a runner, it
   records locally which queue it was given to. After a restart, the pool finds
   the machine again and reads that record. A machine with a queue covers one job
@@ -470,7 +481,8 @@ same as removing it. To do this safely:
 1. Remove the config from all runner sets, but keep the config itself. The pool
    creates nothing there, and goes on deleting machines that are done.
 2. Wait until the log says that the config can be removed. This happens once no
-   machine is left, and not earlier than 10 minutes after the start.
+   machine is left, and not earlier than `ready_timeout` after the start, which
+   is 10 minutes by default.
 3. If an earlier process was killed while it created a machine, look at the
    compute service. That machine may still appear later.
 4. Remove the config.
@@ -1194,7 +1206,9 @@ for a machine that has just been created, because it boots for longer than that.
 The error therefore wraps `compute.ErrDeleting` if this call has seen a reason
 to wait, or if Krystal has accepted a deletion or a purge from it. This also
 applies if the time runs out during a request or in the delay after a rate
-limit. All other errors are real ones from the start.
+limit. It does not wrap it if Krystal answered that a request failed, even if
+that answer arrives when the time ends. All other errors are real ones from the
+start.
 
 The API accepts a purge while the machine is still stopping, but the task then
 fails and the machine stays in the trash. This took up to 51 seconds in tests.

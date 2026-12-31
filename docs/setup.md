@@ -21,10 +21,11 @@ mise run build
 This creates the program `bin/onejob`.
 
 The rest of this page puts the config and its secrets into one directory that
-only the user of onejob can read:
+only the user of onejob can read. It is outside of the Git checkout, so that the
+secrets cannot end up in a commit:
 
 ```sh
-mkdir -m 700 onejob-config
+mkdir -p -m 700 ~/.config/onejob
 ```
 
 ## GitHub App
@@ -75,11 +76,18 @@ Then create an **API token** with these scopes:
 - `disks:read`
 - `tasks:read`
 
-If one is missing, the log of onejob names it. Write the token to the file
-`krystal_token` in the directory:
+If one is missing, the log of onejob names it. Run this command, paste the token
+and press Enter. The terminal does not show it:
 
 ```sh
-(umask 077 && cat > onejob-config/krystal_token) # Paste it, then press Ctrl-D.
+read -rs token
+```
+
+Then write it to the file `krystal_token` in the directory:
+
+```sh
+(umask 077 && printf '%s\n' "$token" > ~/.config/onejob/krystal_token)
+unset token
 ```
 
 ### IDs and permalinks
@@ -90,30 +98,48 @@ template. A package is a size of machine. A permalink is a readable name, such
 as `uk-lon-01`. The API lists all of them. This works best with a second token
 that has the scopes `organizations:read`, `virtual_machine_groups:read`,
 `virtual_machine_packages:read` and `disk_templates:read`, and that you delete
-afterwards:
+afterwards. Run this command, paste that token and press Enter:
 
 ```sh
-read -rs lookup_token # Paste it, then press Enter.
-api=https://api.katapult.io/core/v1
-organization=org_example
-krystal() { curl -sS --globoff -H "Authorization: Bearer $lookup_token" "$api/$1"; }
+read -rs lookup_token
+```
 
+Then find the ID of the organization:
+
+```sh
+api=https://api.katapult.io/core/v1
+krystal() {
+  printf 'Authorization: Bearer %s\n' "$lookup_token" | curl -sS --globoff -H @- "$api/$1"
+}
 krystal organizations
+```
+
+Put it in place of `org_example` to list the rest:
+
+```sh
+organization=org_example
 krystal data_centers
-krystal virtual_machine_packages
+krystal "virtual_machine_packages?per_page=100"
 krystal "organizations/organization/available_networks?organization[id]=$organization"
-krystal "organizations/organization/disk_templates?organization[id]=$organization"
+krystal "organizations/organization/disk_templates?organization[id]=$organization&include_universal=true&per_page=100"
 krystal "organizations/organization/virtual_machine_groups?organization[id]=$organization"
 ```
 
-The disk template must be Ubuntu 24.04, because onejob is only tested with that.
+Once you have everything, remove the token from the shell:
+
+```sh
+unset lookup_token
+```
+
+The disk template must be Ubuntu 24.04. onejob is only tested with
+`templates/ubuntu-24-04-cloud`.
 
 ## SSH key
 
 onejob reaches its machines with one SSH key, which you create once:
 
 ```sh
-ssh-keygen -t ed25519 -N '' -f onejob-config/ssh_key
+ssh-keygen -t ed25519 -N '' -f ~/.config/onejob/ssh_key
 ```
 
 Keep a copy of this file in a safe place, and never replace it while there are
@@ -132,7 +158,7 @@ you:
 followed by `/32`. Then check the config:
 
 ```sh
-bin/onejob check --config onejob-config/onejob.yaml
+bin/onejob check --config ~/.config/onejob/onejob.yaml
 ```
 
 This finds mistakes in the config and in the keys. It sends no request, so it
@@ -141,7 +167,7 @@ does not find a wrong token or ID.
 ## Run it
 
 ```sh
-bin/onejob run --config onejob-config/onejob.yaml
+bin/onejob run --config ~/.config/onejob/onejob.yaml
 ```
 
 The log goes to stderr. After a few seconds, it should say `listening for jobs`
@@ -205,8 +231,9 @@ output.
 
 `another onejob process runs with the same SSH key` means what it says. Only one
 process can run for each SSH key, because each would delete the machines of the
-other. onejob can only notice that on the same computer. Before you move onejob
-to another one, stop it on the first one.
+other. onejob can only notice that on the same computer and with the same key
+file. It does not notice a process that uses a copy of the directory. Before you
+move onejob to another computer or directory, stop the first process.
 
 ### Lost SSH key
 

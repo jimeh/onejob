@@ -32,8 +32,11 @@ type Config struct {
 }
 
 // Load reads a config file. The warnings are about the modes of files, and also
-// valid if there is an error. The error has a line for each problem, and never shows a
-// secret, not even one that is in the wrong place.
+// valid if there is an error.
+//
+// The error has a line for each problem. It never shows a secret setting, the text
+// around a syntax error, a value of the wrong type or a path that cannot be opened. It
+// can show other values, such as names.
 func Load(path string) (Config, []string, error) {
 	data, mode, err := readFile(path)
 	if err != nil {
@@ -60,6 +63,7 @@ func Load(path string) (Config, []string, error) {
 			r.fail("compute", "must have at least one entry")
 		}
 	})
+	cfg.checkSources(r)
 	cfg.checkVariants(r)
 	if r.inline {
 		r.checkMode(path, mode)
@@ -77,13 +81,9 @@ func (cfg *Config) readSSH(t table) {
 	cfg.SSH.Key = key
 	t.list("allowed_sources", required, func(path string, value any) {
 		text, ok := t.asText(path, value)
-		if !ok {
-			return
-		}
 		source, err := netip.ParsePrefix(text)
-		if err != nil {
+		if ok && err != nil {
 			t.fail(path, "must be an address with the length of its prefix, such as 203.0.113.10/32")
-			return
 		}
 		cfg.SSH.AllowedSources = append(cfg.SSH.AllowedSources, source)
 	})
@@ -167,13 +167,27 @@ func readRunnerSet(t table) pool.RunnerSet {
 		Max: int(t.number("max", optional, 1, math.MaxInt32)),
 	}
 	t.list("targets", required, func(path string, value any) {
+		var target pool.Target
 		t.visit(path, value, func(t table) {
-			s.Targets = append(s.Targets, pool.Target{
-				Compute: t.text("compute", required), Variant: t.text("variant", required),
-			})
+			target = pool.Target{Compute: t.text("compute", required), Variant: t.text("variant", required)}
 		})
+		// Also one that is not valid, so that the others keep their index.
+		s.Targets = append(s.Targets, target)
 	})
 	return s
+}
+
+// checkSources finds allowed sources that keep onejob from reaching any machine at
+// Krystal. The SSH provider itself also works with IPv6 only.
+func (cfg *Config) checkSources(r *reader) {
+	sources := cfg.SSH.AllowedSources
+	usable := slices.ContainsFunc(sources, func(p netip.Prefix) bool {
+		return !p.IsValid() || p.Addr().Is4() // One that is not valid is a problem already.
+	})
+	if len(cfg.Krystal) > 0 && len(sources) > 0 && !usable {
+		r.fail("ssh.allowed_sources", "must have an IPv4 prefix, such as 203.0.113.10/32, "+
+			"because onejob reaches machines at Krystal over IPv4")
+	}
 }
 
 // checkVariants finds targets with a variant that their compute config does not have.

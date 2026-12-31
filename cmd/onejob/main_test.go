@@ -10,6 +10,7 @@ import (
 	"crypto/x509"
 	"encoding/pem"
 	"io"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -108,6 +109,28 @@ func TestUsage(t *testing.T) {
 	}
 }
 
+// files returns the mode and the content of each file in a directory.
+func files(t *testing.T, dir string) map[string]string {
+	t.Helper()
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	found := map[string]string{}
+	for _, entry := range entries {
+		info, err := entry.Info()
+		if err != nil {
+			t.Fatal(err)
+		}
+		content, err := os.ReadFile(filepath.Join(dir, entry.Name()))
+		if err != nil {
+			t.Fatal(err)
+		}
+		found[entry.Name()] = info.Mode().String() + " " + string(content)
+	}
+	return found
+}
+
 func TestCheck(t *testing.T) {
 	check := func(path string) (code int, stdout, stderr string) {
 		var out, err bytes.Buffer
@@ -118,13 +141,14 @@ func TestCheck(t *testing.T) {
 	for _, name := range []string{"onejob.yaml", "onejob.toml"} {
 		t.Run(name, func(t *testing.T) {
 			path := example(t, name)
+			before := files(t, filepath.Dir(path))
 			code, stdout, stderr := check(path)
 			if want := path + " is valid. This did not test the credentials or any connection.\n"; code != exitOK ||
 				stdout != want || stderr != "" {
 				t.Errorf("exit code %d, stdout = %q, stderr = %q, want %q", code, stdout, stderr, want)
 			}
-			if entries, _ := os.ReadDir(filepath.Dir(path)); len(entries) != 4 {
-				t.Errorf("%d files, want the config and 3 secrets", len(entries))
+			if after := files(t, filepath.Dir(path)); len(before) != 4 || !maps.Equal(after, before) {
+				t.Errorf("files = %q, want them unchanged: %q", after, before)
 			}
 		})
 	}
@@ -230,16 +254,18 @@ func startChild(t *testing.T, p *proxy, args ...string) *child {
 	return &child{t, cmd, stderr, bufio.NewReader(stderr)}
 }
 
-// waitFor reads the log up to a line that has the text.
-func (c *child) waitFor(text string) {
+// waitFor reads the log up to a line that has one of the texts, and returns that text.
+func (c *child) waitFor(texts ...string) string {
 	c.t.Helper()
 	for {
 		line, err := c.log.ReadString('\n')
-		if strings.Contains(line, text) {
-			return
+		for _, text := range texts {
+			if strings.Contains(line, text) {
+				return text
+			}
 		}
 		if err != nil {
-			c.t.Fatalf("the log ended without %q", text)
+			c.t.Fatalf("the log ended without any of %q", texts)
 		}
 	}
 }
@@ -267,12 +293,26 @@ func TestSignals(t *testing.T) {
 			t.Parallel()
 			c := startChild(t, newProxy(t, false), "run", "--config", example(t, "onejob.yaml"))
 			c.waitFor("onejob has started")
-			// The system delivers SIGHUP first, so it would end the process.
-			c.signal(syscall.SIGHUP, end)
+			c.signal(end)
 			c.waitFor("stopping")
 			c.wantExit(exitOK)
 		})
 	}
+
+	t.Run("SIGHUP changes nothing", func(t *testing.T) {
+		t.Parallel()
+		c := startChild(t, newProxy(t, false), "run", "--config", example(t, "onejob.yaml"))
+		// The pool lists the machines at the start and then every 10 seconds.
+		const list = "cannot list machines"
+		c.waitFor(list)
+		c.signal(syscall.SIGHUP)
+		if got := c.waitFor(list, "stopping"); got != list {
+			t.Fatalf("the log has %q after SIGHUP, want another list", got)
+		}
+		c.signal(syscall.SIGTERM)
+		c.waitFor("stopping")
+		c.wantExit(exitOK)
+	})
 
 	t.Run("repeated while a call is in progress", func(t *testing.T) {
 		t.Parallel()

@@ -50,7 +50,9 @@ func (p *Pool) expire(now time.Time) {
 			if m.phase == booting {
 				// The setup may be broken, or the machine cannot be reached.
 				log := m.log
-				if m.reason != "" {
+				// If the machine stopped, the cause is its setup and not what the last
+				// check found.
+				if m.reason != "" && m.State != compute.StateStopped {
 					log = log.With("last_check", m.reason)
 				}
 				log.Warn("machine was never ready", "reason", reason)

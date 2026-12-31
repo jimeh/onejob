@@ -353,7 +353,7 @@ func TestDeleteTakesEffectLate(t *testing.T) {
 }
 
 // The time of a call can run out at every point. The error says that the deletion only
-// needs more time if this call has seen that.
+// needs more time if this call has seen that, and if no answer says that it failed.
 func TestDeleteNeedsMoreTime(t *testing.T) {
 	hang := func(from int) func(int, exchange, *http.Request) (*http.Response, error) {
 		return func(n int, next exchange, req *http.Request) (*http.Response, error) {
@@ -372,6 +372,17 @@ func TestDeleteNeedsMoreTime(t *testing.T) {
 			return text(429, "slow down"), nil
 		}
 	}
+	// late answers right when the time of the call ends.
+	late := func(from, status int, body string) func(int, exchange, *http.Request) (*http.Response, error) {
+		return func(n int, next exchange, req *http.Request) (*http.Response, error) {
+			if n < from {
+				return next()
+			}
+			<-req.Context().Done()
+			return text(status, body), nil
+		}
+	}
+	const denied = `{"error":{"code":"permission_denied"}}`
 	const failedTask = `{"task":{"id":"task_1","status":"failed"}}`
 	for name, tt := range map[string]struct {
 		state   string
@@ -400,6 +411,23 @@ func TestDeleteNeedsMoreTime(t *testing.T) {
 		},
 		"in the delay after a 429": {
 			"stopped", time.Hour, func(c *cloud) { c.intercept["get"] = limited(2) }, 20 * time.Second, true,
+		},
+
+		"beyond the limit at the end": {
+			"stopped", time.Hour, func(c *cloud) { c.intercept["get"] = late(2, 429, "slow down") }, 20 * time.Second, true,
+		},
+
+		"the look at it is refused at the end": {
+			"stopped", time.Hour, func(c *cloud) { c.intercept["get"] = late(2, 403, denied) }, 20 * time.Second, false,
+		},
+		"the purge is refused at the end": {
+			"stopped", time.Hour, func(c *cloud) { c.intercept["purge"] = late(1, 403, denied) }, 20 * time.Second, false,
+		},
+		"the look at the task is refused at the end": {
+			"stopped", time.Hour, func(c *cloud) { c.intercept["task"] = late(1, 403, denied) }, 20 * time.Second, false,
+		},
+		"Krystal fails at the end": {
+			"stopped", time.Hour, func(c *cloud) { c.intercept["get"] = late(2, 500, "") }, 20 * time.Second, false,
 		},
 
 		"in the first request": {

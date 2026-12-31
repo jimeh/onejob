@@ -22,10 +22,10 @@ compute:
       variants:
         small:
           package: example-small
-          disk_template: templates/ubuntu-24-04
+          disk_template: templates/ubuntu-24-04-cloud
         large:
           package: example-large
-          disk_template: templates/ubuntu-24-04
+          disk_template: templates/ubuntu-24-04-cloud
 
 jobs:
   personal:

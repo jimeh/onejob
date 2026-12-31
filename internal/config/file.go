@@ -58,6 +58,20 @@ func (r *reader) checkMode(path string, mode fs.FileMode) {
 	}
 }
 
+// findReference returns the first alias or merge, or nil if there is none. The parser
+// does not notice a setting that one of them repeats, and TOML has neither.
+func findReference(n *yaml.Node) *yaml.Node {
+	if n.Kind == yaml.AliasNode || n.Tag == "!!merge" {
+		return n
+	}
+	for _, child := range n.Content {
+		if found := findReference(child); found != nil {
+			return found
+		}
+	}
+	return nil
+}
+
 // parse returns the content of a config file as maps, lists and values. The errors of
 // the parsers can quote the file, so only the line is used.
 func parse(path string, data []byte) (any, error) {
@@ -68,8 +82,14 @@ func parse(path string, data []byte) (any, error) {
 	switch filepath.Ext(path) {
 	case ".yaml", ".yml":
 		format = "YAML"
-		// A map with text as keys would hide some keys that are something else.
-		err = yaml.Load(data, &tree)
+		var root yaml.Node
+		if err = yaml.Load(data, &root); err == nil {
+			if n := findReference(&root); n != nil {
+				return nil, fmt.Errorf("%s: line %d: aliases and merges are not supported", path, n.Line)
+			}
+			// A map with text as keys would hide some keys that are something else.
+			err = root.Load(&tree)
+		}
 		if e, ok := errors.AsType[*yaml.LoadError](err); ok {
 			line = e.Mark.Line
 		}

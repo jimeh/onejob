@@ -59,7 +59,7 @@ func (d *Driver) Delete(ctx context.Context, id string) error {
 		}
 		switch {
 		case err == nil:
-		case !underway || !errors.Is(err, ctx.Err()):
+		case !underway || !errors.Is(err, ctx.Err()) || isRefusal(err):
 			return err
 		case reason != "":
 			return fmt.Errorf("krystal: cannot delete the machine yet: %s: %w: %w",
