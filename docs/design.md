@@ -177,11 +177,16 @@ needed after all:
 
 Otherwise a job could lose its machine again and again, and wait for the next
 one to boot. The machine of a canceled job therefore stays for up to a minute
-more, and another runner set may have to wait that long for its place. The rule
-does not help if the number is too low for a whole minute, because so many jobs
-end that there is always one whose machine still runs. In a simulation in which
-40 jobs ended within 2 minutes, this cost one of the 40 jobs that waited its
-machine.
+more, and another runner set may have to wait that long for its place.
+
+The rule does not help if the number is too low for a whole minute. A job that
+waits can then still lose its machine, and gets another one:
+
+- So many jobs end that there is always one whose machine still runs. In a
+  simulation in which 40 jobs ended within 2 minutes, about one of 40 jobs that
+  waited lost its machine.
+- A compute service cannot be listed for about a minute after a job ended, so
+  the pool does not see that its machine is off.
 
 A machine **covers** one job of the queue that it was given to. A queue with
 more jobs than machines waits in line. There is one line for all runner sets:
