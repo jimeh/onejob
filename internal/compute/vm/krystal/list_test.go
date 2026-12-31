@@ -30,10 +30,6 @@ func TestListOnlyOwnMachines(t *testing.T) {
 		wantList(t, d, map[string]compute.State{
 			ours[0].hostname: compute.StateRunning, ours[1].hostname: compute.StateStopped,
 		})
-		c.noTotal = true
-		wantList(t, d, map[string]compute.State{
-			ours[0].hostname: compute.StateRunning, ours[1].hostname: compute.StateStopped,
-		})
 	})
 }
 
@@ -65,7 +61,7 @@ func TestListTrash(t *testing.T) {
 		// Only a machine in the trash needs a name there.
 		c.intercept["disks"] = always(200, `{"disk":[{"virtual_machine_disk":null},`+
 			`{"virtual_machine_disk":{"virtual_machine":{"id":"vm_9","fqdn":""}}}],`+
-			`"pagination":{"total_pages":1}}`)
+			`"pagination":{"total_pages":1,"total":2}}`)
 		wantList(t, d, map[string]compute.State{running.hostname: compute.StateRunning})
 	})
 }
@@ -102,30 +98,39 @@ func TestListWhileMachinesMove(t *testing.T) {
 
 // A machine that disappears between two pages moves another one out of view.
 func TestListWhilePagesMove(t *testing.T) {
-	for _, op := range []string{"list", "trash", "disks"} {
-		t.Run(op, func(t *testing.T) {
+	for name, tt := range map[string]struct {
+		op      string
+		noTotal bool
+	}{
+		"machines": {"list", false}, "machines without total": {"list", true},
+		"trash": {"trash", false}, "trash without total": {"trash", true},
+		"disks": {"disks", false}, "disks without total": {"disks", true},
+	} {
+		t.Run(name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				c, d := newCloud(t)
 				c.pageSize = 2
+				c.noTotal = tt.noTotal
 				want := make(map[string]compute.State)
 				for range 5 {
 					m := c.add(newName(), "started", time.Hour)
 					want[m.hostname] = compute.StateRunning
-					if op != "list" {
+					if tt.op != "list" {
 						m.deleted = time.Now()
 						want[m.hostname] = compute.StateStopped
 					}
 				}
-				c.intercept[op] = func(n int, next exchange, _ *http.Request) (*http.Response, error) {
+				c.intercept[tt.op] = func(n int, next exchange, _ *http.Request) (*http.Response, error) {
 					if n == 2 {
 						c.vms[0].gone = time.Now()
 					}
 					return next()
 				}
 				machines, err := d.List(limit(t, time.Minute))
-				if err == nil || !strings.Contains(err.Error(), "changed while it was read") || machines != nil {
-					t.Errorf("List = %v, %v, want only an error that says that the list changed", machines, err)
+				if err == nil || !strings.Contains(err.Error(), "entries instead of") || machines != nil {
+					t.Errorf("List = %v, %v, want only an error about the number of entries", machines, err)
 				}
+				c.vms[0].gone, c.noTotal = time.Now(), false
 				delete(want, c.vms[0].hostname)
 				wantList(t, d, want)
 			})
@@ -135,7 +140,7 @@ func TestListWhilePagesMove(t *testing.T) {
 
 // The pool forgets machines that are missing, so List must fail instead.
 func TestListIsNeverPartial(t *testing.T) {
-	const page = `"pagination":{"total_pages":1}}`
+	const page = `"pagination":{"total_pages":1,"total":1}}`
 	machine := func(id, fields string) string {
 		return `{"virtual_machine":{"id":"` + id + `",` + fields + `}}`
 	}

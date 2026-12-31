@@ -868,9 +868,10 @@ with null. It is an error if the field is missing.
 
 A list with more than 100 entries has several pages. If an entry disappears
 between two requests, another one can move to a page that was read before. The
-provider therefore returns an error if the total number of entries changes. The
-next call reads the list again. It does not notice if one entry is added and
-another one removed at the same time.
+provider therefore returns an error if it did not get as many entries as the
+first page announced. The next call reads the list again. It does not notice if
+one entry is added and another one removed at the same time. The API leaves out
+the number of entries if a list is very long, and that is an error too.
 
 ### Deleting a machine
 
@@ -905,8 +906,9 @@ The API accepts a purge while the machine is still stopping, but the task then
 fails and the machine stays in the trash. This took up to 51 seconds in tests.
 `Delete` repeats the purge until it succeeds.
 
-Deleting a running machine took 52 seconds in a test, and deleting one that was
-still being built took 107 seconds in two calls.
+Deleting a running machine took 52 seconds in a test. Deleting one that was
+still being built took 107 seconds in two calls, and 140 seconds in three calls
+when Krystal needed more than a minute for the purge.
 
 A purge deletes the disk a few seconds before the machine. `List` cannot
 recognize the machine during that time. If a purge failed at that point, which

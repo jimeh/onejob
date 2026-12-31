@@ -238,9 +238,10 @@ func wait(ctx context.Context, d time.Duration) error {
 }
 
 // list returns all pages of a list of the organization, which is under the key in
-// the answers. It fails if the length of the list changes meanwhile, because an
-// entry could then move to a page that was read before. It does not notice if one
-// is added and another one removed.
+// the answers. It fails if there are not as many entries as the first page said,
+// or if that did not say how many there are. An entry that disappears meanwhile can
+// move another one to a page that was read before. That stays unnoticed only if one
+// is added too.
 func list[T any](
 	ctx context.Context, d *Driver, operation, path, key string, query url.Values,
 ) ([]T, error) {
@@ -268,15 +269,15 @@ func list[T any](
 		if page == 1 {
 			total = pagination.Total
 		}
-		if pagination.Total != total {
-			return nil, fmt.Errorf("krystal: %s: the list changed while it was read", operation)
-		}
 		all = append(all, items...)
-		// The number of pages can be missing.
-		if pagination.TotalPages > 0 && page >= pagination.TotalPages ||
-			pagination.TotalPages == 0 && len(items) == 0 {
-			return all, nil
+		if page < pagination.TotalPages {
+			continue
 		}
+		if len(all) != total {
+			return nil, fmt.Errorf("krystal: %s: got %d entries instead of %d",
+				operation, len(all), total)
+		}
+		return all, nil
 	}
 }
 
