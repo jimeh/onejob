@@ -1,9 +1,9 @@
 # Design
 
 This describes the intended design. The pool, the provider interfaces, the jobs
-provider for GitHub Actions, access over SSH and the layer for virtual machines
-exist. There is no driver for a compute service and no daemon yet. The
-interfaces may change once these use them.
+provider for GitHub Actions, access over SSH, the layer for virtual machines and
+the driver for Krystal Cloud exist. There is no daemon yet. The interfaces may
+change once it uses them.
 
 ## Overview
 
@@ -737,60 +737,173 @@ the runner was removed, so it says nothing about the job.
 
 ## Krystal Cloud provider
 
-Uses [go-katapult](https://github.com/krystal/go-katapult).
+Uses the client and the build spec of
+[go-katapult](https://github.com/krystal/go-katapult).
 
 The provider implements the driver for virtual machines. The package and the
-disk template of a machine belong to the variant.
+disk template of a machine belong to the variant. Both are permalinks.
 
-- Each compute config has a dedicated virtual machine group, which is how `List`
-  recognizes its machines.
+- Each compute config has a dedicated virtual machine group. A machine belongs
+  to the config if it is in that group and `compute.IsName` accepts the name in
+  its annotation `onejob-name`. The machine that runs onejob has no such
+  annotation, so it is safe even if someone puts it into the group.
 - API tokens cannot be limited to a group, so onejob should have its own Krystal
+  organization. The provider also reads the trash and the disks of the whole
   organization.
+- The token needs the scopes `virtual_machines`, `security_groups:read`,
+  `trash_objects:read`, `trash_objects:purge`, `disks:read` and `tasks:read`.
 - User data can have at most 102,400 characters. The setup script is part of it,
   and takes a third more space there. Everyone who can read the machine through
   the API can read it.
-- The API allows 200 requests per minute. If it rejects a request because of
-  that, the provider waits and repeats it.
+- Some answers contain the user data or the initial root password. The provider
+  never decodes them.
+- An error contains the status and the code of an answer, the scopes that the
+  token lacks, and those reasons that are known not to quote the user data, such
+  as an unknown package. If there is another reason, the error only says so.
+
+### Name of a machine
+
+The provider creates each machine with two annotations. `onejob` holds the tag
+of the compute config, and `onejob-name` the complete requested name, which is
+the name of the machine in all results. Annotations are only visible and
+changeable through the API, so a job cannot change them. Later versions must
+keep both.
+
+The host name and the display name at Krystal are the same as the requested name
+at first. If someone changes the host name, the annotations stay as they are,
+and the provider still recognizes the machine. It only uses the host name for a
+machine in the trash that it does not know, as described under
+[Listing machines](#listing-machines). Krystal keeps the host name unique, but
+not the annotation, so the provider tells machines apart by their IDs.
+
+### Limit of requests
+
+The API allows 200 requests per minute. If it rejects a request because of that,
+the provider repeats it after 5 seconds, and then after 10, 20 and 40 seconds,
+until the time for the call runs out. In tests, the count started again after
+about a minute, but Krystal does not say when it does. The growing delay keeps
+the repetitions from using up the limit, because each call then sends at most 4
+requests per minute. No other failed request is repeated within a call, except
+to look again at a machine that is being created.
+
+A list needs one request for each machine and two more, and a third one if the
+trash has a machine that the provider does not know. With a list every 10
+seconds, 20 machines need 132 requests per minute. That leaves some room for
+creating and deleting them. A deletion needs 6 requests per minute while the
+machine boots, and 12 while it stops. Deleting 20 machines that boot at the same
+time therefore exceeds the limit, and works only because of the delays. Compute
+configs that share the limit also share these numbers.
 
 ### Creating a machine
 
 The API answers a request with a build. The machine and its ID appear later,
 usually within a minute. `Create` waits until the machine is in the list, but
-not until it boots. It returns an error if the build fails. A request whose
-answer was lost is never repeated. The machine that it may have created appears
-in the list under its name.
+not until it boots. It looks every 10 seconds, which costs no time, because a
+machine took 57 to 101 seconds to boot in tests. A look that fails does not end
+the call. `Create` returns an error if the build fails. It only returns a
+machine that has exactly the requested name.
+
+A request whose answer was lost is never repeated. The machine that it may have
+created appears in the list under its name. `Create` is only certain that there
+is no machine if Krystal refused the request because of the limit, or with a
+status and a code that the API documents together for this request. A validation
+error only counts if its reasons can be read and none of them contains the
+requested name. If the host name is in use, there may be a machine from an
+earlier request.
 
 `CreateTimeout` returns 90 seconds, because the machine took up to 51 seconds to
-appear in tests. The pool gives up on all other calls after 1 minute. That is
-enough for `Delete`, because the pool repeats it.
-
-A machine that is still being built has the state `stopped`, like one that
-powered itself off. If the provider reported that, the pool would delete the
-machine. It therefore reports a `stopped` machine as pending until it has seen
-it in another state, or until the machine is 5 minutes old. All other states are
-reported as they are, also for machines of an earlier process. The state of the
-build does not help, because it can be complete before the machine starts.
-
-According to the API documentation, a machine can also have the state `failed`.
-The provider reports it as stopped.
+appear in tests. The provider does not request a machine if less than 60 seconds
+are left, because `Create` could end before it appears. The pool gives up on all
+other calls after 1 minute. That is enough for `Delete`, because the pool
+repeats it.
 
 Machines start from a standard Ubuntu template, and the setup script does the
 rest. A new machine is ready for a runner after about 3 minutes. A disk template
 that already contains Docker and the image would save an estimated 45 seconds,
 but the API cannot create one.
 
+### State of a machine
+
+| Krystal   | onejob                                          |
+| --------- | ----------------------------------------------- |
+| `started` | running                                         |
+| `failed`  | stopped                                         |
+| `stopped` | stopped, or pending if it may not have booted   |
+| others    | pending, such as `allocating` or `transferring` |
+
+A machine that has not booted yet has the state `stopped`, like one that powered
+itself off. If the provider reported that, the pool would delete the machine. It
+therefore reports a `stopped` machine as pending until it has seen it in another
+state, or until the machine is 5 minutes old. The state of the build does not
+help, because it can be complete before the machine starts.
+
+The local clock can be wrong. The age is therefore the difference between two
+times that Krystal sets: the `Date` header of the answer and the creation time
+in the same answer. The local clock only counts if the header is missing or
+cannot be read.
+
+An answer can be older than what another call saw meanwhile, so only what was
+seen before the request counts. A state that the API does not document is
+pending, but does not prove that the machine has booted.
+
+What the provider knows about a machine is only in memory: its name, and whether
+it was seen in another state than `stopped`. The state only matters while the
+machine is less than 5 minutes old. The name matters until the machine is gone,
+because the trash does not show it. A build does not prove that its machine
+still belongs to the compute config, because someone can have taken it over.
+
+A successful `List` forgets each machine that it does not return, because that
+machine is gone or no longer belongs to the compute config. It only keeps those
+that another call has recognized since that `List` began. If someone takes a
+machine over and moves it to the trash before the provider has noticed the
+change, or while a request about it is on its way, the provider can still count
+it as its own. While no `List` succeeds, each machine is remembered for at least
+an hour after it was last seen.
+
+The provider remembers the builds that this process requested apart from that,
+each for at least an hour. It finds them by the requested name, and by the ID of
+the machine once `Create` has read it from the build. They stay if the provider
+forgets the machine. After a restart, only the state and the age count.
+
 ### Listing machines
 
 The list of the organization has neither the state nor the group of a machine,
-so each machine needs one more request. `List` returns a machine only if that
-answer names the group of the compute config. To avoid requests for other
-machines, onejob gives its machines an annotation, by which the API can filter
-the list. The annotation does not prove anything by itself. A machine that is
-gone by the time of the second request is left out.
+so each machine needs one more request. To avoid requests for other machines,
+the API filters the list by the annotation `onejob`. That annotation does not
+prove anything by itself. The answer to the second request has the group and
+`onejob-name`, which decide. A machine that is gone by then is left out.
 
-With a list every 10 seconds, the limit of requests is enough for about 20
-machines, with some room for creating and deleting them. Compute configs that
-share the limit also share this number.
+`List` then adds the machines in the trash as stopped, so that a deletion that
+was interrupted by a restart is completed. It reads the trash last, so that a
+machine that moves there meanwhile is not missed. A machine that someone
+restores from the trash meanwhile can be missing until the next `List`. The API
+only shows the ID of a machine in the trash. If the provider knows a machine
+with that ID, it reports the machine under the name that it had when it was last
+recognized.
+
+For a machine that it does not know, such as after a restart, the provider
+requests the list of disks, which still has the host name. It accepts only host
+names for which `compute.IsName` confirms the complete format and the compute
+config. The prefix `onejob-` is not enough, because the machine that runs onejob
+may have it too. All other machines stay in the trash, which Krystal keeps for 3
+days. After a restart, only the current host name of a machine in the trash
+counts. If someone changed it to one that is not accepted, the provider does not
+find the machine, and Krystal removes it later. The creation time of a machine
+in the trash is not available, so `List` returns the current time.
+
+If any request fails or an answer lacks something that it must have, `List`
+returns an error and no machines. The pool would otherwise forget those that are
+missing. If a machine has no group, or a disk no machine, the answer must say so
+with null. It is an error if the field is missing. It is also an error if the
+annotations of a machine are missing or null, because a machine without any has
+an empty list.
+
+A list with more than 100 entries has several pages. If an entry disappears
+between two requests, another one can move to a page that was read before. The
+provider therefore returns an error if it did not get as many entries as the
+first page announced. The next call reads the list again. It does not notice if
+one entry is added and another one removed at the same time. The API leaves out
+the number of entries if a list is very long, and that is an error too.
 
 ### Deleting a machine
 
@@ -798,32 +911,53 @@ Deleting a machine stops it and moves it to the trash, so `Delete` also purges
 that one trash object. It never purges the whole trash. Purging also deletes the
 disk and releases the IP addresses.
 
+`Delete` begins by asking for the machine, and does so again every 10 seconds
+until it is gone. What it does next depends on the answer. It can therefore
+continue at every point, also in a new process after its first `List`:
+
+- The machine exists: `Delete` moves it to the trash, but not while it may still
+  be building. If the machine does not belong to the compute config, it returns
+  an error and deletes nothing. If the machine is still there after its deletion
+  was accepted, `Delete` waits 10 seconds before it looks again and repeats the
+  deletion.
+- The machine is in the trash: `Delete` purges it and waits for the result. It
+  first checks that the trash object is the one of this machine. If the provider
+  does not know the machine as its own, it returns an error and purges nothing,
+  because someone may have taken the machine over.
+- The machine is not found: it is deleted.
+
 Deleting a machine that is still being built leaves its disk and an IP address
 behind, which may cost money and do not show whose they were. `Delete` therefore
 first waits until the provider no longer reports the machine as pending, and
-until its build has ended if the provider knows the build. It does not wait for
-a machine that is more than 5 minutes old, so that a build that hangs cannot
-keep the machine forever. If the time for the call runs out first, `Delete`
-returns an error, and the pool tries again.
+until its build has ended if the provider knows the build. Only the states
+`complete` and `failed` mean that a build has ended. The build must also show
+that it made this machine. The provider may only know a build by the name of the
+machine, and someone can change that to the name of another machine. If the
+build shows another machine or none, `Delete` waits as if the build had not
+ended. It does not wait for a machine that is more than 5 minutes old, so that a
+build that hangs cannot keep the machine forever. If the time for the call runs
+out first, `Delete` returns an error, and the pool tries again. This is common
+for a machine that has just been created, because it boots for longer than that.
 
 The API accepts a purge while the machine is still stopping, but the task then
-fails and the machine stays in the trash. `Delete` therefore waits for the
-result, and repeats the purge until it succeeds.
+fails and the machine stays in the trash. This took up to 51 seconds in tests.
+`Delete` repeats the purge until it succeeds.
 
-`List` includes machines in the trash as stopped, so that a deletion that was
-interrupted by a restart is completed. The API shows neither the name nor the
-group of a machine in the trash, but the list of disks still has its host name.
-The provider uses the name of the machine as its host name, and accepts only
-names for which `compute.IsName` confirms the complete format and the compute
-config. The prefix `onejob-` is not enough, because the machine that runs onejob
-may have it too. All other machines stay in the trash, which Krystal keeps for 3
-days.
+Deleting a running machine took 52 seconds in a test. Deleting one that was
+still being built took 107 seconds in two calls, and 140 seconds in three calls
+when Krystal needed more than a minute for the purge.
+
+A purge deletes the disk a few seconds before the machine. A new process cannot
+recognize the machine during that time. If a purge failed at that point, which
+was never seen, it would not find the machine. Krystal would then remove it
+after 3 days.
 
 ### Network
 
-onejob reaches the machines on their public IPv4 addresses. A security group on
-the virtual machine group protects them. It has one rule for incoming traffic,
-which allows SSH from the machine that runs onejob, and it allows all outgoing
+onejob reaches the machines on their public IPv4 addresses. Each machine also
+gets a public IPv6 address, because jobs may need one. A security group on the
+virtual machine group protects both. It has one rule for incoming traffic, which
+allows SSH from the machine that runs onejob, and it allows all outgoing
 traffic. If onejob runs on a Krystal machine, the rule names that machine
 instead of an address.
 
@@ -831,8 +965,10 @@ The group covers a new machine from its first boot, applies to IPv4 and IPv6,
 and blocks other runner machines too. IPv6 ping is not blocked. Changes to a
 group take up to about half a minute to apply.
 
-A machine without any security group is open to the internet. The provider
-therefore checks before each creation that the virtual machine group has one,
+The firewall that each machine loads during boot is a second layer. It does not
+protect the machine before it is loaded, and without a security group everything
+from the internet would reach the machine until then. The provider therefore
+checks before each creation that the virtual machine group has a security group,
 and returns an error if not. It does not check the rules, which are up to the
 operator.
 
