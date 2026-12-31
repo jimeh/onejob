@@ -87,7 +87,7 @@ type Provider struct {
 	listed         map[string]bool // the names in the configuration
 	installationID int64
 	jwt            scaleset.JWTProvider
-	newClient      func() scaleset.HTTPClient
+	newClient      func() *http.Client // one that the caller may change
 	log            *slog.Logger
 	// started is true once Run was called.
 	started atomic.Bool
@@ -95,12 +95,9 @@ type Provider struct {
 	// mu guards the rest. Only the goroutine of Run changes repositories, and no
 	// request is made with the lock.
 	mu sync.Mutex
-	// names has the repository that has a name, or was the last one to have it.
-	names map[string]*repository
-	// runners has the repository of each runner by the name of the runner. A name
-	// of a repository can move to another one, and asking that one about the runner
-	// would look like proof that the runner is gone.
-	runners map[string]runner
+	// repositories has all that were known since the start, by their ID at GitHub in
+	// decimal, or by their name without Discover.
+	repositories map[string]*repository
 	// loaded is true once the repositories are known.
 	loaded bool
 }
@@ -112,6 +109,9 @@ type queue struct {
 	// token, all others wait for it.
 	client *scaleset.Client
 	log    *slog.Logger
+	// retryAt is when RemoveRunner may ask again after GitHub refused to answer. It
+	// is zero if GitHub did not. The lock of the provider guards it.
+	retryAt time.Time
 }
 
 var _ jobs.Provider = (*Provider)(nil)
@@ -141,7 +141,7 @@ func newHTTPClient() *http.Client {
 
 // newProvider gives each queue its own HTTP client, with its own connections, if
 // client is nil. So does the request for the repositories.
-func newProvider(cfg Config, client scaleset.HTTPClient) (*Provider, error) {
+func newProvider(cfg Config, client *http.Client) (*Provider, error) {
 	switch {
 	case cfg.ClientID == "":
 		return nil, errors.New("github: the client ID is missing")
@@ -164,14 +164,14 @@ func newProvider(cfg Config, client scaleset.HTTPClient) (*Provider, error) {
 		listed:         map[string]bool{},
 		installationID: cfg.InstallationID,
 		log:            cfg.Logger,
-		names:          map[string]*repository{},
-		runners:        map[string]runner{},
+		repositories:   map[string]*repository{},
 		loaded:         cfg.Discover == DiscoverNone,
-		newClient: func() scaleset.HTTPClient {
-			if client != nil {
-				return client
+		newClient: func() *http.Client {
+			if client == nil {
+				return newHTTPClient()
 			}
-			return newHTTPClient()
+			c := *client
+			return &c
 		},
 	}
 	seen := map[string]bool{}
@@ -207,7 +207,7 @@ func newProvider(cfg Config, client scaleset.HTTPClient) (*Provider, error) {
 		}
 		p.listed[name] = true
 		if cfg.Discover == DiscoverNone {
-			p.names[name] = &repository{name: name, fullName: fullName, served: true}
+			p.repositories[name] = &repository{name: name, fullName: fullName, served: true}
 		}
 	}
 
@@ -246,7 +246,7 @@ func script(image, program string) string {
 
 // NewRunner implements jobs.Provider.
 func (p *Provider) NewRunner(ctx context.Context, id jobs.Queue, name string) (jobs.Runner, error) {
-	r, q, err := p.servedQueue(id)
+	q, err := p.servedQueue(id)
 	if err != nil {
 		return jobs.Runner{}, err
 	}
@@ -265,9 +265,6 @@ func (p *Provider) NewRunner(ctx context.Context, id jobs.Queue, name string) (j
 	if err != nil {
 		return jobs.Runner{}, err
 	}
-	p.mu.Lock()
-	p.remember(name, r)
-	p.mu.Unlock()
 	return jobs.Runner{
 		Script: "export ACTIONS_RUNNER_INPUT_JITCONFIG='" + config + "'\n" +
 			script(p.images[id.RunnerSet], runnerScript),
@@ -305,17 +302,39 @@ func (q *queue) register(ctx context.Context, name string) (string, error) {
 
 // RemoveRunner implements jobs.Provider.
 func (p *Provider) RemoveRunner(ctx context.Context, id jobs.Queue, name string) (bool, error) {
-	q, err := p.queueOfRunner(id, name)
+	q, err := p.queueOfRunner(id)
 	if err != nil {
 		return false, err
 	}
+	if !p.mayAsk(q) {
+		return false, errors.New("github: cannot look up the runner: GitHub refused it less than a minute ago")
+	}
 	removed, err := q.remove(ctx, name)
-	if removed {
-		p.mu.Lock()
-		delete(p.runners, name)
-		p.mu.Unlock()
+
+	refused, ok := errors.AsType[*callError](err)
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	q.retryAt = time.Time{}
+	if ok && refused.refused {
+		q.retryAt = time.Now().Add(refusedDelay)
 	}
 	return removed, err
+}
+
+// mayAsk reports whether RemoveRunner can send requests for a queue. After GitHub
+// refused one, only a single call at a time finds out whether it still does. The
+// pool asks every 10 seconds about each machine, and all queues share the requests.
+func (p *Provider) mayAsk(q *queue) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	now := time.Now()
+	if now.Before(q.retryAt) {
+		return false
+	}
+	if !q.retryAt.IsZero() {
+		q.retryAt = now.Add(refusedDelay)
+	}
+	return true
 }
 
 func (q *queue) remove(ctx context.Context, name string) (bool, error) {

@@ -7,7 +7,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"maps"
 	"net/http"
 	"strconv"
 	"strings"
@@ -19,19 +18,18 @@ import (
 )
 
 const (
+	apiHost = "api.github.com"
 	// discoverInterval is the time between two requests for the repositories.
 	discoverInterval = time.Minute
 	// pageSize is the largest one that GitHub allows.
 	pageSize = 100
-	// keepRunner is how long a runner is remembered after the last question about
-	// it. The default lifetime of a machine is half as long.
-	keepRunner = 24 * time.Hour
 )
 
 // repository is one that is or was served, or that the installation has access to.
 // It stays the same one when its name changes.
 type repository struct {
-	name     string // in lower case, as in the name of a queue
+	id       int64  // at GitHub, or 0 without Discover, because it is not known
+	name     string // of its queues
 	fullName string // as GitHub or the configuration spells it
 	served   bool
 	// missing is true if the last complete list did not have it.
@@ -40,10 +38,22 @@ type repository struct {
 	queues map[string]*queue
 }
 
-// runner is what the provider knows about a runner that may exist.
-type runner struct {
-	repository *repository
-	seen       time.Time
+// queueName returns the name of the queues of a repository. The name of a
+// repository can move to another one, so the ID after it decides. The rest is for
+// people who read the logs.
+func queueName(fullName string, id int64) string {
+	return strings.ToLower(fullName) + "#" + strconv.FormatInt(id, 10)
+}
+
+// find returns the repository of a queue, or nil if there is none. The name can be
+// forged, so it is only compared with what GitHub or the configuration named. It
+// needs the lock.
+func (p *Provider) find(queue string) *repository {
+	if p.discover == DiscoverNone {
+		return p.repositories[queue]
+	}
+	_, id, _ := strings.CutLast(queue, "#")
+	return p.repositories[id]
 }
 
 // queue returns a queue of a repository under its current name. It needs the lock.
@@ -51,11 +61,19 @@ func (p *Provider) queue(r *repository, set string) (*queue, error) {
 	if q := r.queues[set]; q != nil {
 		return q, nil
 	}
+	httpClient := p.newClient()
+	if r.id != 0 {
+		httpClient.Transport = &tokenLimiter{
+			RoundTripper: httpClient.Transport,
+			path:         p.tokenPath(),
+			body:         fmt.Sprintf(`{"repository_ids":[%d]}`, r.id),
+		}
+	}
 	client, err := scaleset.NewClientWithJWTProvider(scaleset.ClientWithJWTProviderConfig{
 		GitHubConfigURL: "https://github.com/" + r.fullName,
 		InstallationID:  p.installationID,
 		SystemInfo:      scaleset.SystemInfo{System: "onejob"},
-	}, p.jwt, scaleset.WithHTTPClient(p.newClient()))
+	}, p.jwt, scaleset.WithHTTPClient(httpClient))
 	if err != nil {
 		return nil, errors.New("github: cannot create a client for the repository")
 	}
@@ -70,75 +88,79 @@ func (p *Provider) queue(r *repository, set string) (*queue, error) {
 	return r.queues[set], nil
 }
 
-// servedQueue returns a queue that can get new runners, and its repository.
-func (p *Provider) servedQueue(id jobs.Queue) (*repository, *queue, error) {
+// tokenLimiter makes the library ask for tokens that are only valid for one
+// repository. The library only knows the name of the repository. If that moves to
+// another one, GitHub refuses the requests instead of answering for the wrong one.
+type tokenLimiter struct {
+	http.RoundTripper
+	path, body string
+}
+
+func (l *tokenLimiter) RoundTrip(r *http.Request) (*http.Response, error) {
+	if r.Method == http.MethodPost && r.URL.Host == apiHost && r.URL.Path == l.path {
+		if r.Body != nil {
+			_ = r.Body.Close()
+		}
+		r = r.Clone(r.Context())
+		r.GetBody = func() (io.ReadCloser, error) { return io.NopCloser(strings.NewReader(l.body)), nil }
+		r.Body, _ = r.GetBody()
+		r.ContentLength = int64(len(l.body))
+	}
+	return l.RoundTripper.RoundTrip(r)
+}
+
+func (p *Provider) tokenPath() string {
+	return fmt.Sprintf("/app/installations/%d/access_tokens", p.installationID)
+}
+
+// servedQueue returns a queue that can get new runners.
+func (p *Provider) servedQueue(id jobs.Queue) (*queue, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	r := p.names[id.Name]
+	r := p.find(id.Name)
 	if p.images[id.RunnerSet] == "" || r == nil || !r.served || r.name != id.Name {
-		return nil, nil, errors.New("github: this queue is not configured or not served")
+		return nil, errors.New("github: this queue is not configured or not served")
 	}
-	q, err := p.queue(r, id.RunnerSet)
-	return r, q, err
+	return p.queue(r, id.RunnerSet)
 }
 
 // queueOfRunner returns the queue to ask about a runner. The repository does not
-// have to be served anymore. The name in id can be forged, so it is only used to
-// find a repository that GitHub or the configuration named.
-func (p *Provider) queueOfRunner(id jobs.Queue, name string) (*queue, error) {
+// have to be served anymore, and can have another name now.
+func (p *Provider) queueOfRunner(id jobs.Queue) (*queue, error) {
 	if p.images[id.RunnerSet] == "" {
 		return nil, errors.New("github: this runner set is not configured")
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	r := p.runners[name].repository
-	if r == nil {
-		r = p.names[id.Name]
-	}
+	r := p.find(id.Name)
 	switch {
 	case r == nil && !p.loaded:
 		return nil, errors.New("github: the repositories are not known yet")
 	case r == nil:
 		return nil, errors.New("github: this queue is not configured")
 	}
-	// The name can move to another repository before the next attempt.
-	p.remember(name, r)
-	if p.names[r.name] != r {
-		return nil, errors.New("github: another repository has the name of the one that the runner belongs to")
-	}
 	return p.queue(r, id.RunnerSet)
 }
 
-// remember records the repository of a runner. It needs the lock.
-func (p *Provider) remember(name string, r *repository) {
-	now := time.Now()
-	if _, ok := p.runners[name]; !ok {
-		// Most machines stop after their job, and then nobody asks about the runner.
-		maps.DeleteFunc(p.runners, func(_ string, old runner) bool {
-			return now.Sub(old.seen) > keepRunner
-		})
-	}
-	p.runners[name] = runner{repository: r, seen: now}
-}
-
-// served returns the repositories that are served, by name. It needs the lock.
-func (p *Provider) served() map[string]*repository {
-	served := map[string]*repository{}
-	for name, r := range p.names {
-		if r.served && r.name == name {
-			served[name] = r
+// served returns the repositories that are served, by the name of their queues. It
+// needs the lock.
+func (p *Provider) served() map[string]string {
+	served := map[string]string{}
+	for _, r := range p.repositories {
+		if r.served {
+			served[r.name] = r.fullName
 		}
 	}
 	return served
 }
 
-func (p *Provider) servedQueues() map[jobs.Queue]*repository {
+func (p *Provider) servedQueues() map[jobs.Queue]bool {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	queues := map[jobs.Queue]*repository{}
-	for name, r := range p.served() {
+	queues := map[jobs.Queue]bool{}
+	for name := range p.served() {
 		for set := range p.images {
-			queues[jobs.Queue{RunnerSet: set, Name: name}] = r
+			queues[jobs.Queue{RunnerSet: set, Name: name}] = true
 		}
 	}
 	return queues
@@ -152,8 +174,7 @@ func (p *Provider) allowsPublic(name string) bool {
 // discovery keeps the repositories up to date. Only the goroutine of Run uses it.
 type discovery struct {
 	*Provider
-	client       scaleset.HTTPClient
-	repositories map[int64]*repository // by the ID at GitHub
+	client *http.Client
 	// absent has the names in the configuration that the last complete list did not
 	// have.
 	absent map[string]bool
@@ -208,29 +229,23 @@ func (d *discovery) apply(l listing) {
 	d.mu.Lock()
 	before := d.served()
 	for id, f := range l.repositories {
-		r := d.repositories[id]
+		key := strconv.FormatInt(id, 10)
+		r := d.repositories[key]
 		if r == nil {
-			r = &repository{}
-			d.repositories[id] = r
+			r = &repository{id: id}
+			d.repositories[key] = r
 		}
-		name := f.name()
-		if r.name != name {
+		if name := queueName(f.fullName, id); r.name != name {
 			r.name = name
 			r.queues = nil // Their clients have the old name.
 		}
 		r.fullName = f.fullName
 		r.missing = false
-		r.served = !f.inactive && (f.private || d.allowsPublic(name))
-		// This list has only one repository of this name. If the other one is in it
-		// too, that sets what it is now.
-		if other := d.names[name]; other != nil && other != r && other.name == name {
-			other.served = false
-		}
-		d.names[name] = r
+		r.served = !f.inactive && (f.private || d.allowsPublic(f.name()))
 	}
 	if l.complete {
-		for id, r := range d.repositories {
-			if _, ok := l.repositories[id]; ok {
+		for _, r := range d.repositories {
+			if _, ok := l.repositories[r.id]; ok {
 				continue
 			}
 			if r.missing {
@@ -246,15 +261,15 @@ func (d *discovery) apply(l listing) {
 }
 
 // report logs what a list changed.
-func (d *discovery) report(l listing, before, after map[string]*repository) {
-	for name, r := range before {
-		if after[name] != r {
-			d.log.Info("not serving a repository anymore", "repository", name)
+func (d *discovery) report(l listing, before, after map[string]string) {
+	for queue, repository := range before {
+		if after[queue] == "" {
+			d.log.Info("not serving a repository anymore", "repository", repository, "queue", queue)
 		}
 	}
-	for name, r := range after {
-		if before[name] != r {
-			d.log.Info("serving a repository", "repository", name)
+	for queue, repository := range after {
+		if before[queue] == "" {
+			d.log.Info("serving a repository", "repository", repository, "queue", queue)
 		}
 	}
 	if !l.complete && !d.incomplete {
@@ -301,7 +316,6 @@ func (d *discovery) list(ctx context.Context) (listing, error) {
 	}
 
 	l := listing{repositories: map[int64]found{}, complete: true}
-	ids := map[string]int64{}
 	total := 0
 	for page := 1; page == 1 || (page-1)*pageSize < total; page++ {
 		p, err := call(ctx, callTimeout, what, func(ctx context.Context) (repositoryPage, error) {
@@ -322,12 +336,9 @@ func (d *discovery) list(ctx context.Context) (listing, error) {
 				l.complete = false
 				continue
 			}
-			f := found{fullName: *r.FullName, private: *r.Private, inactive: *r.Archived || *r.Disabled}
-			if id, ok := ids[f.name()]; ok && id != *r.ID {
-				return listing{}, errors.New("github: cannot " + what + ": two of them have the same name")
+			l.repositories[*r.ID] = found{
+				fullName: *r.FullName, private: *r.Private, inactive: *r.Archived || *r.Disabled,
 			}
-			ids[f.name()] = *r.ID
-			l.repositories[*r.ID] = f
 		}
 	}
 	if len(l.repositories) != total {
@@ -343,8 +354,8 @@ func (d *discovery) token(ctx context.Context) (string, error) {
 		return "", err
 	}
 	var answer struct{ Token string }
-	err = d.request(ctx, http.MethodPost, fmt.Sprintf("/app/installations/%d/access_tokens", d.installationID),
-		appToken, `{"permissions":{"metadata":"read"}}`, http.StatusCreated, &answer)
+	err = d.request(ctx, http.MethodPost, d.tokenPath(), appToken,
+		`{"permissions":{"metadata":"read"}}`, http.StatusCreated, &answer)
 	if err == nil && answer.Token == "" {
 		err = errors.New("there is no token")
 	}
@@ -379,7 +390,7 @@ func (d *discovery) page(ctx context.Context, token string, page int) (repositor
 func (d *discovery) request(
 	ctx context.Context, method, path, token, body string, status int, answer any,
 ) error {
-	r, err := http.NewRequestWithContext(ctx, method, "https://api.github.com"+path, strings.NewReader(body))
+	r, err := http.NewRequestWithContext(ctx, method, "https://"+apiHost+path, strings.NewReader(body))
 	if err != nil {
 		return err
 	}

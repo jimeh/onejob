@@ -27,6 +27,9 @@ const (
 	// as those of a repository with Actions turned off, and all queues share the
 	// requests of the installation.
 	maxRefusedBackoff = 15 * time.Minute
+	// refusedDelay is how long RemoveRunner sends no request for a queue after GitHub
+	// refused one.
+	refusedDelay = time.Minute
 	// conflictDelay is the time between two attempts while GitHub still has the
 	// session of a process that was killed.
 	conflictDelay = 10 * time.Second
@@ -56,11 +59,10 @@ func (p *Provider) Run(ctx context.Context, pool jobs.Pool) error {
 		<-ctx.Done()
 	} else {
 		d := &discovery{
-			Provider:     p,
-			client:       p.newClient(),
-			repositories: map[int64]*repository{},
-			absent:       map[string]bool{},
-			numbers:      numbers{served: -1},
+			Provider: p,
+			client:   p.newClient(),
+			absent:   map[string]bool{},
+			numbers:  numbers{served: -1},
 		}
 		d.run(ctx, w)
 	}
@@ -82,9 +84,8 @@ type workers struct {
 }
 
 type running struct {
-	repository *repository
-	cancel     context.CancelFunc
-	done       chan struct{}
+	cancel context.CancelFunc
+	done   chan struct{}
 }
 
 // update stops and starts workers so that they match what is served. A queue
@@ -94,7 +95,7 @@ func (w *workers) update(ctx context.Context) {
 	wanted := w.provider.servedQueues()
 	var stopped []jobs.Queue
 	for id, r := range w.running {
-		if wanted[id] != r.repository {
+		if !wanted[id] {
 			r.cancel()
 			stopped = append(stopped, id)
 		}
@@ -109,24 +110,22 @@ func (w *workers) update(ctx context.Context) {
 		delete(w.running, id)
 		w.pool.SetDemand(id, 0)
 	}
-	for id, r := range wanted {
+	for id := range wanted {
 		if w.running[id] == nil {
-			w.start(ctx, id, r)
+			w.start(ctx, id)
 		}
 	}
 }
 
-func (w *workers) start(ctx context.Context, id jobs.Queue, r *repository) {
-	w.provider.mu.Lock()
-	q, err := w.provider.queue(r, id.RunnerSet)
-	w.provider.mu.Unlock()
+func (w *workers) start(ctx context.Context, id jobs.Queue) {
+	q, err := w.provider.servedQueue(id)
 	if err != nil {
 		w.provider.log.Error("cannot serve a queue", "queue", id.Name, "runner_set", id.RunnerSet, "error", err)
 		return
 	}
 	ctx, cancel := context.WithCancel(ctx)
 	done := make(chan struct{})
-	w.running[id] = &running{repository: r, cancel: cancel, done: done}
+	w.running[id] = &running{cancel: cancel, done: done}
 	begin := w.nextStart()
 	go func() {
 		defer close(done)

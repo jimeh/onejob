@@ -388,6 +388,83 @@ func TestRemoveRunner(t *testing.T) {
 	}
 }
 
+// All queues share the requests that GitHub allows, and the pool asks about each
+// machine every 10 seconds.
+func TestRemoveRunnerRefused(t *testing.T) {
+	for name, tt := range map[string]struct {
+		status int // for the first 70 seconds
+		want   []string
+	}{
+		"refused": {http.StatusForbidden, []string{"0s", "1m0s", "2m0s", "2m10s"}},
+		"other error": {
+			http.StatusBadRequest,
+			[]string{"0s", "10s", "20s", "30s", "40s", "50s", "1m0s", "1m10s", "1m20s", "1m30s", "1m40s", "1m50s", "2m0s", "2m10s"},
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				f := newFake(t)
+				f.addScaleSet("small")
+				f.answer = func(request string, _ *http.Request) (*http.Response, error) {
+					if request == "get runner" && time.Since(f.began) < 70*time.Second {
+						return response(tt.status, ""), nil
+					}
+					return nil, nil
+				}
+				p := f.provider(f.config())
+				var want []string
+				for _, at := range tt.want {
+					want = append(want, at+" get runner")
+				}
+				for range 14 {
+					before := len(f.events)
+					removed, err := p.RemoveRunner(t.Context(), testQueue, "onejob-1")
+					if silent := len(f.events) == before; removed != (err == nil) || silent && err == nil {
+						t.Errorf("after %s: RemoveRunner = %t, %v", time.Since(f.began), removed, err)
+					}
+					time.Sleep(10 * time.Second)
+				}
+				f.wantEvents([]string{"get runner"}, want...)
+			})
+		})
+	}
+}
+
+// Otherwise the requests would grow with the number of machines.
+func TestOneCallAfterRefusal(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := newFake(t)
+		f.addScaleSet("small")
+		asked, release := make(chan struct{}, 2), make(chan struct{})
+		f.answer = func(request string, _ *http.Request) (*http.Response, error) {
+			if request != "get runner" {
+				return nil, nil
+			}
+			if asked <- struct{}{}; time.Since(f.began) > 0 {
+				<-release
+			}
+			return response(http.StatusForbidden, ""), nil
+		}
+		p := f.provider(f.config())
+		ask := func() {
+			if _, err := p.RemoveRunner(t.Context(), testQueue, "onejob-1"); err == nil {
+				t.Error("there is no error")
+			}
+		}
+		ask()
+		<-asked
+		time.Sleep(time.Minute)
+		go ask()
+		<-asked
+		go ask()
+		synctest.Wait()
+		if len(asked) > 0 {
+			t.Error("a second call sent a request before the first one had its answer")
+		}
+		close(release)
+	})
+}
+
 // The library waits for a token that another call requests, and does not look at
 // the context. This is not in a bubble, because a mutex does not count as blocked.
 func TestCancelWhileAnotherCallHangs(t *testing.T) {

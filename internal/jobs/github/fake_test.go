@@ -60,6 +60,8 @@ type fakeGitHub struct {
 	runners   []fakeRunner
 	lastID    int
 	capacity  int
+	// discovers is true if the provider asks for the repositories.
+	discovers bool
 	// changed is closed when there is a new message.
 	changed chan struct{}
 }
@@ -83,8 +85,10 @@ func (b *logBuffer) String() string {
 }
 
 type fakeRepository struct {
-	id         int
-	name       string
+	id   int
+	name string
+	// listed has the names that the provider saw in a list, in lower case.
+	listed     []string
 	visibility string
 	archived   bool
 	disabled   bool
@@ -174,6 +178,7 @@ func (f *fakeGitHub) config() Config {
 
 func (f *fakeGitHub) provider(cfg Config) *Provider {
 	f.t.Helper()
+	f.discovers = cfg.Discover != DiscoverNone
 	p, err := newProvider(cfg, &http.Client{Transport: f})
 	if err != nil {
 		f.t.Fatal(err)
@@ -348,11 +353,32 @@ func repositoryOf(r *http.Request) string {
 // metadataToken is a token that can only read metadata.
 const metadataToken = canary + "-metadata"
 
+// getToken returns a token for the whole installation or for one repository, whose
+// home is then a part of it.
 func (f *fakeGitHub) getToken(w http.ResponseWriter, r *http.Request) {
 	body, _ := io.ReadAll(r.Body)
+	if r.ContentLength != int64(len(body)) {
+		f.t.Errorf("Content-Length = %d, want %d", r.ContentLength, len(body))
+	}
 	token := canary
-	if string(body) == `{"permissions":{"metadata":"read"}}` {
+	switch {
+	case f.discovers && string(body) == `{"permissions":{"metadata":"read"}}`:
 		token = metadataToken
+	case f.discovers:
+		var id int
+		if _, err := fmt.Sscanf(string(body), `{"repository_ids":[%d]}`, &id); err != nil ||
+			string(body) != fmt.Sprintf(`{"repository_ids":[%d]}`, id) {
+			f.t.Errorf("request for a token = %q, want one for a single repository", body)
+		}
+		home := (&fakeRepository{id: id}).home()
+		f.record("token for " + home)
+		if f.installedAs(func(r *fakeRepository) bool { return r.id == id }) == nil {
+			reply(w, http.StatusUnprocessableEntity, map[string]string{"message": canary})
+			return
+		}
+		token += "-" + home
+	case len(body) > 0:
+		f.t.Errorf("request for a token = %q, want nothing", body)
 	}
 	if jwt := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer "); strings.Count(jwt, ".") != 2 {
 		f.t.Error("the request for a token has no JWT")
@@ -378,6 +404,7 @@ func (f *fakeGitHub) listRepositories(w http.ResponseWriter, r *http.Request) {
 func page100(total int, repositories ...*fakeRepository) map[string]any {
 	entries := []map[string]any{}
 	for _, r := range repositories {
+		r.listed = append(r.listed, strings.ToLower(r.name))
 		entries = append(entries, map[string]any{
 			"id": r.id, "full_name": r.name, "private": r.visibility != "public",
 			"visibility": r.visibility, "archived": r.archived, "disabled": r.disabled,
@@ -386,23 +413,46 @@ func page100(total int, repositories ...*fakeRepository) map[string]any {
 	return map[string]any{"total_count": total, "repositories": entries}
 }
 
+// installedAs returns nil if no repository of the installation matches.
+func (f *fakeGitHub) installedAs(match func(*fakeRepository) bool) *fakeRepository {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if i := slices.IndexFunc(f.installed, match); i >= 0 {
+		return f.installed[i]
+	}
+	return nil
+}
+
 // homeOf returns nothing if no repository has the name now.
 func (f *fakeGitHub) homeOf(name string) string {
 	f.mu.Lock()
-	defer f.mu.Unlock()
-	if f.installed == nil {
+	everyName := f.installed == nil
+	f.mu.Unlock()
+	if everyName {
 		return name
 	}
-	for _, r := range f.installed {
-		if strings.EqualFold(r.name, name) {
-			return r.home()
-		}
+	r := f.installedAs(func(r *fakeRepository) bool { return strings.EqualFold(r.name, name) })
+	if r == nil {
+		return ""
 	}
-	return ""
+	return r.home()
 }
 
 func (f *fakeGitHub) getRegistration(w http.ResponseWriter, r *http.Request) {
-	if f.homeOf(repositoryOf(r)) == "" {
+	home := f.homeOf(repositoryOf(r))
+	allowed := home != ""
+	if f.discovers {
+		_, own, _ := strings.Cut(r.Header.Get("Authorization"), canary+"-")
+		allowed = own == home
+		// The name can belong to another repository now, but the provider must have
+		// seen it as the name of this one.
+		if f.installedAs(func(of *fakeRepository) bool {
+			return of.home() == own && slices.Contains(of.listed, repositoryOf(r))
+		}) == nil {
+			f.t.Errorf("a client for %s has a token for %s", repositoryOf(r), own)
+		}
+	}
+	if !allowed {
 		reply(w, http.StatusNotFound, map[string]string{"message": "Not Found"})
 		return
 	}

@@ -313,8 +313,8 @@ How a provider can answer depends on the CI system:
   that was given to a queue only if it is stopped, if its runner was removed, or
   if it reached the maximum lifetime. The lifetime is a hard limit and the only
   case in which a job is interrupted, unless the job changed the record of its
-  queue, or GitHub gave the
-  [name of its repository](#limits-of-serving-all-repositories) to another one.
+  queue, or its repository is only known by a
+  [name that another one got](#limits-when-repositories-change).
 - **Never start a job on an old machine.** An idle machine is replaced when it
   is 4 hours old. Preparing a runner can take a while, so the pool checks the
   age again right before it starts the runner, and also that the machine has not
@@ -555,9 +555,11 @@ client of GitHub. It long-polls, so onejob needs no webhooks or public endpoint.
 - The configuration lists the repositories, or tells the provider to serve all
   repositories of the installation, as described
   [below](#choosing-the-repositories).
-- The name of a queue is the name of its repository in lower case. If only the
-  spelling in the configuration changes, onejob still recognizes the queues of
-  machines that it finds after a restart.
+- The name of a queue is the name of its repository in lower case, such as
+  `octo/alpha`. If only the spelling in the configuration changes, onejob still
+  recognizes the queues of machines that it finds after a restart. If the
+  provider gets the repositories from GitHub, the ID of the repository follows,
+  such as `octo/alpha#123`. A queue then belongs to one repository for good.
 - Demand is `TotalAssignedJobs` from the statistics of the scale set. Counting
   individual job messages is unreliable, because GitHub truncates them.
 - A runner has the name of its machine. To retire it, the provider looks it up
@@ -598,11 +600,11 @@ as long as a rate limit lasts, but at most 1 hour. Until the first list was
 read, no repository is served.
 
 A request that fails changes nothing. Neither does an answer that lacks the
-number of repositories or the list, or that has two repositories with the same
-name. An answer is complete if all pages have the same number of repositories,
-as many different ones were found, and every entry has all that the provider
-needs. What an incomplete answer says about a repository still counts, but
-nothing is missing because of it. The provider logs a warning when this starts.
+number of repositories or the list. An answer is complete if all pages have the
+same number of repositories, as many different ones were found, and every entry
+has all that the provider needs. What an incomplete answer says about a
+repository still counts, but nothing is missing because of it. The provider logs
+a warning when this starts.
 
 **When a repository is gone.** The provider stops serving a repository after two
 complete answers in a row that do not have it. If the repositories change while
@@ -616,35 +618,36 @@ demand of its queues is 0, so the pool takes back the runners that wait. Runners
 with a job are left to finish.
 
 **Renames.** GitHub keeps the ID of a repository when its name changes, so the
-provider knows that it is the same one. The name of its queues changes. The
-provider closes the sessions, reports a demand of 0 for the old names and opens
-new sessions under the new name. That the scale sets survive a rename is an
-assumption. If another repository gets a name, the old one is not served anymore
-until a list shows its new name. A repository that moves to another account
-leaves the installation.
+provider knows that it is the same one. The name of its queues changes, because
+the library needs the new one. The provider closes the sessions, reports a
+demand of 0 for the old queues and opens new sessions for the new ones. That the
+scale sets survive a rename is an assumption. A repository that moves to another
+account leaves the installation.
+
+Another repository can get the old name. It has another ID and therefore its own
+queues, so the pool never mistakes the machines of one for those of the other.
+The library only knows the name, so the provider requests its tokens for the ID
+of the repository. If the name moved and no list showed it yet, GitHub refuses
+the requests with such a token, instead of answering for the wrong repository.
 
 **Removing runners.** The pool can ask about a runner whose repository is not
-served anymore, or has another name now:
+served anymore, or has another name now. The ID in the name of the queue decides
+which repository that is, and the name before it is ignored. This also works
+after a restart, because a machine records the name of its queue. If GitHub says
+that it knows no runner of this name, that is about the repository in which the
+runner was registered.
 
-- The provider asks GitHub under the current name of the repository. It does
-  this even for a repository that is archived, public or gone. Otherwise its
-  runners that wait would hold their machines for up to 12 hours. Whether GitHub
-  removes runners from an archived repository is not known. If it refuses, the
-  answer is an error like any other.
-- The provider remembers the repository of each runner that it registered or was
-  asked about. After a rename, another repository can get the old name. GitHub
-  would say that it knows no runner of this name there. That looks like proof
-  that the runner is gone, and the pool would delete a machine with a job.
-- If another repository has the last known name of the right one, the provider
-  returns an error without a request.
-- Until the first list was read, every question gets an error. The pool asks
-  again after 10 seconds.
+The provider asks GitHub even if the repository is archived, public or gone.
+Otherwise its runners that wait would hold their machines for up to 12 hours.
+Whether GitHub removes runners from an archived repository is not known. If it
+refuses, the answer is an error like any other. Until the first list was read,
+every question gets an error. The pool asks again after 10 seconds.
 
 The [interface](../internal/jobs/jobs.go) wants an error for a queue that is not
 served, because a job can forge the name of the queue on its machine. Answering
-for repositories that are not served anymore is still safe, because only names
-that GitHub listed since onejob started count. A request is never made for any
-other name. A forged name can only lead to another repository of the
+for repositories that are not served anymore is still safe, because only an ID
+that GitHub listed since onejob started counts. Everything else gets an error
+without a request. A forged ID can only lead to another repository of the
 installation, which has no runner of this name. The job then only loses its own
 machine, as with a repository that is served.
 
@@ -664,6 +667,7 @@ Requests to `api.github.com` count towards the limits of the installation:
 | List of N repositories (`Discover`) | 60 x (1 + N / 100, rounded up) an hour, so 120 for up to 100                         |
 | Queue                               | 3 when it starts, and 3 whenever its token expired, whose lifetime is not documented |
 | Queue that GitHub refuses           | about 4 attempts an hour                                                             |
+| Runners to remove from such a queue | 1 attempt a minute for the queue, mostly 1 or 2 requests                             |
 
 GitHub documents these limits, and that they can change:
 
@@ -694,24 +698,27 @@ then wait for as long as GitHub says and try again.
 Applying a list takes time in proportion to N + Q. If there are too many queues,
 serve fewer repositories, with `Repositories` or in the installation of the App.
 
-### Limits of serving all repositories
+### Limits when repositories change
 
 These are accepted:
 
-- A machine only records the name of its repository. If a repository is renamed
-  and another one gets its old name while onejob is down, or before the provider
-  read a list that shows it, a runner of the old one can seem to be gone. Its
-  machine is then deleted together with its job. GitHub advises against using
-  the old name of a repository again. Recording more would change the format on
-  the machines.
+- Without `Discover`, only the name of a repository is known. If another one
+  gets the name while the first one still has machines, onejob cannot tell them
+  apart. A machine can be deleted together with its job, and jobs of the new
+  repository can wait until the machines of the old one are gone. Do not use
+  such a name again while jobs run.
+- Turning `Discover` on or off changes the names of the queues. The provider
+  returns an error for runners from before, so their machines stay until they
+  power off or reach the maximum lifetime.
 - After a rename, the demand of the new queue includes the jobs that run, but
   their machines count for the old one. The pool creates one machine too many
-  for each of these jobs, until they end.
+  for each of these jobs, until they end. A restart does not change that.
+- If a repository is gone, GitHub cannot be asked about its runners once the
+  token of the queue expired, or after a restart. Machines whose runner waits
+  then stay until they reach the maximum lifetime.
 - A public repository that `Repositories` lists has to be renamed there too.
 - The scale sets of a repository that is not served anymore stay, and jobs for
   them wait.
-- If a repository was renamed or removed while onejob was down, its machines
-  stay until they power off or reach the maximum lifetime.
 - A repository that becomes public is still served for up to 1 minute, or for as
   long as GitHub does not answer. A runner that waits already can take a job
   until the pool has removed it.
@@ -744,8 +751,8 @@ found nothing, or whose message was handled and acknowledged. If GitHub limits
 the rate of requests, the provider waits for as long as GitHub asks, but at most
 1 hour.
 
-If GitHub refuses a request with the status 401, 403 or 404, and it is not a
-rate limit, the wait doubles up to 15 minutes. Some queues never work, perhaps
+If GitHub refuses a request with the status 401, 403, 404 or 422, and it is not
+a rate limit, the wait doubles up to 15 minutes. Some queues never work, perhaps
 because Actions is turned off for the repository, and they should not use up the
 requests that all queues share. The cost is that a queue can take up to 15
 minutes to notice that it has access again.
@@ -824,6 +831,12 @@ A runner that finished its job no longer exists, and counts as removed. The name
 is looked up in the whole repository. If the runner that is found belongs to
 another scale set, the provider leaves it alone and returns an error. It does
 the same if the scale set of the queue does not exist.
+
+The pool asks about each machine every 10 seconds until it gets an answer. If
+GitHub [refuses](#sessions) a request, the provider returns an error without a
+request for the next minute, for all runners of the queue. Then a single call
+tries again. GitHub answers with the status 422 if the provider requests a token
+for a repository that is gone. This is an assumption.
 
 ### Setup of a machine
 

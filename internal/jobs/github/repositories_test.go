@@ -89,17 +89,17 @@ func TestDiscover(t *testing.T) {
 		{DiscoverNone, []string{"octo/private", "octo/listed"}, []string{"octo/listed", "octo/private"}},
 		{
 			DiscoverPrivate, nil,
-			[]string{"octo/internal", "octo/private"},
+			[]string{"octo/internal#2", "octo/private#1"},
 		},
 		{
 			DiscoverPrivate,
 			[]string{"octo/listed", "octo/archived"},
-			[]string{"octo/internal", "octo/listed", "octo/private"},
+			[]string{"octo/internal#2", "octo/listed#4", "octo/private#1"},
 		},
 		{
 			DiscoverAll,
 			[]string{"octo/archived"},
-			[]string{"octo/internal", "octo/listed", "octo/private", "octo/public"},
+			[]string{"octo/internal#2", "octo/listed#4", "octo/private#1", "octo/public#3"},
 		},
 	} {
 		t.Run(fmt.Sprintf("%q %v", tt.discover, tt.listed), func(t *testing.T) {
@@ -212,22 +212,22 @@ func TestRepositoriesChange(t *testing.T) {
 	}{
 		"added": {
 			[]change{{30 * second, other("octo/new")}},
-			[]string{"1m0s open session in id/3", "1m0s demand octo/new small 3"},
+			[]string{"1m0s open session in id/3", "1m0s demand octo/new#3 small 3"},
 		},
 		"removed": {
 			[]change{{30 * second, remove}},
-			[]string{"2m0s close session in id/1", "2m0s demand octo/alpha small 0"},
+			[]string{"2m0s close session in id/1", "2m0s demand octo/alpha#1 small 0"},
 		},
 		"missing once": {[]change{{30 * second, remove}, {90 * second, restore}}, nil},
 		"missing, there and missing again": {
 			[]change{{30 * second, remove}, {90 * second, restore}, {150 * second, remove}},
-			[]string{"4m0s close session in id/1", "4m0s demand octo/alpha small 0"},
+			[]string{"4m0s close session in id/1", "4m0s demand octo/alpha#1 small 0"},
 		},
 		"removed and back": {
 			[]change{{30 * second, remove}, {150 * second, restore}},
 			[]string{
-				"2m0s close session in id/1", "2m0s demand octo/alpha small 0",
-				"3m0s open session in id/1", "3m0s demand octo/alpha small 1",
+				"2m0s close session in id/1", "2m0s demand octo/alpha#1 small 0",
+				"3m0s open session in id/1", "3m0s demand octo/alpha#1 small 1",
 			},
 		},
 		"public and back": {
@@ -236,34 +236,34 @@ func TestRepositoriesChange(t *testing.T) {
 				{90 * second, func(_ *fakeGitHub, alpha *fakeRepository) { alpha.visibility = "private" }},
 			},
 			[]string{
-				"1m0s close session in id/1", "1m0s demand octo/alpha small 0",
-				"2m0s open session in id/1", "2m0s demand octo/alpha small 1",
+				"1m0s close session in id/1", "1m0s demand octo/alpha#1 small 0",
+				"2m0s open session in id/1", "2m0s demand octo/alpha#1 small 1",
 			},
 		},
 		"archived and back": {
 			[]change{{30 * second, archive(true)}, {90 * second, archive(false)}},
 			[]string{
-				"1m0s close session in id/1", "1m0s demand octo/alpha small 0",
-				"2m0s open session in id/1", "2m0s demand octo/alpha small 1",
+				"1m0s close session in id/1", "1m0s demand octo/alpha#1 small 0",
+				"2m0s open session in id/1", "2m0s demand octo/alpha#1 small 1",
 			},
 		},
 		"renamed": {
 			[]change{{30 * second, rename("octo/gamma")}},
 			[]string{
-				"1m0s close session in id/1", "1m0s demand octo/alpha small 0",
-				"1m0s open session in id/1", "1m0s demand octo/gamma small 1",
+				"1m0s close session in id/1", "1m0s demand octo/alpha#1 small 0",
+				"1m0s open session in id/1", "1m0s demand octo/gamma#1 small 1",
 			},
 		},
 		"another spelling": {[]change{{30 * second, rename("OCTO/Alpha")}}, nil},
-		// The new repository must not get the demand of the old one, or lose its own.
+		// Nothing is lost while the name leads to two of them.
 		"name taken": {
 			[]change{{30 * second, func(f *fakeGitHub, alpha *fakeRepository) {
 				remove(f, alpha)
 				other("octo/alpha")(f, alpha)
 			}}},
 			[]string{
-				"1m0s close session in id/1", "1m0s demand octo/alpha small 0",
-				"1m0s open session in id/3", "1m0s demand octo/alpha small 3",
+				"1m0s open session in id/3", "1m0s demand octo/alpha#3 small 3",
+				"2m0s close session in id/1", "2m0s demand octo/alpha#1 small 0",
 			},
 		},
 	} {
@@ -281,10 +281,10 @@ func TestRepositoriesChange(t *testing.T) {
 				f.after(6*time.Minute + 30*second)
 				f.wantEvents(
 					[]string{"session in id/1", "session in id/3", "demand octo/alpha", "demand octo/gamma", "demand octo/new"},
-					append([]string{"0s open session in id/1", "0s demand octo/alpha small 1"}, tt.want...)...)
+					append([]string{"0s open session in id/1", "0s demand octo/alpha#1 small 1"}, tt.want...)...)
 				// The other queue never notices.
 				f.wantEvents([]string{"session in id/2", "demand octo/beta"},
-					"0s open session in id/2", "0s demand octo/beta small 2")
+					"0s open session in id/2", "0s demand octo/beta#2 small 2")
 
 				before := f.lastDemand()
 				stop()
@@ -301,20 +301,38 @@ func TestRepositoriesChange(t *testing.T) {
 	}
 }
 
-// The order in which the two are looked at must not matter.
 func TestRepositoriesSwapNames(t *testing.T) {
-	for range 10 {
-		synctest.Test(t, func(t *testing.T) {
-			f := newFake(t)
-			alpha, beta := f.install(1, "octo/alpha", 1), f.install(2, "octo/beta", 2)
-			defer f.run(f.provider(f.discovering()))()
-			f.after(30 * time.Second)
-			f.edit(func() { alpha.name, beta.name = beta.name, alpha.name })
-			f.after(90 * time.Second)
-			if got, want := fmt.Sprint(f.lastDemand()), "map[octo/alpha:2 octo/beta:1]"; got != want {
-				t.Errorf("demand = %s, want %s", got, want)
-			}
-		})
+	synctest.Test(t, func(t *testing.T) {
+		f := newFake(t)
+		alpha, beta := f.install(1, "octo/alpha", 1), f.install(2, "octo/beta", 2)
+		defer f.run(f.provider(f.discovering()))()
+		f.after(30 * time.Second)
+		f.edit(func() { alpha.name, beta.name = beta.name, alpha.name })
+		f.after(90 * time.Second)
+		f.wantDemand("map[octo/alpha#1:0 octo/alpha#2:2 octo/beta#1:1 octo/beta#2:0]")
+	})
+}
+
+// This happens if a name moves while the pages are read.
+func TestTwoRepositoriesWithOneName(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := newFake(t)
+		renamed := f.install(1, "octo/alpha", 1)
+		f.install(2, "octo/alpha", 2)
+		defer f.run(f.provider(f.discovering()))()
+		// GitHub has the first one under this name, and refuses the client of the other.
+		f.after(30 * time.Second)
+		f.wantDemand("map[octo/alpha#1:1]")
+		f.edit(func() { renamed.name = "octo/old" })
+		f.after(90 * time.Second)
+		f.wantDemand("map[octo/alpha#1:0 octo/alpha#2:2 octo/old#1:1]")
+	})
+}
+
+func (f *fakeGitHub) wantDemand(want string) {
+	f.t.Helper()
+	if got := fmt.Sprint(f.lastDemand()); got != want {
+		f.t.Errorf("demand = %s, want %s", got, want)
 	}
 }
 
@@ -351,7 +369,6 @@ func TestDoubtfulListKeepsRepositories(t *testing.T) {
 		"no number":             {200, []string{`{"repositories":[]}`}, "unexpected answer"},
 		"no repositories":       {200, []string{`{"total_count":0}`}, "unexpected answer"},
 		"repositories are null": {200, []string{`{"total_count":0,"repositories":null}`}, "unexpected answer"},
-		"two with one name":     {200, []string{page(2, beta, strings.Replace(beta, "2", "3", 1))}, "the same name"},
 		"second page fails":     {200, []string{encode(page100(101, archived[:100]...)), "{}"}, "unexpected answer"},
 
 		"fewer than counted": {200, []string{page(2, beta)}, "not complete"},
@@ -385,7 +402,7 @@ func TestDoubtfulListKeepsRepositories(t *testing.T) {
 				stop := f.run(f.provider(f.discovering()))
 				f.after(10*time.Minute + 30*time.Second)
 				f.wantEvents([]string{"session", "demand octo/alpha", "octo/x"},
-					f.eventsWith("0s open session in id/1", "0s demand octo/alpha small 1", "0s open session in id/2")...)
+					f.eventsWith("0s open session in id/1", "0s demand octo/alpha#1 small 1", "0s open session in id/2")...)
 				if !strings.Contains(f.log.String(), tt.warning) {
 					t.Errorf("no warning with %q:\n%s", tt.warning, &f.log)
 				}
@@ -432,6 +449,8 @@ func TestIncompleteList(t *testing.T) {
 			default:
 				return nil, nil
 			}
+			f.mu.Lock()
+			defer f.mu.Unlock()
 			body, err := json.Marshal(page100(total, found...))
 			return response(http.StatusOK, string(body)), err
 		}
@@ -448,13 +467,33 @@ func TestIncompleteList(t *testing.T) {
 
 const testRunner = "onejob-1"
 
-// wantRemove asks to remove a runner of octo/alpha. An error has to be about want.
-func (f *fakeGitHub) wantRemove(p *Provider, name string, removed bool, want string) {
+// small returns a queue of the runner set in the default configuration.
+func small(name string) jobs.Queue { return jobs.Queue{RunnerSet: "small", Name: name} }
+
+// wantRemove asks to remove a runner. An error has to be about want.
+func (f *fakeGitHub) wantRemove(p *Provider, queue, name string, removed bool, want string) {
 	f.t.Helper()
-	got, err := p.RemoveRunner(f.t.Context(), testQueue, name)
+	got, err := p.RemoveRunner(f.t.Context(), small(queue), name)
 	if got != removed || (err == nil) != (want == "") || err != nil && !strings.Contains(err.Error(), want) {
-		f.t.Errorf("RemoveRunner = %t, %v, want %t and an error with %q", got, err, removed, want)
+		f.t.Errorf("%s, %s: RemoveRunner = %t, %v, want %t and an error with %q", queue, name, got, err, removed, want)
 	}
+}
+
+func (f *fakeGitHub) register(p *Provider, queue, name string) {
+	f.t.Helper()
+	if _, err := p.NewRunner(f.t.Context(), small(queue), name); err != nil {
+		f.t.Errorf("%s, %s: NewRunner = %v", queue, name, err)
+	}
+}
+
+// wantNoRunner checks that a queue gets no runner, without a request.
+func (f *fakeGitHub) wantNoRunner(p *Provider, queue string) {
+	f.t.Helper()
+	f.silent(func() {
+		if _, err := p.NewRunner(f.t.Context(), small(queue), "new"); err == nil {
+			f.t.Errorf("%s: there is a new runner", queue)
+		}
+	})
 }
 
 // silent checks that a call sends no request.
@@ -475,32 +514,46 @@ func TestRemoveRunnerBeforeTheFirstList(t *testing.T) {
 		f := newFake(t)
 		f.install(1, "octo/alpha", 0)
 		f.addRunnerIn("id/1", testRunner, f.scaleSets[0].id, false)
+		f.addRunnerIn("id/1", "other", f.scaleSets[0].id, false)
 		f.answer = func(request string, _ *http.Request) (*http.Response, error) {
 			if request == "list repositories" {
 				time.Sleep(10 * time.Second)
 			}
 			return nil, nil
 		}
+		forged := []string{
+			"octo/alpha#0", "octo/alpha#01", "octo/alpha#+1", "octo/alpha#1x", "octo/alpha# 1",
+			"octo/alpha#", "octo/alpha#1#", "octo/alpha", "octo/alpha#999", "1", "",
+		}
 		p := f.provider(f.discovering())
-		f.silent(func() { f.wantRemove(p, testRunner, false, "not known yet") })
+		wantUnknown := func() {
+			t.Helper()
+			f.wantNoRunner(p, "octo/alpha#1")
+			f.silent(func() {
+				for _, queue := range append(forged, "octo/alpha#1") {
+					f.wantRemove(p, queue, testRunner, false, "not known yet")
+				}
+			})
+		}
+		wantUnknown()
 		defer f.run(p)()
 		f.after(5 * time.Second)
-		f.silent(func() { f.wantRemove(p, testRunner, false, "not known yet") })
+		wantUnknown()
 		f.after(11 * time.Second)
+		for _, queue := range append(forged, "anything#1") {
+			f.wantNoRunner(p, queue)
+		}
 		f.silent(func() {
-			for _, queue := range []jobs.Queue{
-				{RunnerSet: "small", Name: "octo/other"},
-				{RunnerSet: "small", Name: "Octo/Alpha"},
-				{RunnerSet: "small", Name: "octo/alpha/../beta"},
-				{RunnerSet: "small", Name: ""},
-				{RunnerSet: "other", Name: "octo/alpha"},
-			} {
-				if removed, err := p.RemoveRunner(t.Context(), queue, testRunner); removed || err == nil {
-					t.Errorf("%+v: RemoveRunner = %t, %v, want an error", queue, removed, err)
-				}
+			for _, queue := range forged {
+				f.wantRemove(p, queue, testRunner, false, "not configured")
+			}
+			if _, err := p.RemoveRunner(t.Context(), jobs.Queue{RunnerSet: "other", Name: "octo/alpha#1"}, testRunner); err == nil {
+				t.Error("there is no error for an unknown runner set")
 			}
 		})
-		f.wantRemove(p, testRunner, true, "")
+		f.wantRemove(p, "octo/alpha#1", testRunner, true, "")
+		// Only the ID counts.
+		f.wantRemove(p, "anything#1", "other", true, "")
 	})
 }
 
@@ -526,147 +579,129 @@ func TestRemoveRunnerNotServed(t *testing.T) {
 				f.after(30 * time.Second)
 				f.edit(func() { change(f, alpha) })
 				f.after(150 * time.Second)
-				if got := f.lastDemand()["octo/alpha"]; got != "0" ||
+				if got := f.lastDemand()["octo/alpha#1"]; got != "0" ||
 					!strings.Contains(f.log.String(), `msg="not serving a repository anymore" repository=octo/alpha`) {
 					t.Fatalf("octo/alpha is still served, its demand is %s", got)
 				}
-				f.wantRemove(p, "waiting", true, "")
-				f.wantRemove(p, "busy", false, "")
-				f.silent(func() {
-					if _, err := p.NewRunner(t.Context(), testQueue, "new"); err == nil {
-						t.Error("a repository that is not served got a runner")
-					}
-				})
+				f.wantRemove(p, "octo/alpha#1", "waiting", true, "")
+				f.wantRemove(p, "octo/alpha#1", "busy", false, "")
+				f.wantNoRunner(p, "octo/alpha#1")
 			})
 		})
 	}
 }
 
-func TestRunnersOfRenamedRepository(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		f := newFake(t)
-		alpha := f.install(1, "octo/alpha", 0)
-		f.addRunnerIn("id/1", "waiting", f.scaleSets[0].id, false)
-		f.addRunnerIn("id/1", "busy", f.scaleSets[0].id, true)
-		p := f.provider(f.discovering())
-		f.silent(func() {
-			if _, err := p.NewRunner(t.Context(), testQueue, "new"); err == nil {
-				t.Error("there is a runner before the repositories are known")
-			}
-		})
-		defer f.run(p)()
-		f.after(30 * time.Second)
-		f.edit(func() { alpha.name = "Octo/Beta" })
-		f.after(90 * time.Second)
-
-		f.wantRemove(p, "waiting", true, "")
-		f.wantRemove(p, "busy", false, "")
-		f.wantEvents([]string{"get registration"},
-			"0s get registration octo/alpha", "1m0s get registration Octo/Beta")
-		f.silent(func() {
-			if _, err := p.NewRunner(t.Context(), testQueue, "new"); err == nil {
-				t.Error("there is a runner under the old name")
-			}
-		})
-		if _, err := p.NewRunner(t.Context(), jobs.Queue{RunnerSet: "small", Name: "octo/beta"}, "new"); err != nil {
-			t.Errorf("runner under the new name: %v", err)
-		}
-
-		// And back to the first name.
-		f.edit(func() { alpha.name = "octo/alpha" })
-		f.after(150 * time.Second)
-		f.wantRemove(p, "busy", false, "")
-		f.wantRemove(p, "new", true, "")
-		if _, err := p.NewRunner(t.Context(), testQueue, "newer"); err != nil {
-			t.Errorf("runner under the first name: %v", err)
-		}
-	})
-}
-
-// If the wrong repository were asked, it would not know the runner. That looks
+// If another repository were asked about a runner, it would not know it. That looks
 // like proof that it is gone, and the pool would delete a machine with a job.
-func TestRunnersWhenAnotherRepositoryTakesTheName(t *testing.T) {
-	registered := func(f *fakeGitHub, p *Provider) {
-		if _, err := p.NewRunner(f.t.Context(), testQueue, testRunner); err != nil {
-			f.t.Error(err)
-		}
-		f.setBusy(testRunner)
-	}
-	for name, tt := range map[string]struct {
-		// prepare gives octo/alpha a runner with a job.
-		prepare func(f *fakeGitHub, p *Provider)
-		left    bool // the first repository is not in the installation anymore
-	}{
-		"registered": {prepare: registered},
-		"found": {prepare: func(f *fakeGitHub, p *Provider) {
-			f.addRunnerIn("id/1", testRunner, f.scaleSets[0].id, true)
-			f.wantRemove(p, testRunner, false, "")
-		}},
-		"asked without an answer": {prepare: func(f *fakeGitHub, p *Provider) {
-			f.addRunnerIn("id/1", testRunner, f.scaleSets[0].id, true)
-			f.answer = func(request string, _ *http.Request) (*http.Response, error) {
-				if request == "remove runner" && time.Since(f.began) < time.Minute {
-					return response(http.StatusBadRequest, ""), nil
-				}
-				return nil, nil
-			}
-			f.wantRemove(p, testRunner, false, "HTTP 400")
-		}},
-		"left the installation": {prepare: registered, left: true},
+func TestRunnersOfRenamedRepository(t *testing.T) {
+	for name, tt := range map[string]struct{ reused, restart bool }{
+		"renamed":                     {},
+		"renamed, restart":            {restart: true},
+		"renamed and reused":          {reused: true},
+		"renamed and reused, restart": {reused: true, restart: true},
 	} {
 		t.Run(name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				f := newFake(t)
 				alpha := f.install(1, "octo/alpha", 0)
 				p := f.provider(f.discovering())
-				defer f.run(p)()
+				stop := f.run(p)
 				f.after(30 * time.Second)
-				tt.prepare(f, p)
-				if tt.left {
-					f.uninstall(1)
-				} else {
-					f.edit(func() { alpha.name = "octo/old" })
+				f.register(p, "octo/alpha#1", "waiting")
+				f.register(p, "octo/alpha#1", "busy")
+				f.setBusy("busy")
+				f.edit(func() { alpha.name = "Octo/Beta" })
+				var other *fakeRepository
+				if tt.reused {
+					other = f.install(2, "octo/alpha", 0)
 				}
-				f.install(2, "octo/alpha", 0)
 				f.after(90 * time.Second)
+				if tt.restart {
+					stop()
+					p = f.provider(f.discovering())
+					stop = f.run(p)
+					synctest.Wait()
+				}
+				defer func() { stop() }()
 
+				f.wantRemove(p, "octo/alpha#1", "waiting", true, "")
 				// Asking again must not change the answer.
 				for range 2 {
-					if tt.left {
-						f.silent(func() { f.wantRemove(p, testRunner, false, "another repository has the name") })
-					} else {
-						f.wantRemove(p, testRunner, false, "")
+					f.wantRemove(p, "octo/alpha#1", "busy", false, "")
+				}
+				f.wantNoRunner(p, "octo/alpha#1")
+				f.register(p, "octo/beta#1", "new")
+				if tt.reused {
+					f.register(p, "octo/alpha#2", "newer")
+					f.wantRemove(p, "octo/alpha#2", "newer", true, "")
+				}
+
+				// And back to the first name.
+				f.edit(func() {
+					alpha.name = "octo/alpha"
+					if tt.reused {
+						other.name = "octo/gamma"
 					}
-				}
-				if _, err := p.NewRunner(t.Context(), testQueue, "new"); err != nil {
-					t.Error(err)
-				}
-				f.addRunnerIn("id/2", "older", f.scaleSets[1].id, false)
-				f.wantRemove(p, "new", true, "")
-				f.wantRemove(p, "older", true, "")
+				})
+				f.after(170 * time.Second)
+				f.wantRemove(p, "octo/alpha#1", "busy", false, "")
+				f.wantRemove(p, "octo/beta#1", "new", true, "")
+				f.wantNoRunner(p, "octo/beta#1")
+				f.register(p, "octo/alpha#1", "newest")
 			})
 		})
 	}
 }
 
-func TestOldRunnersAreForgotten(t *testing.T) {
+// The client of the queue needs a new token and only knows the old name.
+func TestNameMovesBeforeTheNextList(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		f := newFake(t)
-		f.addScaleSet("small")
-		p := f.provider(f.config())
-		for _, tt := range []struct {
-			after time.Duration
-			name  string
-			want  int
-		}{{0, "a", 1}, {23 * time.Hour, "b", 2}, {25 * time.Hour, "c", 2}} {
-			f.after(tt.after)
-			if _, err := p.NewRunner(t.Context(), testQueue, tt.name); err != nil {
-				t.Fatal(err)
-			}
-			if got := len(p.runners); got != tt.want {
-				t.Errorf("after %s: %d runners, want %d", tt.after, got, tt.want)
-			}
+		alpha := f.install(1, "octo/alpha", 0)
+		p := f.provider(f.discovering())
+		defer f.run(p)()
+		f.after(30 * time.Second)
+		f.register(p, "octo/alpha#1", "busy")
+		f.setBusy("busy")
+
+		f.after(time.Hour + 30*time.Second)
+		f.edit(func() { alpha.name = "octo/old" })
+		f.install(2, "octo/alpha", 0)
+		if _, err := p.NewRunner(t.Context(), small("octo/alpha#1"), "new"); err == nil ||
+			!strings.Contains(err.Error(), "HTTP 404") {
+			t.Errorf("NewRunner: error = %v, want one with the status 404", err)
 		}
+		f.wantRemove(p, "octo/alpha#1", "busy", false, "HTTP 404")
+		if len(f.runners) != 1 {
+			t.Errorf("runners = %+v, want only the busy one", f.runners)
+		}
+
+		f.after(time.Hour + 90*time.Second)
+		f.wantRemove(p, "octo/alpha#1", "busy", false, "")
+	})
+}
+
+// The pool asks about each machine every 10 seconds for hours.
+func TestRequestsForGoneRepository(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := newFake(t)
+		f.install(1, "octo/alpha", 0)
+		p := f.provider(f.discovering())
+		defer f.run(p)()
+		f.after(30 * time.Second)
+		f.uninstall(1)
+		f.install(2, "octo/alpha", 0)
+		f.after(time.Hour + 5*time.Second)
+		for range 20 {
+			for _, name := range []string{"a", "b"} {
+				f.wantRemove(p, "octo/alpha#1", name, false, "cannot look up the runner")
+			}
+			time.Sleep(10 * time.Second)
+		}
+		f.wantEvents([]string{"token for id/1", "get runner"},
+			"0s token for id/1",
+			"1h0m5s token for id/1", "1h1m5s token for id/1", "1h2m5s token for id/1", "1h3m5s token for id/1",
+		)
 	})
 }
 
@@ -752,7 +787,7 @@ func TestRetryList(t *testing.T) {
 				}
 				stop := f.run(f.provider(f.discovering()))
 				f.after(tt.want + time.Second/2)
-				f.wantEvents([]string{"demand"}, tt.want.String()+" demand octo/alpha small 0")
+				f.wantEvents([]string{"demand"}, tt.want.String()+" demand octo/alpha#1 small 0")
 				if strings.Contains(f.log.String(), "administrate") {
 					t.Errorf("the advice is about a repository:\n%s", &f.log)
 				}
@@ -854,4 +889,30 @@ func TestStopWhileDiscovering(t *testing.T) {
 			})
 		})
 	}
+}
+
+// The pool deletes machines when a demand falls, so it must not do that when onejob
+// stops.
+func TestStopWhileSessionCloses(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := newFake(t)
+		alpha := f.install(1, "octo/alpha", 1)
+		f.answer = func(request string, r *http.Request) (*http.Response, error) {
+			if request == "close session" {
+				<-r.Context().Done()
+				return nil, r.Context().Err()
+			}
+			return nil, nil
+		}
+		stop := f.run(f.provider(f.discovering()))
+		f.after(30 * time.Second)
+		f.edit(func() { alpha.archived = true })
+		f.after(62 * time.Second)
+		stop()
+		f.wantEvents([]string{"demand", "close session"},
+			"0s demand octo/alpha#1 small 1", "1m0s close session in id/1")
+		if got := time.Since(f.began); got != time.Minute+closeTimeout {
+			t.Errorf("Run returned after %s, want %s", got, time.Minute+closeTimeout)
+		}
+	})
 }

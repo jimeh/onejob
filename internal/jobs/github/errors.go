@@ -114,7 +114,8 @@ func newCallError(ctx context.Context, what string, err error) error {
 	case status >= 300:
 		reason = "HTTP " + strconv.Itoa(status)
 		switch status {
-		case http.StatusUnauthorized, http.StatusForbidden, http.StatusNotFound:
+		case http.StatusUnauthorized, http.StatusForbidden, http.StatusNotFound,
+			http.StatusUnprocessableEntity: // for a token of a repository that is gone
 			if isOther {
 				break
 			}
