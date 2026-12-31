@@ -285,8 +285,14 @@ func TestDeleteResumes(t *testing.T) {
 			t.Fatalf("error = %v, want a deletion that is cut off in the trash", err)
 		}
 		d = c.driver()
-		found := wantList(t, d, map[string]compute.State{m.hostname: compute.StateStopped})
-		deleteAll(t, d, found[m.hostname].ID)
+		name := m.hostname
+		wantList(t, d, map[string]compute.State{name: compute.StateStopped})
+		m.hostname = "renamed" // The driver knows the machine now.
+		found := wantList(t, d, map[string]compute.State{name: compute.StateStopped})
+		if got := c.count("disks"); got != 1 {
+			t.Errorf("%d requests for disks, want 1", got)
+		}
+		deleteAll(t, d, found[name].ID)
 		c.wantEmpty()
 		if got := c.count("delete"); got != 1 {
 			t.Errorf("%d deletions, want 1", got)
@@ -308,12 +314,7 @@ func TestDeleteLostAnswer(t *testing.T) {
 }
 
 func TestDeleteRefusesOtherMachines(t *testing.T) {
-	for name, change := range map[string]func(*fakeVM){
-		"another group":  func(v *fakeVM) { v.group = "vmg_other" },
-		"no group":       func(v *fakeVM) { v.group = "" },
-		"another config": func(v *fakeVM) { v.hostname = otherConfig() },
-		"renamed":        func(v *fakeVM) { v.hostname = "onejob-daemon" },
-	} {
+	for name, change := range otherMachines {
 		t.Run(name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				c, d := newCloud(t)
@@ -343,7 +344,7 @@ func TestDeleteUnexpectedAnswers(t *testing.T) {
 	}{
 		"unknown 404": {"get", 404, `{"error":{"code":"route_not_found"}}`, true},
 		"no group": {
-			"get", 200, `{"virtual_machine":{"id":"vm_1","hostname":"a","state":"stopped","created_at":1}}`, true,
+			"get", 200, `{"virtual_machine":{"id":"vm_1","state":"stopped","created_at":1},"annotations":[]}`, true,
 		},
 		"trash object of another machine": {
 			"get", 406, inTrash(`{"id":"trash_vm_9","object_id":"vm_9","object_type":"VirtualMachine"}`), true,

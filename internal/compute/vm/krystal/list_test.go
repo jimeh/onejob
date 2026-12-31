@@ -1,6 +1,9 @@
 package krystal
 
 import (
+	"context"
+	"errors"
+	"maps"
 	"net/http"
 	"strings"
 	"testing"
@@ -14,17 +17,26 @@ func otherConfig() string {
 	return compute.NewName(compute.ConfigTag("two"), compute.SetTag("ci", "set"))
 }
 
-// The pool deletes what List returns, so nothing else may be in it. All of these
-// have the annotation.
+// otherMachines change a machine of the compute config to one that does not belong
+// to it. All of them still have a host name of the compute config, and the
+// annotation by which the list is filtered.
+var otherMachines = map[string]func(*fakeVM){
+	"another group":  func(v *fakeVM) { v.group = "vmg_other" },
+	"no group":       func(v *fakeVM) { v.group = "" },
+	"no name":        func(v *fakeVM) { delete(v.annotations, "onejob-name") },
+	"another config": func(v *fakeVM) { v.annotations["onejob-name"] = otherConfig() },
+	"another format": func(v *fakeVM) { v.annotations["onejob-name"] = "onejob-daemon" },
+}
+
+// The pool deletes what List returns, so nothing else may be in it.
 func TestListOnlyOwnMachines(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		c, d := newCloud(t)
 		c.pageSize = 2
 		ours := []*fakeVM{c.add(newName(), "started", time.Hour), nil}
-		c.add(newName(), "stopped", time.Hour).group = "vmg_other"
-		c.add(newName(), "stopped", time.Hour).group = ""
-		c.add(otherConfig(), "stopped", time.Hour)
-		c.add("onejob-daemon", "stopped", time.Hour)
+		for _, change := range otherMachines {
+			change(c.add(newName(), "stopped", time.Hour))
+		}
 		ours[1] = c.add(newName(), "stopped", time.Hour)
 
 		wantList(t, d, map[string]compute.State{
@@ -58,11 +70,12 @@ func TestListTrash(t *testing.T) {
 			t.Errorf("got %+v, want %s, created now", got, trashed.id)
 		}
 
-		// Only a machine in the trash needs a name there.
+		// Only a machine in the trash needs a name there. A new driver does not know
+		// the other machine in the trash.
 		c.intercept["disks"] = always(200, `{"disk":[{"virtual_machine_disk":null},`+
 			`{"virtual_machine_disk":{"virtual_machine":{"id":"vm_9","fqdn":""}}}],`+
 			`"pagination":{"total_pages":1,"total":2}}`)
-		wantList(t, d, map[string]compute.State{running.hostname: compute.StateRunning})
+		wantList(t, c.driver(), map[string]compute.State{running.hostname: compute.StateRunning})
 	})
 }
 
@@ -100,7 +113,7 @@ func TestListWhileMachinesMove(t *testing.T) {
 func TestListWhilePagesMove(t *testing.T) {
 	for name, tt := range map[string]struct {
 		op      string
-		noTotal bool
+		noTotal bool // in that list only
 	}{
 		"machines": {"list", false}, "machines without total": {"list", true},
 		"trash": {"trash", false}, "trash without total": {"trash", true},
@@ -110,7 +123,9 @@ func TestListWhilePagesMove(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				c, d := newCloud(t)
 				c.pageSize = 2
-				c.noTotal = tt.noTotal
+				if tt.noTotal {
+					c.noTotal = tt.op
+				}
 				want := make(map[string]compute.State)
 				for range 5 {
 					m := c.add(newName(), "started", time.Hour)
@@ -130,7 +145,10 @@ func TestListWhilePagesMove(t *testing.T) {
 				if err == nil || !strings.Contains(err.Error(), "entries instead of") || machines != nil {
 					t.Errorf("List = %v, %v, want only an error about the number of entries", machines, err)
 				}
-				c.vms[0].gone, c.noTotal = time.Now(), false
+				if got := c.requests[len(c.requests)-1].op; got != tt.op {
+					t.Errorf("the list of %s failed, want that of %s", got, tt.op)
+				}
+				c.vms[0].gone, c.noTotal = time.Now(), ""
 				delete(want, c.vms[0].hostname)
 				wantList(t, d, want)
 			})
@@ -142,8 +160,9 @@ func TestListWhilePagesMove(t *testing.T) {
 func TestListIsNeverPartial(t *testing.T) {
 	const page = `"pagination":{"total_pages":1,"total":1}}`
 	machine := func(id, fields string) string {
-		return `{"virtual_machine":{"id":"` + id + `",` + fields + `}}`
+		return `{"virtual_machine":{"id":"` + id + `",` + fields + `},"annotations":[]}`
 	}
+	const complete = `{"virtual_machine":{"id":"vm_1","group":null,"state":"started","created_at":1}`
 	disk := func(fields string) string { return `{"disk":[{"id":"disk_9"` + fields + `}],` + page }
 	for name, tt := range map[string]struct {
 		op     string
@@ -157,12 +176,13 @@ func TestListIsNeverPartial(t *testing.T) {
 		"list missing":                 {"list", 1, 200, "{" + page},
 		"list null":                    {"list", 1, 200, `{"virtual_machines":null,` + page},
 		"machine without ID":           {"list", 1, 200, `{"virtual_machines":[{}],` + page},
-		"another machine":              {"get", 1, 200, machine("vm_9", `"group":null,"hostname":"a","state":"started","created_at":1`)},
-		"no host name":                 {"get", 1, 200, machine("vm_1", `"group":null,"state":"started","created_at":1`)},
-		"no state":                     {"get", 1, 200, machine("vm_1", `"group":null,"hostname":"a","created_at":1`)},
-		"no creation time":             {"get", 1, 200, machine("vm_1", `"group":null,"hostname":"a","state":"started"`)},
-		"no group":                     {"get", 1, 200, machine("vm_1", `"hostname":"a","state":"started","created_at":1`)},
-		"group without ID":             {"get", 1, 200, machine("vm_1", `"group":{},"hostname":"a","state":"started","created_at":1`)},
+		"another machine":              {"get", 1, 200, machine("vm_9", `"group":null,"state":"started","created_at":1`)},
+		"annotations missing":          {"get", 1, 200, complete + "}"},
+		"annotations null":             {"get", 1, 200, complete + `,"annotations":null}`},
+		"no state":                     {"get", 1, 200, machine("vm_1", `"group":null,"created_at":1`)},
+		"no creation time":             {"get", 1, 200, machine("vm_1", `"group":null,"state":"started"`)},
+		"no group":                     {"get", 1, 200, machine("vm_1", `"state":"started","created_at":1`)},
+		"group without ID":             {"get", 1, 200, machine("vm_1", `"group":{},"state":"started","created_at":1`)},
 		"trash fails":                  {"trash", 1, 500, ""},
 		"trash missing":                {"trash", 1, 200, "{" + page},
 		"trash object without machine": {"trash", 1, 200, `{"trash_objects":[{"object_type":"VirtualMachine"}],` + page},
@@ -206,6 +226,122 @@ func TestListRequests(t *testing.T) {
 		wantList(t, d, want)
 		if got := c.count(""); got != 22 {
 			t.Errorf("%d requests, want 22", got)
+		}
+	})
+}
+
+// Someone can change the host name of a machine at Krystal, but it still costs
+// money and may have a job.
+func TestHostNameChanged(t *testing.T) {
+	for name, restart := range map[string]bool{"same process": false, "after a restart": true} {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				c, d := newCloud(t)
+				name := newName()
+				m := c.add(name, "started", time.Hour)
+				wantList(t, d, map[string]compute.State{name: compute.StateRunning})
+				if restart {
+					d = c.driver()
+				}
+				m.hostname = "renamed"
+				wantList(t, d, map[string]compute.State{name: compute.StateRunning})
+				m.state = "stopped"
+				got := wantList(t, d, map[string]compute.State{name: compute.StateStopped})[name]
+				if got.ID != m.id {
+					t.Errorf("ID = %q, want %q", got.ID, m.id)
+				}
+				if err := d.Delete(limit(t, time.Minute), m.id); err != nil {
+					t.Errorf("Delete: %v", err)
+				}
+				c.wantEmpty()
+			})
+		})
+	}
+}
+
+// The driver must recognize a machine until it is gone, however long that takes and
+// whatever happens to others.
+func TestHostNameChangedInTrash(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		c, d := newCloud(t)
+		name := newName()
+		m := c.add(name, "started", 0)
+		want := map[string]compute.State{name: compute.StateRunning}
+		wantList(t, d, want)
+		passHours := func() {
+			for range 9 {
+				pass(20 * time.Minute)
+				want[c.add(newName(), "started", 0).hostname] = compute.StateRunning
+				wantList(t, d, want)
+			}
+		}
+		passHours()
+
+		m.hostname = "renamed"
+		cutOff := func(after time.Duration) {
+			t.Helper()
+			err := d.Delete(limit(t, after), m.id)
+			if !errors.Is(err, context.DeadlineExceeded) || m.deleted.IsZero() || !m.exists() {
+				t.Fatalf("error = %v, want a deletion that is cut off in the trash", err)
+			}
+		}
+		cutOff(10 * time.Second)
+		want[name] = compute.StateStopped
+		wantList(t, d, want)
+		passHours()
+
+		cutOff(purgeTime - time.Second)
+		if m.hasDisk() {
+			t.Fatal("the machine still has its disk")
+		}
+		wantList(t, d, want)
+		if got := c.count("disks"); got != 0 {
+			t.Errorf("%d requests for disks, want none", got)
+		}
+
+		if err := d.Delete(limit(t, time.Minute), m.id); err != nil {
+			t.Errorf("Delete: %v", err)
+		}
+		delete(want, name)
+		wantList(t, d, want)
+	})
+}
+
+// Krystal does not keep the annotation unique. What the driver knows about one
+// machine must not count for another one.
+func TestSameName(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		c, d := newCloud(t)
+		name := newName()
+		old, young := c.add(name, "started", time.Hour), c.add(name, "stopped", time.Minute)
+		states := func() map[string]compute.State {
+			t.Helper()
+			machines, err := d.List(limit(t, time.Minute))
+			if err != nil {
+				t.Fatal(err)
+			}
+			got := make(map[string]compute.State)
+			for _, m := range machines {
+				if m.Name != name {
+					t.Errorf("%s has the name %q, want %q", m.ID, m.Name, name)
+				}
+				got[m.ID] = m.State
+			}
+			return got
+		}
+		states()
+		pass(time.Second)
+		want := map[string]compute.State{old.id: compute.StateRunning, young.id: compute.StatePending}
+		if got := states(); !maps.Equal(got, want) {
+			t.Errorf("List = %v, want %v", got, want)
+		}
+
+		for _, m := range []*fakeVM{old, young} {
+			m.hostname, m.deleted = "renamed-"+m.id, time.Now()
+			want[m.id] = compute.StateStopped
+		}
+		if got := states(); !maps.Equal(got, want) {
+			t.Errorf("List = %v, want %v", got, want)
 		}
 	})
 }

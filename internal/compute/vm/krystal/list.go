@@ -43,24 +43,42 @@ func (d *Driver) List(ctx context.Context) ([]vm.Machine, error) {
 }
 
 // trashed returns the machines in the trash by ID, so that their deletion can be
-// completed. Only the list of disks still has their names.
+// completed. The trash only has their IDs. If this process has not seen a machine
+// before, only the list of disks still shows a name of it, which is its host name.
 func (d *Driver) trashed(ctx context.Context) (map[string]vm.Machine, error) {
 	const operation = "list trash"
 	objects, err := list[trashObject](ctx, d, operation, "trash_objects", "trash_objects", nil)
 	if err != nil {
 		return nil, err
 	}
-	inTrash := make(map[string]bool)
+	machines := make(map[string]vm.Machine)
+	found := func(id, name string) {
+		d.noteSeen(id, name)
+		machines[id] = vm.Machine{
+			ID:    id,
+			Name:  name,
+			State: compute.StateStopped,
+			// The real time is not available, and does not matter for a machine that
+			// is stopped.
+			CreatedAt: time.Now(),
+		}
+	}
+	unknown := make(map[string]bool)
 	for _, o := range objects {
 		if o.ObjectID == "" || o.ObjectType == "" {
 			return nil, fmt.Errorf("krystal: %s: %w", operation, errAnswer)
 		}
-		if o.ObjectType == typeVirtualMachine {
-			inTrash[o.ObjectID] = true
+		if o.ObjectType != typeVirtualMachine {
+			continue
+		}
+		if name := d.note(o.ObjectID).name; name != "" {
+			found(o.ObjectID, name)
+		} else {
+			unknown[o.ObjectID] = true
 		}
 	}
-	if len(inTrash) == 0 {
-		return nil, nil
+	if len(unknown) == 0 {
+		return machines, nil
 	}
 
 	type disk struct {
@@ -76,7 +94,6 @@ func (d *Driver) trashed(ctx context.Context) (map[string]vm.Machine, error) {
 	if err != nil {
 		return nil, err
 	}
-	machines := make(map[string]vm.Machine)
 	for _, disk := range disks {
 		attachment := disk.Attachment.value
 		if disk.Attachment.present && attachment == nil {
@@ -84,21 +101,13 @@ func (d *Driver) trashed(ctx context.Context) (map[string]vm.Machine, error) {
 		}
 		// A machine that cannot be recognized would stay in the trash unnoticed.
 		if attachment == nil || attachment.VirtualMachine == nil || attachment.VirtualMachine.ID == "" ||
-			inTrash[attachment.VirtualMachine.ID] && attachment.VirtualMachine.FQDN == "" {
+			unknown[attachment.VirtualMachine.ID] && attachment.VirtualMachine.FQDN == "" {
 			return nil, fmt.Errorf("krystal: %s: %w", listDisks, errAnswer)
 		}
 		v := attachment.VirtualMachine
 		hostname, _, _ := strings.Cut(v.FQDN, ".")
-		if !inTrash[v.ID] || !compute.IsName(d.cfg.Name, hostname) {
-			continue
-		}
-		machines[v.ID] = vm.Machine{
-			ID:    v.ID,
-			Name:  hostname,
-			State: compute.StateStopped,
-			// The real time is not available, and does not matter for a machine that
-			// is stopped.
-			CreatedAt: time.Now(),
+		if unknown[v.ID] && compute.IsName(d.cfg.Name, hostname) {
+			found(v.ID, hostname)
 		}
 	}
 	return machines, nil

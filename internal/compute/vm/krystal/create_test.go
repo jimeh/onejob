@@ -343,7 +343,7 @@ func TestCreateAnotherMachine(t *testing.T) {
 	for name, change := range map[string]func(*fakeVM){
 		"another group": func(v *fakeVM) { v.group = "vmg_other" },
 		// The compute config may have a machine with that name too.
-		"another name": func(v *fakeVM) { v.hostname = newName() },
+		"another name": func(v *fakeVM) { v.annotations["onejob-name"] = newName() },
 	} {
 		t.Run(name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {

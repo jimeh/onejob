@@ -744,8 +744,9 @@ The provider implements the driver for virtual machines. The package and the
 disk template of a machine belong to the variant. Both are permalinks.
 
 - Each compute config has a dedicated virtual machine group. A machine belongs
-  to the config if it is in that group and `compute.IsName` accepts its host
-  name.
+  to the config if it is in that group and `compute.IsName` accepts the name in
+  its annotation `onejob-name`. The machine that runs onejob has no such
+  annotation, so it is safe even if someone puts it into the group.
 - API tokens cannot be limited to a group, so onejob should have its own Krystal
   organization. The provider also reads the trash and the disks of the whole
   organization.
@@ -762,11 +763,18 @@ disk template of a machine belong to the variant. Both are permalinks.
 
 ### Name of a machine
 
-The host name at Krystal is the name of the machine. Krystal keeps it unique,
-and still shows it for a machine in the trash. A job that changes the host name
-inside its machine does not change it there. The display name is the same, but
-the provider does not read it. If someone changes the host name at Krystal, the
-provider does not recognize the machine anymore, and someone has to delete it.
+The provider creates each machine with two annotations. `onejob` holds the tag
+of the compute config, and `onejob-name` the complete requested name, which is
+the name of the machine in all results. Annotations are only visible and
+changeable through the API, so a job cannot change them. Later versions must
+keep both.
+
+The host name and the display name at Krystal are the same as the requested name
+at first. If someone changes the host name, the annotations stay as they are,
+and the provider still recognizes the machine. It only uses the host name for a
+machine in the trash that it does not know, as described under
+[Listing machines](#listing-machines). Krystal keeps the host name unique, but
+not the annotation, so the provider tells machines apart by their IDs.
 
 ### Limit of requests
 
@@ -778,7 +786,8 @@ the repetitions from using up the limit, because each call then sends at most 4
 requests per minute. No other failed request is repeated within a call, except
 to look again at a machine that is being created.
 
-A list needs one request for each machine and two more. With a list every 10
+A list needs one request for each machine and two more, and a third one if the
+trash has a machine that the provider does not know. With a list every 10
 seconds, 20 machines need 132 requests per minute. That leaves some room for
 creating and deleting them. A deletion needs 6 requests per minute while the
 machine boots, and 12 while it stops. Deleting 20 machines that boot at the same
@@ -837,34 +846,45 @@ An answer can be older than what another call saw meanwhile, so only what was
 seen before the request counts. A state that the API does not document is
 pending, but does not prove that the machine has booted.
 
-What the provider has seen is only in memory, together with the builds that it
-requested. It only matters while a machine is less than 5 minutes old. It is
-kept for at least an hour, because a machine can appear long after it was
-requested. After a restart, only the state and the age count.
+What the provider knows about a machine is only in memory: its name, its build
+if this process requested it, and whether it was seen in another state than
+`stopped`. The last two only matter while the machine is less than 5 minutes
+old. The name matters until the machine is gone, because the trash does not show
+it. The provider therefore keeps all of it until it has not seen the machine for
+at least an hour, in the list or in the trash. A machine that was requested but
+has not appeared yet is kept as long. After a restart, only the state and the
+age count.
 
 ### Listing machines
 
 The list of the organization has neither the state nor the group of a machine,
 so each machine needs one more request. To avoid requests for other machines,
-onejob gives its machines an annotation, by which the API can filter the list.
-The annotation does not prove anything by itself. A machine that is gone by the
-time of the second request is left out.
+the API filters the list by the annotation `onejob`. That annotation does not
+prove anything by itself. The answer to the second request has the group and
+`onejob-name`, which decide. A machine that is gone by then is left out.
 
 `List` then adds the machines in the trash as stopped, so that a deletion that
 was interrupted by a restart is completed. It reads the trash last, so that a
-machine that moves there meanwhile is not missed. The API shows neither the name
-nor the group of a machine in the trash, but the list of disks still has its
-host name. The provider only requests that list if there is a machine in the
-trash. It accepts only names for which `compute.IsName` confirms the complete
-format and the compute config. The prefix `onejob-` is not enough, because the
-machine that runs onejob may have it too. All other machines stay in the trash,
-which Krystal keeps for 3 days. The creation time is not available there either,
-so `List` returns the current time.
+machine that moves there meanwhile is not missed. The API only shows the ID of a
+machine in the trash. If the provider has recognized a machine with that ID
+before, it reports the machine under the name that it had then.
+
+For a machine that it does not know, such as after a restart, the provider
+requests the list of disks, which still has the host name. It accepts only host
+names for which `compute.IsName` confirms the complete format and the compute
+config. The prefix `onejob-` is not enough, because the machine that runs onejob
+may have it too. All other machines stay in the trash, which Krystal keeps for 3
+days. If someone changed the host name of a machine and onejob restarts while
+the machine is in the trash, the provider therefore does not find it, and
+Krystal removes it later. The creation time of a machine in the trash is not
+available, so `List` returns the current time.
 
 If any request fails or an answer lacks something that it must have, `List`
 returns an error and no machines. The pool would otherwise forget those that are
 missing. If a machine has no group, or a disk no machine, the answer must say so
-with null. It is an error if the field is missing.
+with null. It is an error if the field is missing. It is also an error if the
+annotations of a machine are missing or null, because a machine without any has
+an empty list.
 
 A list with more than 100 entries has several pages. If an entry disappears
 between two requests, another one can move to a page that was read before. The
@@ -910,10 +930,10 @@ Deleting a running machine took 52 seconds in a test. Deleting one that was
 still being built took 107 seconds in two calls, and 140 seconds in three calls
 when Krystal needed more than a minute for the purge.
 
-A purge deletes the disk a few seconds before the machine. `List` cannot
+A purge deletes the disk a few seconds before the machine. A new process cannot
 recognize the machine during that time. If a purge failed at that point, which
-was never seen, a new process would not find the machine. Krystal would then
-remove it after 3 days.
+was never seen, it would not find the machine. Krystal would then remove it
+after 3 days.
 
 ### Network
 

@@ -33,6 +33,17 @@ const (
 	pathOrganization = "organizations/organization/"
 )
 
+// These annotations are on every machine of onejob. A new version must find the
+// machines of an older one, so they must stay compatible.
+const (
+	// annotationConfig holds the tag of the compute config, so that the API can
+	// filter the list. It does not prove that a machine belongs to it.
+	annotationConfig = "onejob"
+	// annotationName holds the requested name. Unlike the host name, it stays the
+	// same if someone renames the machine.
+	annotationName = "onejob-name"
+)
+
 // These types leave out the user data and the initial root password, so that they
 // cannot end up in a log.
 type (
@@ -41,13 +52,16 @@ type (
 	}
 	virtualMachine struct {
 		ID          string           `json:"id"`
-		Hostname    string           `json:"hostname"`
 		State       string           `json:"state"`
 		CreatedAt   int64            `json:"created_at"`
 		Group       nullable[object] `json:"group"`
 		IPAddresses []struct {
 			Address string `json:"address"`
 		} `json:"ip_addresses"`
+	}
+	annotation struct {
+		Key   string `json:"key"`
+		Value string `json:"value"`
 	}
 	build struct {
 		ID             string  `json:"id"`
@@ -281,19 +295,15 @@ func list[T any](
 	}
 }
 
-// annotation marks the machines of the compute config, so that the API can filter
-// the list. It does not prove that a machine belongs to it.
-func (d *Driver) annotation() (key, value string) {
-	return "onejob", compute.ConfigTag(d.cfg.Name)
-}
-
 // machineIDs returns the machines that may belong to the compute config, without
 // those in the trash.
 func (d *Driver) machineIDs(ctx context.Context) ([]string, error) {
 	const operation = "list machines"
-	key, value := d.annotation()
 	found, err := list[object](ctx, d, operation, "virtual_machines", "virtual_machines",
-		url.Values{"annotations[][key]": {key}, "annotations[][value]": {value}})
+		url.Values{
+			"annotations[][key]":   {annotationConfig},
+			"annotations[][value]": {compute.ConfigTag(d.cfg.Name)},
+		})
 	if err != nil {
 		return nil, err
 	}
@@ -322,6 +332,7 @@ func (d *Driver) machine(ctx context.Context, id string) (machine, error) {
 	const operation = "get machine"
 	var answer struct {
 		VirtualMachine virtualMachine `json:"virtual_machine"`
+		Annotations    []annotation   `json:"annotations"`
 	}
 	began := time.Now()
 	at, err := d.callUntil(ctx, ctx, operation,
@@ -331,17 +342,25 @@ func (d *Driver) machine(ctx context.Context, id string) (machine, error) {
 	}
 	v := answer.VirtualMachine
 	// Without a creation time, the pool would delete the machine for its age.
-	if v.ID != id || v.Hostname == "" || v.State == "" || v.CreatedAt <= 0 ||
-		!v.Group.present || v.Group.value != nil && v.Group.value.ID == "" {
+	if v.ID != id || v.State == "" || v.CreatedAt <= 0 ||
+		!v.Group.present || v.Group.value != nil && v.Group.value.ID == "" ||
+		answer.Annotations == nil {
 		return machine{}, fmt.Errorf("krystal: %s: %w", operation, errAnswer)
 	}
-	if !d.owns(v) {
+	var name string
+	for _, a := range answer.Annotations {
+		if a.Key == annotationName {
+			name = a.Value
+		}
+	}
+	if !d.owns(v, name) {
 		return machine{}, fmt.Errorf("krystal: %w", errNotOurs)
 	}
+	d.noteSeen(id, name)
 	if at.IsZero() {
 		at = began
 	}
-	return d.convert(v, began, at), nil
+	return d.convert(v, name, began, at), nil
 }
 
 func (d *Driver) build(ctx context.Context, id string) (build, error) {

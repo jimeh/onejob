@@ -56,7 +56,7 @@ func (d *Driver) Delete(ctx context.Context, id string) error {
 // building returns a reason if the machine may still be building. Its disk and an
 // IP address would remain, and nothing shows whose they were.
 func (d *Driver) building(ctx context.Context, m machine) (string, error) {
-	buildID := d.note(m.Name).build
+	buildID := d.note(m.ID).build
 	switch {
 	case !m.young():
 		return "", nil

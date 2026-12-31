@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"slices"
 	"strings"
@@ -63,6 +64,7 @@ const (
 // by itself, until a test sets one.
 type fakeVM struct {
 	id, hostname, group string
+	annotations         map[string]string
 	state               string    // empty if it follows from the time of the request
 	requested           time.Time // zero if a test added it
 	created             time.Time
@@ -110,10 +112,10 @@ type exchange func() (*http.Response, error)
 // something that is not its own.
 type cloud struct {
 	t *testing.T
-	// pageSize limits the pages, and noTotal leaves out their number and that of
-	// the items.
+	// pageSize limits the pages. noTotal is the operation whose list leaves out
+	// their number and that of the items.
 	pageSize int
-	noTotal  bool
+	noTotal  string
 	// ahead is how far the clock of Krystal is ahead of the local one. noDate
 	// leaves out the header that shows it.
 	ahead  time.Duration
@@ -160,13 +162,18 @@ func (c *cloud) driver() *Driver {
 	return d
 }
 
-// add adds a machine of that age.
+// annotations returns those of a machine that was created with the name.
+func annotations(name string) map[string]string {
+	return map[string]string{"onejob": compute.ConfigTag(configName), "onejob-name": name}
+}
+
+// add adds a machine of that age, which was created with that host name.
 func (c *cloud) add(hostname, state string, age time.Duration) *fakeVM {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	v := &fakeVM{
 		id: fmt.Sprintf("vm_%d", len(c.vms)+1), hostname: hostname, group: groupID,
-		state: state, created: time.Now().Add(-age),
+		annotations: annotations(hostname), state: state, created: time.Now().Add(-age),
 	}
 	c.vms = append(c.vms, v)
 	return v
@@ -303,17 +310,21 @@ func (c *cloud) operate(op string, req *http.Request, body []byte) *http.Respons
 		}
 		var found []any
 		for _, v := range c.vms {
-			if v.exists() && v.deleted.IsZero() {
+			if v.exists() && v.deleted.IsZero() && v.annotations[key] == value {
 				found = append(found, map[string]any{"id": v.id, "hostname": v.hostname})
 			}
 		}
-		return c.page(req, "virtual_machines", found)
+		return c.page(op, req, "virtual_machines", found)
 	case "get":
 		v, refusal := c.find(query.Get("virtual_machine[id]"))
 		if refusal != nil {
 			return refusal
 		}
-		return answer(200, map[string]any{"virtual_machine": c.details(v)})
+		list := []any{}
+		for key, value := range v.annotations {
+			list = append(list, map[string]any{"key": key, "value": value})
+		}
+		return answer(200, map[string]any{"virtual_machine": c.details(v), "annotations": list})
 	case "delete":
 		return c.delete(body)
 	case "trash":
@@ -325,7 +336,7 @@ func (c *cloud) operate(op string, req *http.Request, body []byte) *http.Respons
 				})
 			}
 		}
-		return c.page(req, "trash_objects", found)
+		return c.page(op, req, "trash_objects", found)
 	case "purge":
 		return c.purge(body)
 	case "task":
@@ -344,9 +355,9 @@ func (c *cloud) operate(op string, req *http.Request, body []byte) *http.Respons
 				})
 			}
 		}
-		return c.page(req, "disk", found)
+		return c.page(op, req, "disk", found)
 	case "security groups":
-		return c.page(req, "security_groups", c.securityGroups)
+		return c.page(op, req, "security_groups", c.securityGroups)
 	}
 	panic("unknown operation " + op)
 }
@@ -409,18 +420,21 @@ func (c *cloud) create(body []byte) *http.Response {
 	if req.Organization.ID != "org_test" {
 		c.t.Errorf("create: organization = %q", req.Organization.ID)
 	}
-	if len(req.Annotations) != 1 || req.Annotations[0].Key != "onejob" ||
-		req.Annotations[0].Value != compute.ConfigTag(configName) {
-		c.t.Errorf("create: annotations = %v", req.Annotations)
-	}
 	spec, err := buildspec.FromXML(strings.NewReader(req.XML))
 	if err != nil {
 		c.t.Errorf("create: %v", err)
 	}
+	got := make(map[string]string)
+	for _, a := range req.Annotations {
+		got[a.Key] = a.Value
+	}
+	if want := annotations(spec.Name); len(req.Annotations) != 2 || !maps.Equal(got, want) {
+		c.t.Errorf("create: annotations = %v, want %v", req.Annotations, want)
+	}
 	c.specs = append(c.specs, *spec)
 	v := &fakeVM{
 		id: fmt.Sprintf("vm_%d", len(c.vms)+1), hostname: spec.Hostname, group: spec.Group.ID,
-		requested: time.Now(), created: time.Now().Add(existsAfter),
+		annotations: got, requested: time.Now(), created: time.Now().Add(existsAfter),
 	}
 	c.vms = append(c.vms, v)
 	return answer(201, map[string]any{
@@ -501,7 +515,7 @@ func (c *cloud) purge(body []byte) *http.Response {
 	return refusal(404, "trash_object_not_found", nil)
 }
 
-func (c *cloud) page(req *http.Request, key string, items []any) *http.Response {
+func (c *cloud) page(op string, req *http.Request, key string, items []any) *http.Response {
 	query := req.URL.Query()
 	if query.Get("organization[id]") != "org_test" || query.Get("per_page") != "100" {
 		c.t.Errorf("list of %s has the query %v", key, query)
@@ -512,7 +526,7 @@ func (c *cloud) page(req *http.Request, key string, items []any) *http.Response 
 	from := min(max(page-1, 0)*c.pageSize, len(items))
 	part := items[from:min(from+c.pageSize, len(items))]
 	pagination := map[string]any{"current_page": page, "total_pages": pages, "total": len(items)}
-	if c.noTotal {
+	if c.noTotal == op {
 		pagination["total_pages"], pagination["total"] = nil, nil
 	}
 	return answer(200, map[string]any{key: append([]any{}, part...), "pagination": pagination})

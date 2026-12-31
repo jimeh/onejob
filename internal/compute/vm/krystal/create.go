@@ -66,8 +66,8 @@ func (d *Driver) spec(req vm.CreateRequest) (string, error) {
 		CloudInit:    &buildspec.CloudInit{UserData: req.UserData},
 		Group:        &buildspec.Group{ID: d.cfg.Group},
 		Name:         req.Name,
-		// The host name is what identifies the machine. Krystal keeps it unique and
-		// also shows it for a machine in the trash.
+		// Krystal keeps the host name unique and also shows it for a machine in the
+		// trash, unlike the annotations.
 		Hostname: req.Name,
 		NetworkInterfaces: []*buildspec.NetworkInterface{{
 			Network: &buildspec.Network{Permalink: d.cfg.Network},
@@ -117,16 +117,13 @@ func (d *Driver) requestBuild(ctx context.Context, name, spec string) (string, e
 		return "", notCreated(fmt.Errorf("krystal: no time left to create a machine: %w", err))
 	}
 
-	type annotation struct {
-		Key   string `json:"key"`
-		Value string `json:"value"`
-	}
-	key, value := d.annotation()
 	body := struct {
 		Organization object       `json:"organization"`
 		XML          string       `json:"xml"`
 		Annotations  []annotation `json:"annotations"`
-	}{object{d.cfg.Organization}, spec, []annotation{{key, value}}}
+	}{object{d.cfg.Organization}, spec, []annotation{
+		{annotationConfig, compute.ConfigTag(d.cfg.Name)}, {annotationName, name},
+	}}
 	var answer struct {
 		Build object `json:"virtual_machine_build"`
 	}

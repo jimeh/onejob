@@ -27,8 +27,9 @@ const (
 	// buildTime is how long a machine may still be building. After that, it is
 	// what its state says, so that a build that hangs cannot keep it forever.
 	buildTime = 5 * time.Minute
-	// noteLifetime is much longer than buildTime, because a machine can appear long
-	// after it was requested.
+	// noteLifetime is how long the driver remembers a machine that it does not see.
+	// It is much longer than buildTime, because a machine can appear long after it
+	// was requested.
 	noteLifetime = time.Hour
 )
 
@@ -66,8 +67,10 @@ type Driver struct {
 	cfg    Config
 	client *katapult.Client
 
-	mu    sync.Mutex
-	notes map[string]note // by the name of the machine
+	mu sync.Mutex
+	// notes are by the ID of the machine. That of a requested machine is by its
+	// name, because it has no ID yet.
+	notes map[string]note
 }
 
 var _ vm.Driver = (*Driver)(nil)
@@ -129,21 +132,22 @@ func (c Config) validate() error {
 	return nil
 }
 
-// owns reports whether a machine belongs to the compute config. The group alone
-// does not prove it, because someone can put another machine there.
-func (d *Driver) owns(v virtualMachine) bool {
+// owns reports whether a machine that was created with the name belongs to the
+// compute config. The group alone does not prove it, because someone can put
+// another machine there.
+func (d *Driver) owns(v virtualMachine, name string) bool {
 	group := v.Group.value
-	return group != nil && group.ID == d.cfg.Group && compute.IsName(d.cfg.Name, v.Hostname)
+	return group != nil && group.ID == d.cfg.Group && compute.IsName(d.cfg.Name, name)
 }
 
 // convert returns what Krystal said about a machine. The request began at the
 // first time, by the local clock. Krystal answered at the second one, by its own
 // clock, which also sets the creation time. The local clock can be wrong, so it
 // does not count for the age.
-func (d *Driver) convert(v virtualMachine, began, answered time.Time) machine {
+func (d *Driver) convert(v virtualMachine, name string, began, answered time.Time) machine {
 	created := time.Unix(v.CreatedAt, 0)
 	m := machine{
-		Machine: vm.Machine{ID: v.ID, Name: v.Hostname, CreatedAt: created},
+		Machine: vm.Machine{ID: v.ID, Name: name, CreatedAt: created},
 		age:     answered.Sub(created),
 	}
 	m.State = d.state(m, v.State, began)
@@ -161,29 +165,30 @@ func (d *Driver) state(m machine, state string, began time.Time) compute.State {
 	case "stopped":
 		// A machine that has not booted yet is stopped too. What another call saw
 		// after this one began does not count, because this answer can be older.
-		if d.note(m.Name).bootedBefore(began) || !m.young() {
+		if d.note(m.ID).bootedBefore(began) || !m.young() {
 			return compute.StateStopped
 		}
 		return compute.StatePending
 	case "started":
-		d.noteBooted(m.Name)
+		d.noteBooted(m.ID)
 		return compute.StateRunning
 	case "failed":
-		d.noteBooted(m.Name)
+		d.noteBooted(m.ID)
 		return compute.StateStopped
 	case "allocating", "allocated", "starting", "resetting", "migrating",
 		"stopping", "shutting_down", "transferring", "orphaned":
-		d.noteBooted(m.Name)
+		d.noteBooted(m.ID)
 		return compute.StatePending
 	}
 	// A state that is not documented could come before a machine boots.
 	return compute.StatePending
 }
 
-// note is what this process knows about a machine that Krystal does not show. It
-// only matters while the machine is young.
+// note is what this process knows about a machine that Krystal does not show, or
+// not anymore once the machine is in the trash.
 type note struct {
-	added time.Time // only for its removal
+	seen  time.Time // when the machine was last recognized or requested
+	name  string    // empty until the machine was recognized
 	build string    // the ID of its build, if this process requested it
 	// booted is when the machine was first seen in another state than stopped.
 	booted time.Time
@@ -193,34 +198,44 @@ func (n note) bootedBefore(t time.Time) bool {
 	return !n.booted.IsZero() && n.booted.Before(t)
 }
 
-func (d *Driver) note(name string) note {
+func (d *Driver) note(key string) note {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	return d.notes[name]
+	return d.notes[key]
 }
 
 func (d *Driver) noteBuild(name, build string) {
 	d.updateNote(name, func(n *note) { n.build = build })
 }
 
-func (d *Driver) noteBooted(name string) {
-	d.updateNote(name, func(n *note) {
+// noteSeen notes a machine that belongs to the compute config.
+func (d *Driver) noteSeen(id, name string) {
+	d.updateNote(id, func(n *note) {
+		n.name = name
+		if requested, ok := d.notes[name]; ok {
+			n.build = requested.build
+		}
+	})
+}
+
+func (d *Driver) noteBooted(id string) {
+	d.updateNote(id, func(n *note) {
 		if n.booted.IsZero() {
 			n.booted = time.Now()
 		}
 	})
 }
 
-func (d *Driver) updateNote(name string, update func(*note)) {
+func (d *Driver) updateNote(key string, update func(*note)) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	n, ok := d.notes[name]
+	n, ok := d.notes[key]
+	n.seen = time.Now()
 	if !ok {
-		n.added = time.Now()
 		maps.DeleteFunc(d.notes, func(_ string, old note) bool {
-			return n.added.Sub(old.added) > noteLifetime
+			return n.seen.Sub(old.seen) > noteLifetime
 		})
 	}
 	update(&n)
-	d.notes[name] = n
+	d.notes[key] = n
 }
