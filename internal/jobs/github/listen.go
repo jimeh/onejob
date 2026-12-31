@@ -3,7 +3,6 @@ package github
 import (
 	"context"
 	"errors"
-	"sync"
 	"time"
 
 	"github.com/actions/scaleset"
@@ -12,7 +11,8 @@ import (
 )
 
 const (
-	// callTimeout limits each call of a worker except the two below.
+	// callTimeout limits each request for the repositories, and each call of a
+	// worker except the two below.
 	callTimeout = 30 * time.Second
 	// pollTimeout leaves time for a second attempt, because the library gives up
 	// the first one after 2 minutes. GitHub answers after 50 seconds if there is
@@ -23,6 +23,10 @@ const (
 
 	minBackoff = time.Second
 	maxBackoff = time.Minute
+	// maxRefusedBackoff is for a queue that GitHub refuses. Some never work, such
+	// as those of a repository with Actions turned off, and all queues share the
+	// requests of the installation.
+	maxRefusedBackoff = 15 * time.Minute
 	// conflictDelay is the time between two attempts while GitHub still has the
 	// session of a process that was killed.
 	conflictDelay = 10 * time.Second
@@ -33,6 +37,11 @@ const (
 	// keepDemand is how long the demand of a queue is trusted without an answer
 	// from GitHub.
 	keepDemand = 5 * time.Minute
+
+	// startBurst workers can start at once, and then one in every startInterval.
+	// Each needs new tokens from GitHub, which limits the requests per minute.
+	startBurst    = 10
+	startInterval = 3 * time.Second
 )
 
 // Run implements jobs.Provider. It works only once, because the workers of a second
@@ -41,15 +50,108 @@ func (p *Provider) Run(ctx context.Context, pool jobs.Pool) error {
 	if p.started.Swap(true) {
 		return errors.New("github: Run was called before")
 	}
-	var workers sync.WaitGroup
-	for _, q := range p.queues {
-		workers.Go(func() { (&worker{queue: q, pool: pool}).run(ctx) })
+	w := &workers{provider: p, pool: pool, running: map[jobs.Queue]*running{}}
+	if p.discover == DiscoverNone {
+		w.update(ctx)
+		<-ctx.Done()
+	} else {
+		d := &discovery{
+			Provider:     p,
+			client:       p.newClient(),
+			repositories: map[int64]*repository{},
+			absent:       map[string]bool{},
+			numbers:      numbers{served: -1},
+		}
+		d.run(ctx, w)
 	}
-	workers.Wait()
+	for _, r := range w.running {
+		<-r.done
+	}
 	return ctx.Err()
 }
 
-// worker reports the demand of one queue. Nothing else does.
+// workers has a worker for each queue that is served. Only the goroutine of Run
+// uses it.
+type workers struct {
+	provider *Provider
+	pool     jobs.Pool
+	running  map[jobs.Queue]*running
+	// lastStart is the last time that was given to a worker. It is in the past if
+	// a part of startBurst is left.
+	lastStart time.Time
+}
+
+type running struct {
+	repository *repository
+	cancel     context.CancelFunc
+	done       chan struct{}
+}
+
+// update stops and starts workers so that they match what is served. A queue
+// never has two workers, so its old demand cannot replace the new one, and the
+// old session is closed before the next one opens.
+func (w *workers) update(ctx context.Context) {
+	wanted := w.provider.servedQueues()
+	var stopped []jobs.Queue
+	for id, r := range w.running {
+		if wanted[id] != r.repository {
+			r.cancel()
+			stopped = append(stopped, id)
+		}
+	}
+	for _, id := range stopped {
+		<-w.running[id].done
+	}
+	if ctx.Err() != nil {
+		return // The demand stays as it is when onejob stops.
+	}
+	for _, id := range stopped {
+		delete(w.running, id)
+		w.pool.SetDemand(id, 0)
+	}
+	for id, r := range wanted {
+		if w.running[id] == nil {
+			w.start(ctx, id, r)
+		}
+	}
+}
+
+func (w *workers) start(ctx context.Context, id jobs.Queue, r *repository) {
+	w.provider.mu.Lock()
+	q, err := w.provider.queue(r, id.RunnerSet)
+	w.provider.mu.Unlock()
+	if err != nil {
+		w.provider.log.Error("cannot serve a queue", "queue", id.Name, "runner_set", id.RunnerSet, "error", err)
+		return
+	}
+	ctx, cancel := context.WithCancel(ctx)
+	done := make(chan struct{})
+	w.running[id] = &running{repository: r, cancel: cancel, done: done}
+	begin := w.nextStart()
+	go func() {
+		defer close(done)
+		defer cancel()
+		if sleepUntil(ctx, begin) {
+			(&worker{queue: q, pool: w.pool}).run(ctx)
+		}
+	}()
+}
+
+// nextStart returns when the next worker may start. Only first attempts are
+// paced, so that queues that fail cannot hold up others.
+func (w *workers) nextStart() time.Time {
+	now := time.Now()
+	w.lastStart = w.lastStart.Add(startInterval)
+	if earliest := now.Add(-(startBurst - 1) * startInterval); w.lastStart.Before(earliest) {
+		w.lastStart = earliest
+	}
+	if w.lastStart.Before(now) {
+		return now
+	}
+	return w.lastStart
+}
+
+// worker reports the demand of one queue. Nothing else does while it runs.
 type worker struct {
 	*queue
 	pool jobs.Pool
@@ -57,7 +159,7 @@ type worker struct {
 	answered time.Time
 	// reported is true while the pool has a demand from this worker.
 	reported bool
-	backoff  time.Duration
+	backoff  backoff
 }
 
 func (w *worker) run(ctx context.Context) {
@@ -78,7 +180,7 @@ func (w *worker) run(ctx context.Context) {
 
 		delay := conflictDelay
 		if !conflict {
-			delay = w.nextDelay(err)
+			delay = w.backoff.next(err)
 		}
 		w.log.Warn("cannot get jobs from GitHub", "error", err, "delay", delay)
 		w.wait(ctx, delay)
@@ -176,16 +278,26 @@ func (w *worker) handle(
 	return err
 }
 
-func (w *worker) nextDelay(err error) time.Duration {
-	w.backoff = min(max(minBackoff, 2*w.backoff), maxBackoff)
-	if e, ok := errors.AsType[*callError](err); ok && errors.Is(e, errRateLimit) {
-		limit := e.wait
-		if limit == 0 {
-			limit = rateLimitDelay
-		}
-		return min(max(limit, w.backoff), maxDelay)
+// backoff is the delay after the last error. It is 0 after a success.
+type backoff time.Duration
+
+// next returns how long to wait after another error.
+func (b *backoff) next(err error) time.Duration {
+	e, ok := errors.AsType[*callError](err)
+	limit := maxBackoff
+	if ok && e.refused {
+		limit = maxRefusedBackoff
 	}
-	return w.backoff
+	delay := min(max(minBackoff, 2*time.Duration(*b)), limit)
+	*b = backoff(delay)
+	if ok && errors.Is(e, errRateLimit) {
+		wait := e.wait
+		if wait == 0 {
+			wait = rateLimitDelay
+		}
+		return min(max(wait, delay), maxDelay)
+	}
+	return delay
 }
 
 // wait also gives up the demand when it gets too old. Until then it is kept,

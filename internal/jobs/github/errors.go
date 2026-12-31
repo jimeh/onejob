@@ -34,13 +34,23 @@ type callError struct {
 	// wait is how long GitHub wants to get no requests after errRateLimit. It is
 	// 0 if GitHub did not say.
 	wait time.Duration
+	// refused is true if another attempt soon is not worth its requests, because
+	// GitHub does not let the App use the repository.
+	refused bool
 }
 
 func (e *callError) Error() string { return e.text }
 func (e *callError) Unwrap() error { return e.kind }
 
-// call calls the library. A timeout of 0 leaves only the limit of ctx. The text
-// says what fails in an error, and must not contain anything else.
+// statusError is the status of an answer to a request that does not go through
+// the library. Such a request is not about one repository.
+type statusError int
+
+func (e statusError) Error() string { return "HTTP " + strconv.Itoa(int(e)) }
+
+// call calls the library, or sends a request without it. A timeout of 0 leaves only
+// the limit of ctx. The text says what fails in an error, and must not contain
+// anything else.
 //
 // The library can wait for a token that another call requests, without looking at
 // ctx. The call then goes on without its caller, but it cannot send anything.
@@ -83,11 +93,15 @@ var statusPattern = regexp.MustCompile(`status="([0-9]{3})`)
 func newCallError(ctx context.Context, what string, err error) error {
 	wait, kind := classify(ctx, err)
 	var status int
-	if match := statusPattern.FindStringSubmatch(err.Error()); match != nil {
+	other, isOther := errors.AsType[statusError](err)
+	if isOther {
+		status = int(other)
+	} else if match := statusPattern.FindStringSubmatch(err.Error()); match != nil {
 		status, _ = strconv.Atoi(match[1])
 	}
 	network, isNetwork := errors.AsType[*url.Error](err)
 
+	refused := false
 	reason := "unexpected answer"
 	switch {
 	case errors.Is(kind, context.Canceled), errors.Is(kind, context.DeadlineExceeded):
@@ -101,6 +115,10 @@ func newCallError(ctx context.Context, what string, err error) error {
 		reason = "HTTP " + strconv.Itoa(status)
 		switch status {
 		case http.StatusUnauthorized, http.StatusForbidden, http.StatusNotFound:
+			if isOther {
+				break
+			}
+			refused = true
 			reason += ", check that the GitHub App is installed on the repository and may administrate it"
 		}
 	case isNetwork:
@@ -108,7 +126,9 @@ func newCallError(ctx context.Context, what string, err error) error {
 		reason, _, _ = strings.Cut(network.Err.Error(), `"`)
 		reason = strings.TrimSpace(reason)
 	}
-	return &callError{text: "github: cannot " + what + ": " + reason, kind: kind, wait: wait}
+	return &callError{
+		text: "github: cannot " + what + ": " + reason, kind: kind, wait: wait, refused: refused,
+	}
 }
 
 // classify returns the kind of a callError and its wait. The first two come first,

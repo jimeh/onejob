@@ -26,6 +26,15 @@ func TestNew(t *testing.T) {
 		t.Errorf("valid configuration: %v", err)
 	}
 
+	for _, discover := range []Discover{DiscoverPrivate, DiscoverAll} {
+		cfg := f.config()
+		cfg.Repositories = nil
+		cfg.Discover = discover
+		if _, err := New(cfg); err != nil {
+			t.Errorf("discover %s: %v", discover, err)
+		}
+	}
+
 	for name, tt := range map[string]struct {
 		change func(*Config)
 		want   string
@@ -37,6 +46,7 @@ func TestNew(t *testing.T) {
 		"no PEM":             {func(c *Config) { c.PrivateKey = canary }, "private key"},
 		"broken key":         {func(c *Config) { c.PrivateKey = strings.Replace(testKey(), "\nMII", "\n"+canary, 1) }, "private key"},
 		"no repository":      {func(c *Config) { c.Repositories = nil }, "no repository"},
+		"unknown discovery":  {func(c *Config) { c.Discover = "public" }, "not a way to discover"},
 		"no runner set":      {func(c *Config) { c.RunnerSets = nil }, "no runner set"},
 		"repository twice":   {func(c *Config) { c.Repositories = []string{"octo/alpha", "Octo/Alpha"} }, "twice"},
 		"runner set twice":   {func(c *Config) { c.RunnerSets = map[string]RunnerSet{"a": {}, "A": {}} }, "two runner sets"},
@@ -67,8 +77,10 @@ func TestNew(t *testing.T) {
 	} {
 		cfg := f.config()
 		cfg.Repositories = append(cfg.Repositories, repository)
-		if _, err := New(cfg); err == nil || !strings.Contains(err.Error(), "is not a repository") {
-			t.Errorf("repository %q: error = %v", repository, err)
+		for _, cfg.Discover = range []Discover{DiscoverNone, DiscoverPrivate} {
+			if _, err := New(cfg); err == nil || !strings.Contains(err.Error(), "is not a repository") {
+				t.Errorf("repository %q: error = %v", repository, err)
+			}
 		}
 	}
 }
