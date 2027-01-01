@@ -90,12 +90,11 @@ func (p *Pool) apply(cfg Config, services []*service, sets []*set) {
 		}
 		services = append(services, s)
 		if !s.removed {
-			empty := s.drained && p.count(at(s)) == 0
-			s.removed, s.used, s.drained = true, false, false
-			if empty {
-				continue // The log said that it can be removed. The next list forgets it.
+			s.removed, s.used, s.since = true, false, now
+			s.drained = s.drained && p.count(at(s)) == 0
+			if s.drained {
+				continue // The log said that it can be removed.
 			}
-			s.since = now
 			p.log.Warn("a compute config was removed: its machines are deleted once they are done, "+
 				"but after a restart onejob only finds them if the config is back",
 				"compute", s.name, "machines", p.count(at(s)))
@@ -180,6 +179,9 @@ func (s *set) update(n *set) {
 	s.targets, s.services, s.setupScript = n.targets, n.services, n.setupScript
 	s.removed = false
 	s.warned = s.warned && s.paused()
+	if slices.ContainsFunc(s.services, (*service).paused) {
+		s.failedAt = time.Time{} // It may be from a target that was replaced.
+	}
 }
 
 // warnRemoved names the compute configs that the next process does not know although

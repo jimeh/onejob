@@ -405,7 +405,8 @@ it had been removed:
 - Jobs are left to finish. Machines that no queue got are deleted at once, also
   those for `min`. They count towards every `max` until they are gone.
 - A machine that is being created is deleted once it is there. The job does not
-  wait for it, and gets a machine on the next target at once.
+  wait for it, and gets a machine on the next target at once, unless the runner
+  set is at its own `max`.
 - If a creation that began before fails later, that does not count as a failure.
 
 The machines are listed as before, and the settings are still
@@ -420,9 +421,10 @@ because the job may already have a machine. The warning is repeated after a
 restart, or if the set had a compute config in between that was not paused.
 
 Once no machine is left, the log says once that the compute config can be
-removed. This is not before `ready_timeout` after the pause or the start,
-because a machine can appear late. Raising `max` and setting it to 0 again
-starts that time again, but another change of the config does not.
+removed. This is not before `ready_timeout` after the start or after the last
+moment at which it could get a machine, which is usually the pause, because a
+machine can appear late. Raising `max` and setting it to 0 again starts that
+time again, but another change of the config does not.
 
 ### Capacity
 
@@ -636,9 +638,9 @@ it:
   machines that still have a job count towards its `max`.
 - A compute config gets no new machines and is emptied. It is listed until it
   has no machine left, and for at least `ready_timeout`, because a machine can
-  appear late. If the log said before that it can be removed, one more list is
-  enough. The log then says that no machine is left. If the config is back
-  before that, it goes on with the machines that are left.
+  appear late. If the log said before that it can be removed, one more list that
+  begins after the removal is enough. The log then says that no machine is left.
+  If the config is back before that, it goes on with the machines that are left.
 
 **While onejob is down,** the next process does not know what was removed. If it
 was a repository, its runners are treated like all others that are found. If the
@@ -675,11 +677,13 @@ To remove one so that a restart or a crash in between does no harm:
 4. Remove the config and all targets on it in one change, because a target on a
    config that is not there is an error. What it made for itself at the service
    stays, such as the [groups at Krystal](#groups).
+5. Keep its token valid until the log says that the config has no machine left,
+   which is a few seconds later. onejob lists the machines once more.
 
-The last step needs a config that is valid without it. A runner set needs
-another target or goes too, a jobs provider needs a runner set, and `min` must
-fit the limits that are left. At least one compute config must stay, so the last
-one keeps its `max` of 0, or onejob is stopped.
+Step 4 needs a config that is valid without it. A runner set needs another
+target or goes too, a jobs provider needs a runner set, and `min` must fit the
+limits that are left. At least one compute config must stay, so the last one
+keeps its `max` of 0, or onejob is stopped.
 
 A compute config that no runner set uses is emptied in the same way, whatever
 its `max` is.

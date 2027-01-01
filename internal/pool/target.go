@@ -67,9 +67,8 @@ func (s *set) unseen() bool {
 // unanswered reports whether the first List of a service that may have machines of the
 // runner set has not ended.
 func (s *set) unanswered() bool {
-	return slices.ContainsFunc(slices.Concat(s.services, s.former), func(service *service) bool {
-		return !service.answered()
-	})
+	waits := func(service *service) bool { return !service.answered() }
+	return slices.ContainsFunc(s.services, waits) || slices.ContainsFunc(s.former, waits)
 }
 
 // held reports whether a runner set must wait after a restart or a change of the config,

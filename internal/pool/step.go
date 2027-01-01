@@ -349,7 +349,7 @@ func (p *Pool) grow(ctx context.Context, now time.Time) {
 func (p *Pool) warnPaused() {
 	for _, s := range p.sets {
 		if s.warned || !s.paused() || s.unanswered() || p.unchecked(s) ||
-			!slices.ContainsFunc(p.queues, func(q *queue) bool { return q.set == s && p.waiting(q) > 0 }) {
+			!slices.ContainsFunc(p.queues, func(q *queue) bool { return q.set == s && q.place != 0 }) {
 			continue
 		}
 		s.warned = true

@@ -54,6 +54,18 @@ func TestPause(t *testing.T) {
 		w.wantCreated("it uses the only one that is left", "one", "two", "two")
 	})
 
+	bubble(t, "a min that does not fit anymore", func(t *testing.T) {
+		w := newWorld(t, fallback(3, 1, 0))
+		setRunnerSet("set", RunnerSet{Min: 4, Targets: on("one", "two")})(&w.cfg)
+		p := w.start()
+		pass(time.Minute)
+		w.want("before", "-", "-", "-", "-")
+		w.mustReconfigure(p, setMax("one", 0))
+		pass(time.Hour)
+		w.want("what the other target allows", "-")
+		w.wantAt("what the other target allows", "two", "-")
+	})
+
 	bubble(t, "capacity", func(t *testing.T) {
 		w := newWorld(t, fallback(2, 3, 0))
 		p := w.start("a", 1)
@@ -169,6 +181,26 @@ func TestPauseForgetsFailures(t *testing.T) {
 		p.SetDemand("b", 1)
 		pass(0)
 		w.wantCreated("after", "one", "two", "one")
+	})
+}
+
+// The failure also decides which runner set gets the last place for its min.
+func TestPauseForgetsFailureOfSet(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		w := newWorld(t, shared(1, RunnerSet{Min: 1}, RunnerSet{Min: 1}))
+		w.setBefore("Create", only(ofSet("ci/other"), refuse))
+		p := w.start()
+		pass(time.Minute)
+		w.wantAtMost("before", "ci/other", "Create", 1)
+		w.setBefore("Create", nil)
+		w.mustReconfigure(p, setMax("one", 0))
+		pass(time.Minute)
+		w.want("while it is paused")
+		w.mustReconfigure(p, setMax("one", 1))
+		pass(time.Minute)
+		if got := w.lastCall("Create").set; got != "ci/other" {
+			t.Errorf("the last place went to %s, want ci/other, which comes first without a failure", got)
+		}
 	})
 }
 
@@ -347,6 +379,36 @@ func TestRemovePaused(t *testing.T) {
 			p.wantLogged(t, "at the end", tt.warnings, "level=WARN")
 		})
 	}
+
+	// The list in progress does not show it, and would be the last one.
+	bubble(t, "a machine appears during a list", func(t *testing.T) {
+		w := newWorld(t, fallback(1, 1, 0))
+		p := w.start()
+		w.mustReconfigure(p, setMax("one", 0))
+		pass(time.Hour)
+		h, release := hold()
+		w.setAfter("List", only(atService("one"), h))
+		pass(15 * time.Second) // It began 5 seconds ago.
+		w.add("late", nil)
+		w.mustReconfigure(p, remove)
+		pass(time.Second)
+		release()
+		pass(0)
+		p.wantLogged(t, "after the list from before", 0, isGone)
+		pass(30 * time.Second)
+		w.want("the machine is deleted")
+		p.wantLogged(t, "after that", 1, isGone)
+	})
+
+	bubble(t, "raised after it was empty", func(t *testing.T) {
+		w := newWorld(t, fallback(1, 1, 0))
+		p := w.start()
+		w.mustReconfigure(p, setMax("one", 0))
+		pass(time.Hour)
+		w.mustReconfigure(p, setMax("one", 1))
+		w.mustReconfigure(p, remove)
+		p.wantLogged(t, "at once", 1, "level=WARN", "if the config is back")
+	})
 
 	// It is not empty anymore, whatever the log said.
 	bubble(t, "a late machine has a job", func(t *testing.T) {

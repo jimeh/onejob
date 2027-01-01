@@ -39,13 +39,18 @@ func (p *Pool) list(ctx context.Context, s *service) {
 // noteEmpty notes that a compute config that is paused or that no runner set uses has no
 // machine left. It says so once, or forgets the config if that was removed. A machine that
 // was requested right before that can appear late, and so can one that an earlier process
-// requested right before it was killed.
+// requested right before it was killed. If the log had said so before the config was
+// removed, one more list is enough, but not one that began before the removal.
 func (p *Pool) noteEmpty(s *service, began time.Time) {
 	since := s.since
 	if p.started.After(since) {
 		since = p.started
 	}
-	if s.used && !s.paused() || s.drained || p.count(at(s)) > 0 || began.Sub(since) < p.cfg.ReadyTimeout {
+	wait := p.cfg.ReadyTimeout
+	if s.removed && s.drained {
+		wait = 0
+	}
+	if s.used && !s.paused() || s.drained && !s.removed || p.count(at(s)) > 0 || began.Sub(since) < wait {
 		return
 	}
 	if s.removed {

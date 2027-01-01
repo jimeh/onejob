@@ -207,7 +207,8 @@ To remove one, first set its `max` to 0, and wait until the log says that it can
 be removed. Then remove it together with all targets on it. If you remove it at
 once, onejob deletes its machines as long as it runs. But after a restart or a
 crash, nothing deletes them, and they stay and cost money. The token must also
-stay valid until the log says that the compute config has no machine left.
+stay valid until the log says that the compute config that was removed has no
+machine left. After the steps above, that only takes a few seconds.
 
 The config must be valid without it:
 
