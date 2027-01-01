@@ -3,6 +3,7 @@ package krystal
 import (
 	"errors"
 	"io"
+	"maps"
 	"net/http"
 	"net/netip"
 	"slices"
@@ -160,28 +161,14 @@ func TestSameTargets(t *testing.T) {
 // A change whose answer is lost may have been made or not. Neither the same process nor
 // another one may make a second group then, or create a machine too early.
 func TestChangeWithLostAnswer(t *testing.T) {
-	for op, damage := range map[string]func(*fakeSecurityGroup){
-		"create group": nil, "create security group": nil, "create rule": nil,
-		"update security group": func(g *fakeSecurityGroup) { g.inbound = true },
-		"update rule": func(g *fakeSecurityGroup) {
-			for id := range g.rules {
-				g.rules[id] = securityGroupRule{}
-			}
-		},
-		"delete rule": func(g *fakeSecurityGroup) { g.rules["rule_9"] = securityGroupRule{} },
-	} {
+	writes := maps.Clone(securityWrites)
+	writes["create group"] = nil
+	for op, damage := range writes {
 		for name, effect := range map[string]bool{"made": true, "not made": false} {
 			for process, restart := range map[string]bool{"same process": false, "after a restart": true} {
 				t.Run(op+", "+name+", "+process, func(t *testing.T) {
 					synctest.Test(t, func(t *testing.T) {
-						c, d := newAutomatic(t)
-						if damage != nil {
-							if _, err := d.prepare(t.Context()); err != nil {
-								t.Fatal(err)
-							}
-							pass(time.Minute)
-							damage(c.securityGroups[0])
-						}
+						c, d := damaged(t, damage)
 						c.intercept[op] = func(n int, next exchange, req *http.Request) (*http.Response, error) {
 							switch {
 							case n > 1:
@@ -245,6 +232,188 @@ func TestLateChange(t *testing.T) {
 			}
 		})
 	})
+}
+
+// What an earlier look found does not count after a wait. Another call may have found
+// something else meanwhile, or the groups may have changed.
+func TestChangeBeforeBuild(t *testing.T) {
+	denied := always(403, `{"error":{"code":"permission_denied"}}`)
+	open := func(c *cloud) { c.securityGroups[0].inbound = true }
+	for name, tt := range map[string]struct {
+		settled bool // the groups are complete and a minute old
+		tooMany int  // how many build requests exceed the limit
+		damage  func(*cloud)
+		refused string // the operation that Krystal refuses after the damage
+		another bool   // another call begins right after the damage
+		want    []int  // the seconds of the build requests
+	}{
+		"while it settles, another call cannot repair it": {
+			damage: func(c *cloud) { c.securityGroups = nil }, refused: "create security group", another: true,
+		},
+		"while it settles, nobody can repair it": {
+			damage: open, refused: "update security group",
+		},
+		"before a repeated build, another call repairs it": {
+			settled: true, tooMany: 2, damage: open, another: true, want: []int{0, 5, 42, 42},
+		},
+		"before a repeated build, another call makes a new group": {
+			settled: true, tooMany: 2, damage: func(c *cloud) { c.deleteGroup(c.groups[0].id) },
+			another: true, want: []int{0, 5, 42, 42},
+		},
+		"before a repeated build, another call cannot repair it": {
+			settled: true, tooMany: 2, damage: open, refused: "update security group",
+			another: true, want: []int{0, 5},
+		},
+		"before a repeated build, nobody else looks": {
+			settled: true, tooMany: 2, damage: open, want: []int{0, 5, 45},
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				c, d := newAutomatic(t)
+				if tt.settled {
+					if _, err := d.prepare(t.Context()); err != nil {
+						t.Fatal(err)
+					}
+					pass(time.Minute)
+				}
+				c.intercept["create"] = first(tt.tooMany, 429, "")
+				start := time.Now()
+				var calls sync.WaitGroup
+				build := func() {
+					_, err := d.Create(limit(t, createTimeout), createRequest())
+					if tt.refused == "" && err != nil || tt.refused != "" && !errors.Is(err, compute.ErrNotCreated) {
+						t.Errorf("error = %v, want ErrNotCreated: %v", err, tt.refused != "")
+					}
+				}
+				calls.Go(build)
+				pass(12 * time.Second)
+				c.mu.Lock()
+				tt.damage(c)
+				if tt.refused != "" {
+					c.intercept[tt.refused] = denied
+				}
+				c.mu.Unlock()
+				if tt.another {
+					calls.Go(build)
+				}
+				calls.Wait()
+				if got := c.times("create", start); !slices.Equal(got, tt.want) {
+					t.Errorf("build requests after %v seconds, want %v", got, tt.want)
+				}
+			})
+		})
+	}
+}
+
+// securityWrites are the operations that change a security group, each with the damage
+// that makes the driver use it, if it needs any.
+var securityWrites = map[string]func(*fakeSecurityGroup){
+	"create security group": nil,
+	"create rule":           nil,
+	"update security group": func(g *fakeSecurityGroup) { g.inbound = true },
+	"update rule": func(g *fakeSecurityGroup) {
+		for id := range g.rules {
+			g.rules[id] = securityGroupRule{}
+		}
+	},
+	"delete rule": func(g *fakeSecurityGroup) { g.rules["rule_9"] = securityGroupRule{} },
+}
+
+// damaged returns a cloud whose groups are complete and a minute old, except for the
+// damage. Without any, it has no groups.
+func damaged(t *testing.T, damage func(*fakeSecurityGroup)) (*cloud, *Driver) {
+	t.Helper()
+	c, d := newAutomatic(t)
+	if damage != nil {
+		if _, err := d.prepare(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		pass(time.Minute)
+		damage(c.securityGroups[0])
+	}
+	return c, d
+}
+
+// Something in between can answer a change that Krystal never got.
+func TestChangeWithoutEffect(t *testing.T) {
+	for op, damage := range securityWrites {
+		t.Run(op+", once", func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				c, d := damaged(t, damage)
+				c.intercept[op] = first(1, 200, "<html>")
+				// The time may not be enough to repair the groups and to wait again.
+				_, err := d.Create(limit(t, createTimeout), createRequest())
+				if err != nil && !errors.Is(err, compute.ErrNotCreated) {
+					t.Errorf("error = %v, want none or ErrNotCreated", err)
+				}
+				create(t, d)
+				if got := c.count(op); got != 2 {
+					t.Errorf("%d requests for the change, want 2", got)
+				}
+			})
+		})
+		t.Run(op+", always", func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				c, d := damaged(t, damage)
+				c.intercept[op] = always(200, "<html>")
+				_, err := d.Create(limit(t, createTimeout), createRequest())
+				if !errors.Is(err, compute.ErrNotCreated) || c.count("create") != 0 {
+					t.Errorf("error = %v after %d build requests, want ErrNotCreated and none",
+						err, c.count("create"))
+				}
+			})
+		})
+	}
+}
+
+// An attempt can end so late that its own success would still count after the wait.
+func TestChangeWithoutEffectInSlowAttempt(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		c, d := damaged(t, securityWrites["update security group"])
+		c.intercept["update security group"] = always(200, "<html>")
+		c.intercept["rules"] = func(_ int, next exchange, _ *http.Request) (*http.Response, error) {
+			time.Sleep(25 * time.Second)
+			return next()
+		}
+		_, err := d.Create(limit(t, createTimeout), createRequest())
+		if !errors.Is(err, compute.ErrNotCreated) || c.count("create") != 0 {
+			t.Errorf("error = %v after %d build requests, want ErrNotCreated and none",
+				err, c.count("create"))
+		}
+	})
+}
+
+// A change can take effect long after it was sent, and the answer can still get lost.
+func TestSlowChange(t *testing.T) {
+	const delay = 25 * time.Second
+	for op, damage := range securityWrites {
+		for name, lost := range map[string]bool{"answered": false, "answer lost": true} {
+			t.Run(op+", "+name, func(t *testing.T) {
+				synctest.Test(t, func(t *testing.T) {
+					c, d := damaged(t, damage)
+					c.intercept[op] = func(n int, next exchange, req *http.Request) (*http.Response, error) {
+						time.Sleep(delay)
+						if lost {
+							return loseAnswer(n, next, req)
+						}
+						return next()
+					}
+					start := time.Now()
+					if lost {
+						_, err := d.Create(limit(t, createTimeout), createRequest())
+						if !errors.Is(err, compute.ErrNotCreated) {
+							t.Fatalf("error = %v, want ErrNotCreated", err)
+						}
+					}
+					create(t, d)
+					if got := c.times("create", start); !slices.Equal(got, []int{55}) {
+						t.Errorf("build requests after %v seconds, want 30 after the change at 25", got)
+					}
+				})
+			})
+		}
+	}
 }
 
 func TestNoTimeToSettle(t *testing.T) {
@@ -312,16 +481,21 @@ func TestUnclearGroups(t *testing.T) {
 }
 
 func TestCreateTogether(t *testing.T) {
-	t.Run("one preparation", func(t *testing.T) {
+	t.Run("shared looks", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			c, d := newAutomatic(t)
+			c.intercept["groups"] = func(_ int, next exchange, _ *http.Request) (*http.Response, error) {
+				time.Sleep(time.Second)
+				return next()
+			}
 			var calls sync.WaitGroup
 			for range 8 {
 				calls.Go(func() { create(t, d) })
 			}
 			calls.Wait()
-			if c.count("groups") != 1 || c.writes() != 3 || c.count("create") != 8 {
-				t.Errorf("%d looks, %d changes and %d build requests, want 1, 3 and 8",
+			// They look again together once the change is in force.
+			if c.count("groups") != 2 || c.writes() != 3 || c.count("create") != 8 {
+				t.Errorf("%d looks, %d changes and %d build requests, want 2, 3 and 8",
 					c.count("groups"), c.writes(), c.count("create"))
 			}
 		})
@@ -353,6 +527,7 @@ func TestCreateTogether(t *testing.T) {
 func TestConfiguredGroup(t *testing.T) {
 	const (
 		wrongID = "there is no virtual machine group with this ID"
+		alone   = "no security group is associated with the virtual machine group"
 		unclear = "no security group is associated with the virtual machine group, or its ID is wrong"
 		noScope = `{"error":{"code":"scope_not_granted","detail":{"scopes":["virtual_machine_groups:read"]}}}`
 	)
@@ -364,9 +539,10 @@ func TestConfiguredGroup(t *testing.T) {
 		want   string // part of the error, or empty if there is a machine
 	}{
 		"only security_groups:read":         {groupID, false, 403, noScope, ""},
-		"no security group":                 {groupID, true, 0, "", unclear},
+		"no security group":                 {groupID, true, 0, "", alone},
 		"no security group, without scope":  {groupID, true, 403, noScope, unclear},
 		"no security group, Krystal is off": {groupID, true, 503, "", unclear},
+		"no security group, not JSON":       {groupID, true, 200, "<html>", unclear},
 		"wrong ID":                          {"vmg_wrong", false, 0, "", wrongID},
 		"wrong ID, without scope":           {"vmg_wrong", false, 403, noScope, unclear},
 	} {

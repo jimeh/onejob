@@ -171,10 +171,10 @@ security groups, create the two groups yourself:
    into it. Neither another compute config nor another installation may use it.
 2. Create a security group and associate it with the virtual machine group. It
    must allow all outgoing traffic, but not all incoming traffic. It needs one
-   rule for incoming traffic, which allows TCP port 22 from the public IPv4
-   address of onejob. If onejob runs on a machine at Krystal, the rule can name
-   that machine instead of an address. onejob creates no machines if there is no
-   security group, but it does not check the rules.
+   rule for incoming traffic, which allows TCP port 22, or `ssh.port` if you set
+   it, from the public IPv4 address of onejob. If onejob runs on a machine at
+   Krystal, the rule can name that machine instead of an address. onejob creates
+   no machines if there is no security group, but it does not check the rules.
 3. Set `group` in the config to the ID of the virtual machine group. This
    command finds it, as [above](#ids-and-permalinks) but with a token that has
    the scope `virtual_machine_groups:read`:
@@ -209,8 +209,9 @@ ssh-keygen -t ed25519 -N '' -f ~/.config/onejob/ssh_key
 ```
 
 Keep a copy of this file in a safe place, and never replace it while there are
-machines. onejob also needs it to recognize them, so with another key it can
-neither reach nor delete the machines that exist. See
+machines. With another key, onejob cannot reach the machines that exist. Without
+a `group` in the config, it does not recognize them either, and never deletes
+them. With a `group`, it still deletes those in the group once they ended. See
 [Lost SSH key](#lost-ssh-key).
 
 ## Config
@@ -340,9 +341,9 @@ connect, check that
 
 - `allowed_sources` has the public IPv4 address of onejob as the machines see
   it,
-- your security group allows port 22 from the same address, or from the machine
-  of onejob, if you set `group`, and
-- `port` in the config is the port on which the machines listen for SSH. The
+- your security group allows port 22, or `ssh.port` if you set it, from the same
+  address or from the machine of onejob, if you set `group`, and
+- `ssh.port` in the config is the port on which the machines listen for SSH. The
   default is right unless your disk template changes it.
 
 Machines only learn `allowed_sources` when they are created. If the address of
@@ -367,12 +368,14 @@ Restore the file from your copy. If there is none:
 1. Stop onejob.
 2. Wait until all jobs have ended, and delete the machines in the virtual
    machine group at Krystal, also from the trash.
-3. Create a new key, and start onejob. It creates new groups, unless the config
-   has a `group`. Delete the old ones then.
+3. Create a new key, and start onejob. Without a `group` in the config, it
+   creates new groups, and you can delete the old ones then.
 
-If you skip the second step, nothing deletes the old machines, and they cost
-money until you do. onejob only logs a warning with their names. To let onejob
-delete them, set `group` to the ID of their virtual machine group until they are
-gone. onejob cannot reach them, but it deletes those whose job has ended,
-because they power off. The others count towards `max` until they are 12 hours
-old.
+If you skip the second step and the config has no `group`, nothing deletes the
+old machines, and they cost money until you do. onejob only logs a warning with
+their names. To let onejob delete them, set `group` to the ID of their virtual
+machine group until they are gone.
+
+If the config has a `group`, onejob still deletes the old machines in it. It
+cannot reach them, but it deletes those whose job has ended, because they power
+off. The others count towards `max` until they are 12 hours old.

@@ -1139,13 +1139,22 @@ process. What it leaves behind is safe, because a security group without a rule
 lets nothing in.
 
 A change takes up to half a minute to be in force. The provider creates no
-machine until 30 seconds after it sent the last one. It does not know about a
-change of an earlier process. This is accepted, because a machine has no traffic
-for about 50 seconds after its request.
+machine until 30 seconds after the last one. They count from the end of the
+request, also if its answer was lost, because the change can be made at any time
+until then. After the wait, the provider looks at the groups again. This finds a
+change that had no effect although the answer said so, and one that someone made
+meanwhile. If it has to change something again, it also waits again. Each
+request for a machine needs such a look with a good result, also one that is
+repeated because of the limit of requests.
+
+The provider does not know about a change of an earlier process. This is
+accepted, because a machine has no traffic for about 50 seconds after its
+request.
 
 Only one attempt runs at a time, and it takes at most 30 seconds. Calls that
 wait for it get its result. A success counts for 10 seconds, so that machines
-that are created together do not each need the requests. If someone deletes the
+that are created together do not each need the requests. It does not count for
+later calls if the attempt changed the security group. If someone deletes the
 security group or its association between this check and the boot of a machine,
 only the [firewall on the machine](#access-over-ssh) protects it.
 
@@ -1180,6 +1189,10 @@ Each check ends by itself, in one of these ways:
   error. The log has a warning, and the check is repeated after 10 seconds. The
   delay doubles up to 5 minutes.
 
+A check that has no result after 60 seconds ends as not certain, so that the
+others run too. A wrong `data_center` can also show as an error for `network`,
+because the network is then in another data center.
+
 No result stops onejob or keeps it from creating machines. Machines that run
 need the daemon, and other compute configs may work. Krystal refuses a machine
 with a wrong setting at once, so the pool uses the next target. Listing and
@@ -1198,13 +1211,16 @@ to look again at a machine that is being created.
 A list needs one request for each machine and two more, and a third one if the
 trash has a machine that the provider does not know. With a list every 10
 seconds, 20 machines need 132 requests per minute. That leaves some room for
-creating and deleting them. Looking at the groups before a creation needs 3
+creating and deleting them. A look at the groups before a creation needs 3
 requests, or 1 with a `group`. That is at most 18 per minute for a compute
-config, because a success counts for 10 seconds. The checks at the start need up
-to 5 more, once. A deletion needs 6 requests per minute while the machine boots,
-and 12 while it stops. Deleting 20 machines that boot at the same time therefore
-exceeds the limit, and works only because of the delays. Compute configs that
-share the limit also share these numbers.
+config, because a success counts for 10 seconds. Changes are not part of that:
+each one is a request, and the second look needs 3 more. The checks at the start
+need up to 5 more, once. These numbers are for an organization with at most 100
+security groups, packages and disk templates each, because every further page of
+a list is one more request. A deletion needs 6 requests per minute while the
+machine boots, and 12 while it stops. Deleting 20 machines that boot at the same
+time therefore exceeds the limit, and works only because of the delays. Compute
+configs that share the limit also share these numbers.
 
 ### Creating a machine
 
@@ -1227,7 +1243,9 @@ earlier request.
 30 seconds until a change of them is in force, and 60 seconds for the machine to
 appear, which took up to 51 seconds in tests. The provider does not request a
 machine if less than 60 seconds are left, because `Create` could end before it
-appears. The pool gives up on all other calls after 1 minute. That is enough for
+appears. If the first look was very slow or the second one finds something to
+change, the time may not be enough, and `Create` then fails without a machine.
+The pool gives up on all other calls after 1 minute. That is enough for
 `Delete`, because the pool repeats it.
 
 Machines start from a standard Ubuntu template, and the setup script does the

@@ -39,14 +39,6 @@ func (d *Driver) Create(ctx context.Context, req vm.CreateRequest) (vm.Machine, 
 		inTime, cancel = context.WithDeadline(ctx, deadline.Add(-appearTime))
 		defer cancel()
 	}
-	group, err := d.prepare(inTime)
-	if err == nil {
-		err = d.settle(inTime)
-	}
-	if err != nil {
-		return vm.Machine{}, notCreated(err)
-	}
-	spec.Group = &buildspec.Group{ID: group}
 	id, err := d.requestBuild(ctx, inTime, req.Name, spec)
 	if err != nil {
 		return vm.Machine{}, err
@@ -91,19 +83,39 @@ func (d *Driver) spec(req vm.CreateRequest) (*buildspec.VirtualMachineSpec, erro
 }
 
 // requestBuild requests a machine and returns the ID of its build. It sends no request
-// after inTime has ended. One whose answer was lost is not repeated, because that could
-// create two machines.
+// after inTime has ended. One that exceeded the limit of requests is repeated, but only
+// after another look at the groups, because they can change during the delay.
 func (d *Driver) requestBuild(
 	ctx, inTime context.Context, name string, spec *buildspec.VirtualMachineSpec,
+) (string, error) {
+	for delay := firstDelay; ; delay = min(2*delay, maxDelay) {
+		group, err := d.readyGroup(inTime)
+		if err != nil {
+			return "", notCreated(err)
+		}
+		if err := inTime.Err(); err != nil {
+			return "", notCreated(fmt.Errorf("krystal: no time left to create a machine: %w", err))
+		}
+		spec.Group = &buildspec.Group{ID: group}
+		id, err := d.sendBuild(ctx, name, spec)
+		if !isTooMany(err) {
+			return id, err
+		}
+		if ended := wait(inTime, delay); ended != nil {
+			return "", fmt.Errorf("%w: %w", err, ended)
+		}
+	}
+}
+
+// sendBuild sends the request for a machine once. If the answer is lost, it must not be
+// repeated, because that could create two machines.
+func (d *Driver) sendBuild(
+	ctx context.Context, name string, spec *buildspec.VirtualMachineSpec,
 ) (string, error) {
 	document, err := spec.XML()
 	if err != nil {
 		return "", notCreated(errors.New("krystal: cannot encode the build spec"))
 	}
-	if err := inTime.Err(); err != nil {
-		return "", notCreated(fmt.Errorf("krystal: no time left to create a machine: %w", err))
-	}
-
 	body := struct {
 		Organization object       `json:"organization"`
 		XML          string       `json:"xml"`
@@ -117,7 +129,7 @@ func (d *Driver) requestBuild(
 		Build object `json:"virtual_machine_build"`
 	}
 	const operation = "create machine"
-	_, err = d.callUntil(ctx, inTime, operation, change(http.MethodPost,
+	_, err = d.send(ctx, operation, change(http.MethodPost,
 		pathOrganization+"virtual_machines/build_from_spec", body), &answer)
 	switch {
 	case err != nil && refused(err, name):

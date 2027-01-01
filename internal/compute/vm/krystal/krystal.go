@@ -84,7 +84,8 @@ type Driver struct {
 	prepared  prepared
 
 	mu sync.Mutex
-	// changed is when the last change of the security group was sent.
+	// changed is when the last change of the security group was sent, or when that
+	// request ended.
 	changed time.Time
 	// warned has when List last warned about the machines of another installation, by
 	// its tag.

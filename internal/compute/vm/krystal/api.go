@@ -201,8 +201,14 @@ func isAnswer(err error, status int, code string) bool {
 // isRefusal reports whether Krystal answered that the request failed. A request beyond
 // the limit is none, because it can succeed later.
 func isRefusal(err error) bool {
+	_, ok := errors.AsType[*apiError](err)
+	return ok && !isTooMany(err)
+}
+
+// isTooMany reports whether the request exceeded the limit of requests.
+func isTooMany(err error) bool {
 	e, ok := errors.AsType[*apiError](err)
-	return ok && e.status != http.StatusTooManyRequests
+	return ok && e.status == http.StatusTooManyRequests
 }
 
 // isMissingScope reports whether the token does not allow the request.
@@ -233,49 +239,58 @@ func change(method, path string, body any) *katapult.Request {
 func (d *Driver) call(
 	ctx context.Context, operation string, req *katapult.Request, answer any,
 ) error {
-	_, err := d.callUntil(ctx, ctx, operation, req, answer)
+	_, err := d.callAt(ctx, operation, req, answer)
 	return err
 }
 
-// callUntil is like call, but does not repeat the request after repeat has ended.
-// It returns the time of the answer by the clock of Krystal, or the zero Time if
-// the answer does not show it.
+// callAt is like call and also returns the time that send returns.
 //
 // A request is only repeated if it exceeded the limit of requests, because it
 // certainly had no effect then.
-//
-// It notes every change of a security group, because a request can be sent long after
-// the call began.
-func (d *Driver) callUntil(
-	ctx, repeat context.Context, operation string, req *katapult.Request, answer any,
+func (d *Driver) callAt(
+	ctx context.Context, operation string, req *katapult.Request, answer any,
 ) (time.Time, error) {
 	for delay := firstDelay; ; delay = min(2*delay, maxDelay) {
-		if req.Method != http.MethodGet && strings.Contains(req.URL.Path, pathSecurityGroups) {
-			d.noteChange()
+		at, err := d.send(ctx, operation, req, answer)
+		if !isTooMany(err) {
+			return at, err
 		}
-		resp, err := d.client.Do(ctx, req, answer)
-		switch {
-		case resp == nil:
-			// The request may have reached Krystal or not.
-		case resp.StatusCode/100 != 2:
-			err = newAPIError(resp)
-		case err != nil:
-			err = errAnswer // The cause could quote the answer.
+		if ended := wait(ctx, delay); ended != nil {
+			return time.Time{}, fmt.Errorf("%w: %w", err, ended)
 		}
-		if resp != nil && resp.StatusCode == http.StatusTooManyRequests &&
-			wait(repeat, delay) == nil {
-			continue
-		}
-		switch {
-		case err == nil:
-			at, _ := http.ParseTime(resp.Header.Get("Date"))
-			return at, nil
-		case ctx.Err() != nil:
-			// The error does not always show that this is the reason.
-			return time.Time{}, fmt.Errorf("krystal: %s: %w: %w", operation, ctx.Err(), err)
-		}
-		return time.Time{}, fmt.Errorf("krystal: %s: %w", operation, err)
 	}
+}
+
+// send sends a request once. It returns the time of the answer by the clock of Krystal,
+// or the zero Time if the answer does not show it.
+//
+// It notes every change of a security group, before and after the request, because
+// nobody knows when in between it was made. It counts even if the answer is lost.
+func (d *Driver) send(
+	ctx context.Context, operation string, req *katapult.Request, answer any,
+) (time.Time, error) {
+	if req.Method != http.MethodGet && strings.Contains(req.URL.Path, pathSecurityGroups) {
+		d.noteChange()
+		defer d.noteChange()
+	}
+	resp, err := d.client.Do(ctx, req, answer)
+	switch {
+	case resp == nil:
+		// The request may have reached Krystal or not.
+	case resp.StatusCode/100 != 2:
+		err = newAPIError(resp)
+	case err != nil:
+		err = errAnswer // The cause could quote the answer.
+	}
+	switch {
+	case err == nil:
+		at, _ := http.ParseTime(resp.Header.Get("Date"))
+		return at, nil
+	case ctx.Err() != nil:
+		// The error does not always show that this is the reason.
+		return time.Time{}, fmt.Errorf("krystal: %s: %w: %w", operation, ctx.Err(), err)
+	}
+	return time.Time{}, fmt.Errorf("krystal: %s: %w", operation, err)
 }
 
 // wait returns an error if the context ends first.
@@ -377,7 +392,7 @@ func (d *Driver) machine(ctx context.Context, id string) (machine, error) {
 		Annotations    []annotation   `json:"annotations"`
 	}
 	began := time.Now()
-	at, err := d.callUntil(ctx, ctx, operation,
+	at, err := d.callAt(ctx, operation,
 		get(pathMachine, url.Values{"virtual_machine[id]": {id}}), &answer)
 	if err != nil {
 		return machine{}, err

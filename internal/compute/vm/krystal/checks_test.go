@@ -2,6 +2,7 @@ package krystal
 
 import (
 	"context"
+	"net/http"
 	"slices"
 	"strings"
 	"testing"
@@ -58,7 +59,7 @@ func TestPrepare(t *testing.T) {
 		},
 		"no security group": {
 			cloud:  func(c *cloud) { c.securityGroups = nil },
-			errors: []string{`setting=group value=vmg_test problem="no security group`},
+			errors: []string{`setting=group value=vmg_test problem="no security group is associated with the virtual machine group"`},
 		},
 		"package and disk template": {
 			cfg: func(c *Config) {
@@ -142,16 +143,61 @@ func TestPrepareTriesAgain(t *testing.T) {
 	})
 }
 
-func TestPrepareCanceled(t *testing.T) {
+// A check that gets no answer ends after a minute, so that the others run too.
+func TestPrepareTooManyRequests(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		c, d := newAutomatic(t)
-		c.intercept["security groups"] = hang
-		ctx, cancel := context.WithTimeout(t.Context(), time.Second)
-		defer cancel()
+		c, d := newCloud(t)
+		c.intercept["data center"] = first(9, 429, "")
 		start := time.Now()
-		d.Prepare(ctx)
-		if got := time.Since(start); got != time.Second || c.log.String() != "" {
-			t.Errorf("Prepare ended after %v, want at once and nothing in the log:\n%s", got, &c.log)
+		d.Prepare(t.Context())
+		want := []int{0, 5, 15, 35, 70, 75, 85, 105, 150, 155}
+		if got := c.times("data center", start); !slices.Equal(got, want) {
+			t.Errorf("requests for the data center after %v seconds, want %v", got, want)
 		}
+		for _, op := range []string{"networks", "group", "packages", "disk templates"} {
+			if got := c.times(op, start); !slices.Equal(got, []int{60}) {
+				t.Errorf("%s: requests after %v seconds, want one after 60", op, got)
+			}
+		}
+		c.wantLogged("level=", 1)
+		c.wantLogged("level=WARN", 1)
+		c.wantLogged("get data center: unexpected answer with status 429", 1)
 	})
+}
+
+// An answer that does not come from Krystal proves nothing, even if it says 200.
+func TestPrepareUnclearAnswer(t *testing.T) {
+	for _, op := range []string{"data center", "group"} {
+		t.Run(op, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				c, d := newCloud(t)
+				c.intercept[op] = first(1, 200, "<html>")
+				d.Prepare(t.Context())
+				if got := c.count(op); got != 2 {
+					t.Errorf("%d requests, want 2", got)
+				}
+				c.wantLogged("level=WARN", 1)
+			})
+		})
+	}
+}
+
+func TestPrepareCanceled(t *testing.T) {
+	for name, answer := range map[string]func(int, exchange, *http.Request) (*http.Response, error){
+		"in a request": hang, "in the delay after a 429": always(429, ""),
+	} {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				c, d := newAutomatic(t)
+				c.intercept["security groups"] = answer
+				ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+				defer cancel()
+				start := time.Now()
+				d.Prepare(ctx)
+				if got := time.Since(start); got != time.Second || c.log.String() != "" {
+					t.Errorf("Prepare ended after %v, want at once and nothing in the log:\n%s", got, &c.log)
+				}
+			})
+		})
+	}
 }

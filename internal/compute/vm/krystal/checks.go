@@ -18,6 +18,10 @@ const (
 	maxCheckDelay   = 5 * time.Minute
 )
 
+// checkTimeout limits each run of a check, so that one that gets no answer does not hold
+// up the others. It is enough for prepare, which may have to wait for another attempt.
+const checkTimeout = 2 * prepareTimeout
+
 // settingError says that a setting is certainly wrong.
 type settingError struct {
 	setting string // its name in the config file
@@ -61,7 +65,10 @@ func (d *Driver) Prepare(ctx context.Context) {
 	for delay := firstCheckDelay; ; delay = min(2*delay, maxCheckDelay) {
 		var again []*check
 		for _, c := range checks {
-			for _, err := range c.run(ctx) {
+			limited, cancel := context.WithTimeout(ctx, checkTimeout)
+			errs := c.run(limited)
+			cancel()
+			for _, err := range errs {
 				if ctx.Err() != nil {
 					return
 				}
@@ -128,7 +135,7 @@ func (d *Driver) report(c *check, err error, logged map[string]bool) bool {
 func isPermanent(err error) bool {
 	e, ok := errors.AsType[*apiError](err)
 	return ok && e.code != "" && e.status/100 == 4 &&
-		e.status != http.StatusRequestTimeout && e.status != http.StatusTooManyRequests
+		e.status != http.StatusRequestTimeout && !isTooMany(err)
 }
 
 func (d *Driver) reportGroups(ctx context.Context) error {
@@ -141,8 +148,9 @@ func (d *Driver) reportGroups(ctx context.Context) error {
 }
 
 func (d *Driver) checkDataCenter(ctx context.Context) error {
+	var answer map[string]any // Something in between can answer with a page.
 	err := d.call(ctx, "get data center", get("data_centers/data_center",
-		url.Values{"data_center[permalink]": {d.cfg.DataCenter}}), nil)
+		url.Values{"data_center[permalink]": {d.cfg.DataCenter}}), &answer)
 	if isAnswer(err, http.StatusNotFound, "data_center_not_found") {
 		return &settingError{"data_center", d.cfg.DataCenter, "there is no data center with this permalink"}
 	}

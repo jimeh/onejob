@@ -20,8 +20,8 @@ const (
 	// prepareTimeout limits one attempt to prepare the groups, with the delays after
 	// too many requests.
 	prepareTimeout = 30 * time.Second
-	// preparedFor is how long a success counts, so that machines that are created
-	// together do not each need the requests.
+	// preparedFor is how long a success without a change counts, so that machines that
+	// are created together do not each need the requests.
 	preparedFor = 10 * time.Second
 	// settleTime is how long a change of a security group may need to be in force. It
 	// took up to 23 seconds.
@@ -40,6 +40,9 @@ type prepared struct {
 	group string // the ID of the virtual machine group
 	err   error
 	ended time.Time
+	// changed means that the attempt changed the security group. Nobody has looked yet
+	// whether that had an effect.
+	changed bool
 }
 
 type securityGroup struct {
@@ -69,7 +72,7 @@ func (d *Driver) groupName() string {
 // security group protects it. Only one attempt runs at a time. A caller that had to
 // wait gets the result of an attempt that ended meanwhile, also if it failed.
 //
-// A new machine must also wait for settle.
+// That is not enough to request a machine, see readyGroup.
 func (d *Driver) prepare(ctx context.Context) (string, error) {
 	began := time.Now()
 	select {
@@ -79,13 +82,13 @@ func (d *Driver) prepare(ctx context.Context) (string, error) {
 		return "", fmt.Errorf("krystal: waiting for the groups: %w", ctx.Err())
 	}
 	if last := d.prepared; last.ended.After(began) ||
-		last.err == nil && time.Since(last.ended) < preparedFor {
+		last.err == nil && !last.changed && time.Since(last.ended) < preparedFor {
 		return last.group, last.err
 	}
 
 	ctx, cancel := context.WithTimeout(ctx, prepareTimeout)
 	defer cancel()
-	p := prepared{group: d.cfg.Group}
+	p, before := prepared{group: d.cfg.Group}, d.lastChange()
 	if p.group != "" {
 		p.err = d.checkAssociation(ctx)
 	} else {
@@ -96,32 +99,42 @@ func (d *Driver) prepare(ctx context.Context) (string, error) {
 				"virtual_machine_groups and security_groups", p.err)
 		}
 	}
-	p.ended = time.Now()
+	p.ended, p.changed = time.Now(), !d.lastChange().Equal(before)
 	d.prepared = p
 	return p.group, p.err
 }
 
-// settle waits until the last change of the security group is in force.
-func (d *Driver) settle(ctx context.Context) error {
+// readyGroup returns the ID of the virtual machine group once a machine may be requested
+// in it. It waits until the last change of the security group is in force. After that, it
+// looks at the groups again, because the change may not have been made, or another call
+// may have found something else meanwhile.
+func (d *Driver) readyGroup(ctx context.Context) (string, error) {
 	for {
-		d.mu.Lock()
-		left := settleTime - time.Since(d.changed)
-		d.mu.Unlock()
+		group, err := d.prepare(ctx)
+		if err != nil {
+			return "", err
+		}
+		left := settleTime - time.Since(d.lastChange())
 		if left <= 0 {
-			return nil
+			return group, nil
 		}
 		if err := wait(ctx, left); err != nil {
-			return fmt.Errorf("krystal: waiting for the security group to be in force: %w", err)
+			return "", fmt.Errorf("krystal: waiting for the security group to be in force: %w", err)
 		}
 	}
 }
 
-// noteChange notes that a change of the security group is about to be sent. It counts
-// even if the answer is lost.
+// noteChange notes that a change of the security group may be made right now.
 func (d *Driver) noteChange() {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	d.changed = time.Now()
+}
+
+func (d *Driver) lastChange() time.Time {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.changed
 }
 
 // checkAssociation returns an error if the virtual machine group in the config has no
@@ -139,6 +152,11 @@ func (d *Driver) checkAssociation(ctx context.Context) error {
 	}
 
 	err = d.checkMachineGroup(ctx)
+	if err == nil {
+		return &settingError{
+			"group", d.cfg.Group, "no security group is associated with the virtual machine group",
+		}
+	}
 	if _, wrong := errors.AsType[*settingError](err); wrong {
 		return err
 	}
@@ -146,7 +164,7 @@ func (d *Driver) checkAssociation(ctx context.Context) error {
 		"group", d.cfg.Group,
 		"no security group is associated with the virtual machine group, or its ID is wrong",
 	}
-	if err != nil && !isMissingScope(err) {
+	if !isMissingScope(err) {
 		return fmt.Errorf("%s: %w", unclear, err)
 	}
 	return unclear
@@ -155,8 +173,9 @@ func (d *Driver) checkAssociation(ctx context.Context) error {
 // checkMachineGroup returns a settingError if the virtual machine group in the config
 // does not exist.
 func (d *Driver) checkMachineGroup(ctx context.Context) error {
+	var answer map[string]any // Something in between can answer with a page.
 	err := d.call(ctx, "get virtual machine group", get(pathMachineGroup,
-		url.Values{"virtual_machine_group[id]": {d.cfg.Group}}), nil)
+		url.Values{"virtual_machine_group[id]": {d.cfg.Group}}), &answer)
 	if isAnswer(err, http.StatusNotFound, "virtual_machine_group_not_found") {
 		return &settingError{"group", d.cfg.Group, "there is no virtual machine group with this ID"}
 	}
