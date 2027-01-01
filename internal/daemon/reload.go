@@ -52,7 +52,7 @@ func (d *Daemon) reload(
 		d.refuse(err)
 		return added
 	}
-	if reflect.DeepEqual(cfg, d.parts.config) {
+	if reflect.DeepEqual(next.config, d.parts.config) {
 		d.log.Info("the config was read again, and nothing changed")
 	} else if !d.apply(ctx, next, added) {
 		d.release(key)

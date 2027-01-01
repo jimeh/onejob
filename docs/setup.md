@@ -414,8 +414,9 @@ bin/onejob check --config ~/.config/onejob/onejob.yaml && pkill -HUP -x onejob
 With systemd, as described below, use `sudo systemctl reload onejob` in place of
 `pkill`. The log then says `the new config is in use` with the settings that
 changed. If it says `the new config is not used, and the old one stays in use`,
-it also has the reason. Correct that soon, because onejob does not start with
-such a config.
+it also has the reason. Correct that before onejob starts again. With most
+mistakes, it does not start. But with another SSH key, or another organization
+or group for a compute config, it starts and does not find its machines.
 
 Jobs go on, and there is no need to wait for them.
 [Configuration](configuration.md#applying-a-change) says what needs more care. A

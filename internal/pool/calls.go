@@ -253,6 +253,9 @@ func (p *Pool) newRunner(ctx context.Context, m *machine, q *queue) {
 		if m.outdated() {
 			reason = configChanged
 		}
+		if m.set.max > 0 && m.set.unseen() {
+			reason = "its runner set may already have the maximum number of machines"
+		}
 		if p.taken(at(m.service)) > m.service.max || m.set.max > 0 && p.taken(of(m.set)) > m.set.max {
 			reason = "other machines already have the maximum number of jobs"
 		}

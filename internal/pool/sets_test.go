@@ -1631,7 +1631,8 @@ func partOf(full Config, cfg *Config, rng *rand.Rand) {
 			s.Min = 0
 			s.Targets = slices.DeleteFunc(slices.Clone(s.Targets), func(t Target) bool {
 				_, exists := cfg.Compute[t.Compute]
-				// A restart without a target can exceed the maximum of a set, see the design.
+				// A set that loses a target on a service that was never listed can exceed
+				// its maximum, by a restart or by a change, see the design.
 				return !exists || s.Max == 0 && chance(20)
 			})
 			if len(s.Targets) > 0 && chance(80) {

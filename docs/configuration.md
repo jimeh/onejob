@@ -26,8 +26,9 @@ changes nothing. The log says which settings changed, or what is wrong.
   same name. Give the compute config another name to change them. A restart
   would accept the change, but onejob may not find the machines from before.
 - If you change the `image` of a runner set, `allowed_sources`, `port` or what
-  new machines of a variant are like, machines without a job are replaced. Those
-  with a job stay as they are until it ends.
+  new machines of a variant are like, machines that no queue got yet are
+  replaced. Those with a job, or with a runner that waits for one, stay as they
+  are.
 - A lower `max_lifetime` also applies to machines that exist, so it can end jobs
   that run.
 - A compute config that you remove is emptied while onejob runs, but not after a
@@ -198,7 +199,8 @@ the same `group`.
 To remove one, first remove it from all runner sets, and wait until the log says
 that it can be removed. If you remove it at once, onejob deletes its machines as
 long as it runs. But after a restart or a crash, nothing deletes them, and they
-stay and cost money. See
+stay and cost money. The token must also stay valid until the log says that the
+compute config has no machine left. See
 [Removing a compute config](design.md#removing-a-compute-config). The last one
 can be emptied with `jobs: {}`, which is `jobs = {}` in TOML. Leaving `jobs` out
 is an error.
@@ -274,6 +276,11 @@ machines are gone. If you have to stop onejob for the change, let all jobs end
 first, and wait a few minutes until onejob has deleted their machines. Idle
 machines that `min` asks for do not matter.
 
+If you change between `repositories` and `discover`, rename a jobs provider or
+move a repository to another one, GitHub counts the jobs that run for the new
+names too. onejob then creates one machine too many for each of them, until they
+end.
+
 The scale sets from before stay at GitHub, because onejob never deletes them.
 GitHub does not document which one gets a job if a repository and its
 organization both have a scale set with the same name. A job that goes to the
@@ -303,5 +310,11 @@ room and works, and goes on to the next one otherwise. See
 
 Without a `max`, only the compute configs limit the runner set. A `max` of 0 is
 an error. `min` cannot be higher than the machines that the limits allow.
+
+A runner set with a `max` gets no machine until onejob has listed the machines
+of each of its compute configs once, because some of them may belong to the set.
+This also applies if you add a target while onejob runs. If the token of that
+compute config is wrong, the whole runner set waits. Correct the token, or
+remove the target again.
 
 [Setup of a machine](design.md#setup-of-a-machine) says what an image needs.

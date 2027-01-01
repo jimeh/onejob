@@ -136,3 +136,74 @@ func TestSucceedDuringCreate(t *testing.T) {
 		})
 	}
 }
+
+// The last driver has the settings of the first one again, so a change by the one between
+// them would replace the right rule.
+func TestSucceedDuringPrepare(t *testing.T) {
+	for name, tt := range map[string]struct {
+		settled bool // the first driver has made the groups
+		// operation is the one during which the last driver takes over.
+		operation string
+		tooMany   bool // Krystal refuses it, and the last driver takes over in the delay
+		// sent is how many changes the replaced driver sends, and total how many there are
+		// once the last one has created a machine.
+		sent, total int
+	}{
+		"before it makes the virtual machine group": {false, "groups", false, 0, 3},
+		"before it makes the security group":        {false, "security groups", false, 1, 3},
+		"before it makes the rule":                  {false, "rules", false, 2, 3},
+		"before it changes the rule":                {true, "rules", false, 0, 0},
+		"before it repeats a change":                {true, "update rule", true, 1, 1},
+	} {
+		for what, run := range map[string]func(t *testing.T, d *Driver){
+			"create": func(t *testing.T, d *Driver) {
+				if _, err := d.Create(limit(t, createTimeout), createRequest()); !errors.Is(err, compute.ErrNotCreated) ||
+					!errors.Is(err, errSuperseded) {
+					t.Errorf("error = %v, want that the config was replaced and there is no machine", err)
+				}
+			},
+			"check": func(t *testing.T, d *Driver) { d.Prepare(t.Context()) },
+		} {
+			t.Run(name+", "+what, func(t *testing.T) {
+				synctest.Test(t, func(t *testing.T) {
+					c, first := newAutomatic(t)
+					if tt.settled {
+						if _, err := first.prepare(t.Context()); err != nil {
+							t.Fatal(err)
+						}
+						pass(time.Minute)
+					}
+					replaced, succeed := c.successor(first)
+					succeed()
+					delete(c.intercept, "update rule") // The cloud expects the rule of the last driver.
+					last := c.driverWith(automatic())
+					took := false
+					c.intercept[tt.operation] = func(_ int, next exchange, _ *http.Request) (*http.Response, error) {
+						switch {
+						case took:
+							return next()
+						case tt.tooMany:
+							took = true
+							time.AfterFunc(firstDelay/2, func() { last.Succeed(replaced) })
+							return text(429, ""), nil
+						}
+						took = true
+						last.Succeed(replaced)
+						return next()
+					}
+					before := c.writes()
+					run(t, replaced)
+					if got := c.writes() - before; !took || got != tt.sent {
+						t.Errorf("the replaced driver sent %d changes, want %d", got, tt.sent)
+					}
+					c.wantLogged("WARN", 0)
+					c.wantLogged("ERROR", 0)
+					create(t, last)
+					if got := c.writes() - before; got != tt.total {
+						t.Errorf("there were %d changes, want %d", got, tt.total)
+					}
+				})
+			})
+		}
+	}
+}

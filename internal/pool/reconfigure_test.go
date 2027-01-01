@@ -143,6 +143,22 @@ func TestRemoveComputeConfig(t *testing.T) {
 		w.want("it is deleted")
 	})
 
+	bubble(t, "its lists fail", func(t *testing.T) {
+		w := newWorld(t, pair())
+		w.add("busy", onService("two", withRunner("other:b", true)))
+		w.setBefore("List", only(atService("two"), fail))
+		p := w.start()
+		pass(time.Minute)
+		w.mustReconfigure(p, without)
+		pass(time.Hour)
+		p.wantLogged(t, "nobody knows what is there", 0, gone)
+		if got := w.servicesOf("List"); !slices.Contains(got[len(got)-2:], "two") {
+			t.Errorf("the last lists = %q, want the removed config too", got[len(got)-2:])
+		}
+		p.stop()
+		p.wantLogged(t, "at the end", 1, "level=WARN", "may still have machines", "compute=two")
+	})
+
 	bubble(t, "and back", func(t *testing.T) {
 		w := newWorld(t, pair())
 		w.add("busy", onService("two", withRunner("other:b", true)))
@@ -212,6 +228,70 @@ func TestAddComputeConfig(t *testing.T) {
 		w.wantCreated("the job has a machine")
 		w.wantCalls("its runner has a job", "RemoveRunner", 1)
 	})
+}
+
+// The compute config that the runner set does not use anymore may have a machine for its
+// job, or as many as the set can have.
+func TestTargetGoneBeforeFirstList(t *testing.T) {
+	only1 := func(limit int) func(*Config) {
+		return setRunnerSet("set", RunnerSet{Max: limit, Targets: on("one")})
+	}
+	for name, changes := range map[string]func(limit int) []func(*Config){
+		"target": func(limit int) []func(*Config) { return []func(*Config){only1(limit)} },
+		"compute config": func(limit int) []func(*Config) {
+			return []func(*Config){func(cfg *Config) {
+				delete(cfg.Compute, "two")
+				only1(limit)(cfg)
+			}}
+		},
+		"runner set, and back": func(limit int) []func(*Config) {
+			return []func(*Config){
+				func(cfg *Config) { delete(cfg.Jobs["ci"].RunnerSets, "set") }, only1(limit),
+			}
+		},
+	} {
+		for what, limit := range map[string]int{"a maximum": 1, "no maximum": 0} {
+			bubble(t, name+", "+what+", the list is slow", func(t *testing.T) {
+				w := newWorld(t, fallback(1, 1, limit))
+				w.add("busy", onService("two", withRunner("a", true)))
+				h, release := hold()
+				w.setAfter("List", only(atService("two"), h))
+				p := w.start("a", 1)
+				if limit > 0 {
+					p.SetDemand("b", 1)
+				}
+				pass(time.Second)
+				for _, change := range changes(limit) {
+					w.mustReconfigure(p, change)
+				}
+				pass(45 * time.Second)
+				w.wantCreated("before the list has ended")
+				release()
+				pass(5 * time.Minute)
+				w.want("the job goes on", "a")
+				w.wantCreated("the machine was found")
+			})
+
+			// The service may never work again, so the set must not wait for that.
+			for when, list := range map[string]hook{"before": fail, "after": hang} {
+				bubble(t, name+", "+what+", the list fails "+when+" the change", func(t *testing.T) {
+					w := newWorld(t, fallback(1, 1, limit))
+					w.setBefore("List", only(atService("two"), list))
+					p := w.start("a", 1)
+					pass(40 * time.Second)
+					if limit > 0 {
+						w.wantCreated("before the change")
+					}
+					for _, change := range changes(limit) {
+						w.mustReconfigure(p, change)
+					}
+					pass(time.Minute)
+					w.want("the job has a machine", "a")
+					w.wantCreated("the job has a machine", "one")
+				})
+			}
+		}
+	}
 }
 
 func TestRemoveRunnerSet(t *testing.T) {
@@ -430,6 +510,37 @@ func TestChangeDuringNewRunner(t *testing.T) {
 			pass(time.Minute)
 			w.want("the job gets another one", "a")
 			w.wantCalls("the job gets another one", "Create", 2)
+		})
+	}
+}
+
+// A runner set gets a maximum while one of its services was never listed, so that it may
+// have reached it already.
+func TestMaximumDuringNewRunner(t *testing.T) {
+	for name, tt := range map[string]struct {
+		limit, starts int
+		want          []string // once the service can be listed
+	}{
+		"a maximum":  {1, 0, []string{"a"}},
+		"no maximum": {0, 1, []string{"a", "b"}},
+	} {
+		bubble(t, name, func(t *testing.T) {
+			w := newWorld(t, fallback(1, 1, 0))
+			w.add("busy", onService("two", withRunner("a", true)))
+			w.setBefore("List", only(atService("two"), fail))
+			h, release := hold()
+			w.setBefore("NewRunner", h)
+			p := w.start("b", 1)
+			pass(45 * time.Second)
+			w.wantCalls("before the change", "NewRunner", 1)
+			w.mustReconfigure(p, setRunnerSet("set", RunnerSet{Max: tt.limit, Targets: on("one", "two")}))
+			release()
+			pass(0)
+			w.wantCalls("after the change", "Start", tt.starts)
+			w.wantCalls("a machine without a runner is deleted", "Delete", 1-tt.starts)
+			w.setBefore("List", nil)
+			pass(time.Minute)
+			w.want("after the first list", tt.want...)
 		})
 	}
 }

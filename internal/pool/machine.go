@@ -137,9 +137,12 @@ func of(s *set) filter { return func(m *machine) bool { return m.set == s } }
 // failed long enough ago for another attempt, and one that is outdated.
 func (p *Pool) reliable(s *set, now time.Time) filter {
 	return func(m *machine) bool {
+		if m.set != s {
+			return false
+		}
 		doubtful := m.phase == booting && p.down(m.service, now) ||
 			m.phase == lost && now.Sub(m.since) >= p.cfg.CreateGrace || m.outdated()
-		return m.set == s && !doubtful
+		return !doubtful
 	}
 }
 

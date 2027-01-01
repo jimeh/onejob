@@ -379,7 +379,8 @@ func (p *Provider) RemoveRunner(ctx context.Context, id jobs.Queue, name string)
 	if err != nil {
 		return false, err
 	}
-	if !p.mayAsk(q) {
+	admitted, keyChanged := p.mayAsk(q)
+	if !admitted {
 		return false, errors.New("github: cannot look up the runner: GitHub refused or limited earlier requests")
 	}
 	removed, err := q.remove(ctx, name)
@@ -387,6 +388,11 @@ func (p *Provider) RemoveRunner(ctx context.Context, id jobs.Queue, name string)
 	failed, ok := errors.AsType[*callError](err)
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	select {
+	case <-keyChanged:
+		return removed, err // The answer says nothing about the new key.
+	default:
+	}
 	if !ok {
 		q.retryAt = time.Time{}
 	} else if pause := failed.pause(); pause > 0 {
@@ -402,17 +408,19 @@ func (p *Provider) RemoveRunner(ctx context.Context, id jobs.Queue, name string)
 // refused one or limited the rate, only a single call at a time finds out whether it
 // still does. The pool asks every 10 seconds about each machine, and all queues share
 // the requests.
-func (p *Provider) mayAsk(q *queue) bool {
+//
+// If it can, the channel is closed once the App has another key than now.
+func (p *Provider) mayAsk(q *queue) (admitted bool, keyChanged <-chan struct{}) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	now := time.Now()
 	if now.Before(q.retryAt) {
-		return false
+		return false, nil
 	}
 	if !q.retryAt.IsZero() {
 		q.retryAt = now.Add(refusedDelay)
 	}
-	return true
+	return true, q.app.keyChanged()
 }
 
 func (q *queue) remove(ctx context.Context, name string) (bool, error) {

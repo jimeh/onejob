@@ -173,7 +173,10 @@ know when someone is done with changing them.
 **Runner sets and limits.** They apply at once. If a `max` is lower, machines
 that are not needed are deleted and jobs are left to finish. A lower
 `max_lifetime` applies to existing machines, and is the only change that can
-interrupt a job.
+interrupt a job. A runner set with a `max` that gets another compute config
+[waits](#restart) until that one was listed successfully. If its token is wrong,
+the whole set gets no machine until someone corrects the token or removes the
+target.
 
 **Machines that no queue got yet.** Each is replaced if a new machine of its
 runner set and variant would be different now: with another setup script, which
@@ -190,11 +193,11 @@ changed.
 
 **Compute configs.** If settings for Krystal, `allowed_sources` or `port`
 changed, a new provider [takes over](#taking-over-from-another-driver) the
-machines. Otherwise the one that runs stays. The place of the machines cannot
-change under the same name, because onejob would forget the machines in the old
-place or exceed `max`. At Krystal that is the organization and the `group`. Give
-the config another name instead: onejob then empties the old one while it uses
-the new one.
+machines. Otherwise the one that runs stays. The order of `allowed_sources` has
+no effect. The place of the machines cannot change under the same name, because
+onejob would forget the machines in the old place or exceed `max`. At Krystal
+that is the organization and the `group`. Give the config another name instead:
+onejob then empties the old one while it uses the new one.
 
 **What is removed** is not forgotten, as described under
 [Restart](#what-is-not-configured-anymore). A new name whose tag is the same as
@@ -452,7 +455,9 @@ How a provider can answer depends on the CI system:
   Preventing this needs a database or a pause at every start. And if a restart
   takes a target away from a runner set with a `max`, a machine of the set that
   still runs there may be found late, and the set has one too many until it is
-  gone.
+  gone. The same happens if a change of the config takes a target away whose
+  compute config could not be listed since onejob started. Waiting for it would
+  stop the set for as long as that compute config does not work.
 - **Never start more than `max` jobs,** in a compute config or a runner set.
   This follows from the limits on machines, because the pool only uses machines
   that it created below them. It also gives no machine to a queue while `max`
@@ -563,6 +568,14 @@ after 1 minute. An unreachable service therefore delays a runner set without a
 machine with a job of the set is found later, the queue has one too many for a
 while, and the pool retires it. A runner set with a `max` waits until all of its
 services have answered.
+
+The same applies after a [change of the config](#reading-the-config-again) for
+the compute configs that the runner set has then. If it loses one whose first
+list has not ended, it also waits for the end of that list, successful or not.
+This is the same if the compute config was removed, or if the runner set was
+removed and is back. If a set gets a `max` and has to wait while a runner is
+prepared for one of its machines, the runner is not started and the machine is
+deleted.
 
 ### What is not configured anymore
 
@@ -1015,7 +1028,9 @@ These are accepted:
   gone. The same happens if a group or an organization gets another name.
 - Between `Repositories` and `Discover`, a repository keeps its scale sets, but
   its queues get other names. The demand of the new ones includes the jobs that
-  run, so the pool creates one machine too many for each of them.
+  run, so the pool creates one machine too many for each of them. The same
+  happens if a jobs provider gets another name, or if a repository moves from
+  one jobs provider to another.
 - The scale sets from before stay too. GitHub does not document which one gets a
   job if a repository and its organization both have one with the same name. A
   job that goes to the old one waits for a runner that does not come. Delete the
@@ -1182,7 +1197,8 @@ GitHub [refuses](#sessions) a request, the provider returns an error without a
 request for the next minute, for all runners of the queue. If GitHub limits the
 rate of requests, it does so for as long as GitHub asks, but at most 1 hour.
 Then a single call at a time tries again, once a minute, until GitHub answers. A
-new private key in the config ends the wait early. GitHub answers with the
+new private key in the config ends the wait early, and a late answer to a
+request with the old key does not start another one. GitHub answers with the
 status 422 if the provider requests a token for a repository that is gone. This
 is an assumption.
 
@@ -1430,10 +1446,11 @@ If [new settings](#reading-the-config-again) for a compute config come while
 onejob runs, a new driver takes over from the one that runs. Both share what
 they know about machines, builds and the last change of the security group, and
 only one of them at a time works on the groups. From then on, the old driver
-neither begins to change the groups nor requests a machine. Otherwise it could
-set the rule back, or create a machine with the old settings. Such a creation
-fails, with the certainty that there is no machine. Everything else of the old
-driver goes on, such as a deletion or the wait for a machine that was requested.
+sends no request that changes the groups or asks for a machine, not even in the
+middle of an attempt or to repeat one after a rate limit. Otherwise it could set
+the rule back, or create a machine with the old settings. Such a creation fails,
+with the certainty that there is no machine. Everything else of the old driver
+goes on, such as a deletion or the wait for a machine that was requested.
 
 If the old driver is just sending a request for a machine, the new one waits for
 its end before it changes the groups, which takes at most 30 seconds. So no

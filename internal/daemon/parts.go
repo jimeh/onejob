@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log/slog"
 	"maps"
+	"net/netip"
 	"slices"
 
 	"github.com/jimeh/onejob/internal/access/ssh"
@@ -48,6 +49,9 @@ func newParts() *parts {
 // build makes the parts of a config, which checks it without any request. The error has
 // all problems.
 func build(cfg config.Config, log *slog.Logger) (*parts, error) {
+	// Their order has no effect, so it must not look like a change.
+	cfg.SSH.AllowedSources = slices.SortedFunc(slices.Values(cfg.SSH.AllowedSources), netip.Prefix.Compare)
+	cfg.SSH.AllowedSources = slices.Compact(cfg.SSH.AllowedSources)
 	p := newParts()
 	p.config, p.pool = cfg, cfg.Pool
 	var problems []error

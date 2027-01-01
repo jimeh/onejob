@@ -98,6 +98,13 @@ func (p *Pool) apply(cfg Config, services []*service, sets []*set) {
 	}
 	p.services = services
 
+	for _, s := range p.sets {
+		for _, service := range s.services {
+			if !service.answered() && !slices.Contains(s.former, service) {
+				s.former = append(s.former, service)
+			}
+		}
+	}
 	for i, n := range sets {
 		n.setupScript = n.jobs.SetupScript(n.name)
 		for _, t := range n.targets {

@@ -72,6 +72,9 @@ type set struct {
 	min, max  int
 	targets   []*target
 	services  []*service // those of the targets, without repetition
+	// former has services that the set had targets on before, whose first List had not
+	// ended when the config changed. They may still show machines of the set.
+	former []*service
 	// setupScript is for new machines.
 	setupScript string
 	// removed is set if the set is not in the config anymore. It then has no targets, no
@@ -80,6 +83,9 @@ type set struct {
 	// failedAt is when a machine of any target last failed to work.
 	failedAt time.Time
 }
+
+// answered reports whether the first List has ended, successfully or not.
+func (s *service) answered() bool { return s.listed || !s.failingSince.IsZero() }
 
 // target is what the pool knows about a target of one runner set. Another set
 // with the same target has its own, because the setup script can be what fails.

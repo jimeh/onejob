@@ -56,17 +56,21 @@ func (p *Pool) down(s *service, now time.Time) bool {
 	return !s.failingSince.IsZero() && now.Sub(s.failingSince) >= p.cfg.RetireAfter
 }
 
-// held reports whether a runner set must wait after a restart, because one of its
-// queues may already have a machine for its job, or because the set may already
-// have as many machines as it can.
+// unseen reports whether a runner set may have machines that no List has shown yet. A
+// service that cannot be listed only counts if the set has a maximum and still uses it.
+// Otherwise one that is gone for good would stop the set forever.
+func (s *set) unseen() bool {
+	return slices.ContainsFunc(s.services, func(service *service) bool {
+		return !service.answered() || !service.listed && s.max > 0
+	}) || slices.ContainsFunc(s.former, func(service *service) bool { return !service.answered() })
+}
+
+// held reports whether a runner set must wait after a restart or a change of the config,
+// because one of its queues may already have a machine for its job, or because the set may
+// already have as many machines as it can.
 func (p *Pool) held(s *set) bool {
-	for _, service := range s.services {
-		switch {
-		case !service.listed && service.failingSince.IsZero():
-			return true // The first List has not ended.
-		case !service.listed && s.max > 0:
-			return true
-		}
+	if s.unseen() {
+		return true
 	}
 	// The first check of a machine that List found settles whether it runs the job
 	// that a queue seems to wait for, or sets retryAt if it could not tell.

@@ -6,6 +6,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -312,6 +313,62 @@ func TestUpdateKeyAfterRefusal(t *testing.T) {
 			t.Errorf("sessions opened after %q, want %q", want, got)
 		}
 	})
+}
+
+// The answer to a request with the old key says nothing about the new one.
+func TestUpdateKeyDuringRemoveRunner(t *testing.T) {
+	refused := func() *http.Response { return response(http.StatusForbidden, "") }
+	limited := func() *http.Response { return response(http.StatusForbidden, "", "Retry-After", "600") }
+	for name, tt := range map[string]struct {
+		old func() *http.Response // the answer to the old key, or nil if that works
+		// new is the answer to the new key before the other one comes, or nil if nobody asks.
+		new func() *http.Response
+	}{
+		"the old one is refused":      {old: refused},
+		"the old one is limited":      {old: limited},
+		"only the new one is limited": {new: limited},
+	} {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				f := newFake(t)
+				f.addScaleSet("small")
+				f.answer = func(request string, r *http.Request) (*http.Response, error) {
+					switch {
+					case request != "get runner":
+					case strings.Contains(r.URL.RawQuery, "old"):
+						time.Sleep(10 * time.Second)
+						if tt.old != nil {
+							return tt.old(), nil
+						}
+					case tt.new != nil:
+						return tt.new(), nil
+					}
+					return nil, nil
+				}
+				p := f.provider(f.config())
+				var old sync.WaitGroup
+				old.Go(func() {
+					removed, err := p.RemoveRunner(t.Context(), testQueue, "old")
+					if want := tt.old == nil; removed != want || (err == nil) != want {
+						t.Errorf("with the old key: RemoveRunner = %t, %v, want %t", removed, err, want)
+					}
+				})
+				cfg := f.config()
+				cfg.PrivateKey = newKey()
+				f.update(p, cfg)
+				if tt.new != nil {
+					f.wantRemove(p, testQueue.Name, "new", false, "rate limit")
+				}
+				old.Wait()
+				if tt.new == nil {
+					f.wantRemove(p, testQueue.Name, "new", true, "")
+					return
+				}
+				time.Sleep(5 * time.Minute)
+				f.silent(func() { f.wantRemove(p, testQueue.Name, "new", false, "GitHub refused or limited") })
+			})
+		})
+	}
 }
 
 // A new delay starts at one second, so that another problem is noticed soon.

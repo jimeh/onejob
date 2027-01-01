@@ -540,3 +540,29 @@ func TestReloadKeeps(t *testing.T) {
 		}
 	})
 }
+
+func TestReloadOrderOfSources(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		p := startProcess(t)
+		defer p.end()
+		one, two := netip.MustParsePrefix("203.0.113.10/32"), netip.MustParsePrefix("198.51.100.7/32")
+		p.clone().SSH.AllowedSources = []netip.Prefix{one, two}
+		p.reload()
+		before := p.daemon.parts
+
+		p.clone().SSH.AllowedSources = []netip.Prefix{two, one, two}
+		p.config.Pool.MaxIdle = time.Hour
+		p.reload()
+		now := p.daemon.parts
+		if now == before {
+			t.Fatal("the config is not in use")
+		}
+		if now.compute["london"].driver != before.compute["london"].driver || now.access != before.access {
+			t.Error("the driver or the access provider was replaced")
+		}
+		// The pool replaces machines if this differs.
+		if got, want := now.pool.Compute["london"].Variants, before.pool.Compute["london"].Variants; !maps.Equal(got, want) {
+			t.Errorf("new machines are like %q now, want %q", got, want)
+		}
+	})
+}
