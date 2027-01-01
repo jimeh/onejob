@@ -309,10 +309,14 @@ lasts for 5 minutes:
   again when it is used again. Pausing it while its service is down therefore
   ends the alert.
 - A jobs provider gets no answer at all from its CI system. One queue that works
-  is enough, and a repository that GitHub refuses is no outage. The time begins
-  with the last answer. If a change of the config or of the repositories leaves
-  no queue connected, it begins with the first request for a new one, which can
-  have to wait during a slow start.
+  is enough, so a repository that GitHub refuses is no outage while another one
+  works. The time begins with the last answer, or with the first request of the
+  queue that is last in the slow start, if that is later. Until then, all that
+  have asked could be ones that GitHub refuses. An outage while repositories
+  still wait for their first request is therefore found later: up to about 7 and
+  a half minutes after a start with 60 queues, and 14 and a half with 200. Each
+  new queue begins the time again. Without any queue, only the list of
+  repositories counts.
 
 Once onejob stops, it asks no service anymore, and the silence after that is no
 outage, here and in the status. An outage from before the stop is still shown.
@@ -1917,9 +1921,9 @@ them:
 
 - `jobs.Reporter` says which queues are connected, since when and why others
   fail, and since when the CI system has not answered at all. Time in which the
-  provider has not asked yet does not count. For a provider that polls,
-  connected means that the last poll worked. Without it, the status has no
-  numbers of queues, and `/readyz` does not notice that the provider has no
+  provider has not asked for all queues yet does not count. For a provider that
+  polls, connected means that the last poll worked. Without it, the status has
+  no numbers of queues, and `/readyz` does not notice that the provider has no
   connection.
 - `compute.Reporter` has problems that no call of the pool shows, such as a
   wrong setting that a check found.

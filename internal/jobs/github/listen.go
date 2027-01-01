@@ -131,69 +131,36 @@ func (w *workers) update(ctx context.Context) {
 	reported := map[jobs.Queue]bool{}
 	for _, r := range stopped {
 		delete(w.running, r.id)
+		r.setTurn(time.Time{})
 		if wanted[r.id] == nil {
 			w.pool.SetDemand(r.id, 0)
 		} else {
 			reported[r.id] = r.reported
 		}
 	}
-	connected := w.connected() // without the new ones, which can already be by the end
-	var first time.Time        // when the first new one begins
 	for id, q := range wanted {
 		if w.running[id] == nil {
-			begin := w.start(ctx, &worker{
+			w.start(ctx, &worker{
 				queue: q, provider: w.provider, pool: w.pool, pace: w.pace,
 				answered: time.Now(), reported: reported[id],
 			})
-			if first.IsZero() {
-				first = begin
-			}
 		}
 	}
-	switch {
-	case len(w.running) == 0:
-		w.provider.expectAnswer(time.Time{})
-	case !connected && !first.IsZero():
-		w.provider.expectAnswer(first)
-	}
 }
 
-// connected reports whether a worker is connected. Such a worker shows when GitHub stops to
-// answer. Otherwise, those that are left may all be ones that GitHub refuses, and the others
-// can wait for their turn for many minutes. Then only a new one can show whether GitHub
-// works.
-func (w *workers) connected() bool {
-	w.provider.mu.Lock()
-	defer w.provider.mu.Unlock()
-	for _, r := range w.running {
-		if r.seen.connected {
-			return true
-		}
-	}
-	return false
-}
-
-// expectAnswer sets from when the silence of GitHub counts. See Provider.asking.
-func (p *Provider) expectAnswer(from time.Time) {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	p.asking = from
-}
-
-// start returns when the worker begins.
-func (w *workers) start(ctx context.Context, added *worker) time.Time {
+func (w *workers) start(ctx context.Context, added *worker) {
 	ctx, cancel := context.WithCancel(ctx)
 	done := make(chan struct{})
 	w.running[added.id] = &running{added, cancel, done}
 	added.observe(func(o *observation) { *o = observation{answered: o.answered} })
 	begin := w.pace.next()
+	added.setTurn(begin)
 	go func() {
 		defer close(done)
 		defer cancel()
 		added.wait(ctx, begin)
 		added.run(ctx)
 	}()
-	return begin
 }
 
 // pace spreads out the attempts of workers that would otherwise come together: the first

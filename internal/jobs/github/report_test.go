@@ -72,13 +72,19 @@ func TestReportSlowStart(t *testing.T) {
 func TestReportSlowStartAgain(t *testing.T) {
 	for name, tt := range map[string]struct {
 		at, back time.Duration // of the change, and of the end of a break if there is one
-		change   func(cfg *Config)
+		change   func(p *Provider, cfg *Config)
 	}{
-		"another App":               {at: time.Second, change: func(cfg *Config) { cfg.ClientID = "other" }},
-		"other repositories":        {at: time.Second, change: func(cfg *Config) { cfg.Repositories = repositories("new", 200) }},
+		"another App":        {at: time.Second, change: func(_ *Provider, cfg *Config) { cfg.ClientID = "other" }},
+		"other repositories": {at: time.Second, change: func(_ *Provider, cfg *Config) { cfg.Repositories = repositories("new", 200) }},
+		"only the last in line are left": {at: time.Second, change: func(p *Provider, cfg *Config) {
+			queues := reports(p)
+			cfg.Repositories = slices.DeleteFunc(cfg.Repositories, func(name string) bool {
+				return time.Until(queues[name].NextAttempt) < 2*pollTimeout
+			})
+		}},
 		"retired for a moment":      {at: time.Second, back: 2 * time.Second},
 		"retired for a long time":   {at: 20 * time.Minute, back: time.Hour},
-		"another App after a while": {at: time.Hour, change: func(cfg *Config) { cfg.ClientID = "other" }},
+		"another App after a while": {at: time.Hour, change: func(_ *Provider, cfg *Config) { cfg.ClientID = "other" }},
 	} {
 		t.Run(name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
@@ -93,7 +99,7 @@ func TestReportSlowStartAgain(t *testing.T) {
 					f.after(tt.back)
 				}
 				if tt.change != nil {
-					tt.change(&cfg)
+					tt.change(p, &cfg)
 				}
 				p.Update(f.provider(cfg))
 				began := time.Since(f.began)
@@ -166,17 +172,17 @@ func TestReportRefusedAmongNew(t *testing.T) {
 	}
 }
 
-// An answer from before a change must not hide that no new worker gets one, although some of
-// them still wait for their turn.
+// An answer from before a change must not hide that no new worker gets one. The time begins
+// when the last of them has its turn.
 func TestReportOutageAfterChange(t *testing.T) {
-	const queues = 120
+	const queues = 60
 	for name, tt := range map[string]struct {
 		at, back time.Duration // when GitHub fails and the repositories change, and when a break ends
-		first    time.Duration // when the first new worker asks
+		last     time.Duration // when the last new worker asks
 	}{
-		"behind the line of the old ones": {at: time.Second, first: (queues - startBurst + 1) * startInterval},
-		"after a while":                   {at: time.Hour, first: time.Hour},
-		"after a break":                   {at: time.Hour, back: 2 * time.Hour, first: 2 * time.Hour},
+		"behind the line of the old ones": {at: time.Second, last: (2*queues - startBurst) * startInterval},
+		"after a while":                   {at: time.Hour, last: time.Hour + (queues-startBurst)*startInterval},
+		"after a break":                   {at: time.Hour, back: 2 * time.Hour, last: 2*time.Hour + (queues-startBurst)*startInterval},
 	} {
 		t.Run(name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
@@ -202,41 +208,101 @@ func TestReportOutageAfterChange(t *testing.T) {
 				}
 				cfg.Repositories = repositories("new", queues)
 				p.Update(f.provider(cfg))
-				f.after(tt.first + pollTimeout)
+				f.after(tt.last + pollTimeout)
 				f.wantReachable(p, "not long enough", -1)
 				for _, later := range []time.Duration{time.Second, 2 * time.Minute, 10 * time.Minute} {
-					f.after(tt.first + pollTimeout + later)
-					f.wantReachable(p, fmt.Sprintf("%v later", later), tt.first)
+					f.after(tt.last + pollTimeout + later)
+					f.wantReachable(p, fmt.Sprintf("%v later", later), tt.last)
 				}
 			})
 		})
 	}
 }
 
-// A new worker at the end of a long line must not put off an outage of those that worked.
+// Those that had their turn may all be refused, so an outage only shows once the last one has
+// had its turn too, also if it was added later.
 func TestReportOutageWhileOneWaits(t *testing.T) {
+	const queues = 60
+	for name, added := range map[string]time.Duration{
+		"while the others work": time.Second,
+		"while none works":      time.Minute,
+	} {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				f := newFake(t)
+				works := true
+				f.answer = func(string, *http.Request) (*http.Response, error) {
+					f.mu.Lock()
+					defer f.mu.Unlock()
+					if !works {
+						return response(http.StatusServiceUnavailable, ""), nil
+					}
+					return nil, nil
+				}
+				cfg := f.config()
+				cfg.Repositories = repositories("old", queues)
+				p := f.provider(cfg)
+				defer f.run(p)()
+				outage := func() { f.edit(func() { works = false }) }
+				if added == time.Minute {
+					f.after(2 * time.Second)
+					outage()
+				}
+				f.after(added)
+				cfg.Repositories = append(cfg.Repositories, "octo/new")
+				p.Update(f.provider(cfg))
+				f.after(added + time.Second)
+				outage()
+				const last = (queues + 1 - startBurst) * startInterval
+				f.after(last + pollTimeout)
+				f.wantReachable(p, "not long enough", -1)
+				f.after(last + pollTimeout + time.Second)
+				f.wantReachable(p, "long enough", last)
+				f.after(last + 10*time.Minute)
+				f.wantReachable(p, "much later", last)
+			})
+		})
+	}
+}
+
+// A worker can go on through several changes, if the sessions of others take a while to close
+// and the last change wants it again.
+func TestReportOutageAfterChangeBack(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		f := newFake(t)
-		works := true
-		f.answer = func(string, *http.Request) (*http.Response, error) {
-			f.mu.Lock()
-			defer f.mu.Unlock()
-			if !works {
+		opened := 0
+		f.answer = func(request string, r *http.Request) (*http.Response, error) {
+			switch {
+			case request == "close session":
+				sleepUntil(r.Context(), time.Now().Add(3*time.Second))
+			case time.Since(f.began) >= time.Hour:
 				return response(http.StatusServiceUnavailable, ""), nil
+			case request == "open session":
+				f.edit(func() { opened++ })
 			}
 			return nil, nil
 		}
 		cfg := f.config()
-		cfg.Repositories = repositories("old", 120)
+		cfg.Repositories = []string{"octo/alpha", "octo/beta"}
 		p := f.provider(cfg)
 		defer f.run(p)()
-		f.after(time.Second)
-		cfg.Repositories = append(cfg.Repositories, "octo/new")
-		p.Update(f.provider(cfg))
-		f.after(2 * time.Second)
-		f.edit(func() { works = false })
-		f.after(5 * time.Minute)
-		if at := p.Report().Unreachable; at.IsZero() || at.Sub(f.began) > time.Minute {
+		for i, step := range []struct{ app, repository string }{
+			{cfg.ClientID, "octo/alpha"}, {"other", "octo/gamma"}, {cfg.ClientID, "octo/alpha"},
+		} {
+			f.after(time.Minute + time.Duration(i)*time.Second)
+			cfg.ClientID, cfg.Repositories = step.app, []string{step.repository}
+			p.Update(f.provider(cfg))
+		}
+		f.after(time.Hour - time.Second)
+		f.wantReachable(p, "while GitHub works", -1)
+		f.edit(func() {
+			if opened != 2 {
+				t.Errorf("%d sessions were opened, want only the first 2", opened)
+			}
+		})
+		f.after(time.Hour + 10*time.Minute)
+		// A poll can be in progress when the outage begins.
+		if at := p.Report().Unreachable.Sub(f.began); at < 59*time.Minute || at > 61*time.Minute {
 			t.Errorf("unreachable since %v, want the last answer", at)
 		}
 	})
@@ -298,16 +364,19 @@ func TestReportOnlyRefused(t *testing.T) {
 	})
 }
 
-// Only time in which a worker has asked counts. The attempts of later workers do not move
+// Only the time after the first attempt of every worker counts. Later attempts do not move
 // it.
 func TestReportOutageWithManyQueues(t *testing.T) {
-	const queues = 60
+	const (
+		queues = 60
+		line   = (queues - startBurst) * startInterval
+	)
 	for name, tt := range map[string]struct {
 		change bool          // whether there is another App after a second
-		first  time.Duration // when the first attempt is then
+		last   time.Duration // when the last worker has its turn then
 	}{
-		"from the start":               {false, 0},
-		"another App during the start": {true, (queues - startBurst + 1) * startInterval},
+		"from the start":               {false, line},
+		"another App during the start": {true, line + queues*startInterval},
 	} {
 		t.Run(name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
@@ -327,11 +396,11 @@ func TestReportOutageWithManyQueues(t *testing.T) {
 					cfg.ClientID = "other"
 					p.Update(f.provider(cfg))
 				}
-				f.after(tt.first + pollTimeout)
+				f.after(tt.last + pollTimeout)
 				f.wantReachable(p, "not long enough", -1)
 				for _, at := range []time.Duration{time.Second, time.Minute, 5 * time.Minute} {
-					f.after(tt.first + pollTimeout + at)
-					f.wantReachable(p, fmt.Sprintf("%v later", at), tt.first)
+					f.after(tt.last + pollTimeout + at)
+					f.wantReachable(p, fmt.Sprintf("%v later", at), tt.last)
 				}
 
 				// A break ends it, also for workers that wait for another attempt.
@@ -340,11 +409,11 @@ func TestReportOutageWithManyQueues(t *testing.T) {
 				p.Update(f.provider(cfg))
 				f.wantReachable(p, "back", -1)
 				f.after(40 * time.Minute)
-				f.wantReachable(p, "a while after that", 30*time.Minute)
+				f.wantReachable(p, "a while after that", 30*time.Minute+line)
 
 				// What was so before onejob stops is still so after it.
 				stop()
-				f.wantReachable(p, "stopped", 30*time.Minute)
+				f.wantReachable(p, "stopped", 30*time.Minute+line)
 			})
 		})
 	}

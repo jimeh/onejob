@@ -88,8 +88,8 @@ type Report struct {
 	// Queues are all queues that the provider serves now.
 	Queues []QueueReport
 	// Unreachable is since when the provider has asked the CI system and got no useful
-	// answer at all. It is zero if it has got one lately, or if it has not asked for what it
-	// serves now, such as while it waits to send its first request.
+	// answer at all. It is zero if it has got one lately, or while it has not asked yet for
+	// everything that it serves now.
 	Unreachable time.Time
 	// Problems are others than those of queues, such as that the list of repositories
 	// cannot be read.

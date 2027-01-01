@@ -108,10 +108,8 @@ type Provider struct {
 	// serving has those that are served.
 	serving []*scope
 	// answered is when GitHub last opened a session or answered a poll, also for a queue that
-	// is not served anymore. asking is since when its silence counts, because a worker asks
-	// that can show whether GitHub works. It is zero if there is none, and can be in the
-	// future. See workers.update.
-	answered, asking time.Time
+	// is not served anymore.
+	answered time.Time
 	// listFailing is since when the list of repositories cannot be read, and listFailure is
 	// why. They are empty if the last attempt succeeded.
 	listFailing time.Time
@@ -150,8 +148,11 @@ type queue struct {
 	log    *slog.Logger
 	// retryAt is when RemoveRunner may ask again after GitHub refused to answer or
 	// limited the rate. It is zero if GitHub did not. The lock of the provider guards
-	// it, and also seen.
+	// it, and also the fields below.
 	retryAt time.Time
+	// turn is when the worker of the queue makes its first attempt, which can be in the
+	// future. It is zero if the queue has no worker.
+	turn time.Time
 	// seen is what the worker of the queue saw last.
 	seen observation
 }

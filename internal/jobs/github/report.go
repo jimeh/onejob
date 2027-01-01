@@ -26,6 +26,7 @@ func (p *Provider) Report() jobs.Report {
 	defer p.mu.Unlock()
 	now := time.Now()
 	var r jobs.Report
+	silent := p.silentSince()
 	for _, s := range p.serving {
 		for set := range p.images {
 			report := jobs.QueueReport{Queue: jobs.Queue{RunnerSet: set, Name: s.name}}
@@ -39,22 +40,42 @@ func (p *Provider) Report() jobs.Report {
 			r.Queues = append(r.Queues, report)
 		}
 	}
-	silent := p.asking
-	if len(r.Queues) == 0 {
-		silent = p.listFailing
-	}
-	if !silent.IsZero() {
-		if p.answered.After(silent) {
-			silent = p.answered
-		}
-		if now.Sub(silent) > pollTimeout {
-			r.Unreachable = silent
-		}
+	if !silent.IsZero() && now.Sub(silent) > pollTimeout {
+		r.Unreachable = silent
 	}
 	if !p.listFailing.IsZero() {
 		r.Problems = append(r.Problems, "cannot get the repositories from GitHub: "+p.listFailure)
 	}
 	return r
+}
+
+// silentSince returns since when GitHub has not answered although it should have. That only
+// counts once every worker has had its turn, because those before may all be ones that GitHub
+// refuses. It is zero if there is nothing to wait for, and can be in the future. It needs the
+// lock.
+func (p *Provider) silentSince() time.Time {
+	var since time.Time
+	for _, s := range p.serving {
+		for set := range p.images {
+			q := s.queues[set]
+			if q == nil {
+				continue // It is about to be made, or cannot be.
+			}
+			if q.turn.IsZero() {
+				return time.Time{}
+			}
+			if q.turn.After(since) {
+				since = q.turn
+			}
+		}
+	}
+	if len(p.serving) == 0 {
+		since = p.listFailing // Only the list of repositories can show whether GitHub works.
+	}
+	if !since.IsZero() && p.answered.After(since) {
+		return p.answered
+	}
+	return since
 }
 
 // noteListFailure does nothing if ctx is canceled, because the list can be about another
@@ -75,6 +96,12 @@ func (w *worker) observe(update func(*observation)) {
 	w.provider.mu.Lock()
 	defer w.provider.mu.Unlock()
 	update(&w.seen)
+}
+
+func (w *worker) setTurn(at time.Time) {
+	w.provider.mu.Lock()
+	defer w.provider.mu.Unlock()
+	w.turn = at
 }
 
 // noteAnswer notes that GitHub opened a session or answered a poll.
