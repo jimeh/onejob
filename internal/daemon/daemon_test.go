@@ -96,6 +96,19 @@ func keyFile(t *testing.T) string {
 	return file
 }
 
+func newSSHKey(t *testing.T) (key string, public []byte) {
+	t.Helper()
+	public, private, err := ed25519.GenerateKey(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	block, err := gossh.MarshalPrivateKey(private, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(pem.EncodeToMemory(block)), public
+}
+
 func newTestDaemon(
 	t *testing.T, c *fakeCompute, keyFile string, runs map[string]func(context.Context, jobs.Pool) error,
 ) (*Daemon, *logs) {
@@ -104,7 +117,6 @@ func newTestDaemon(
 	cfg := pool.Config{
 		Compute: map[string]pool.Compute{"one": {Provider: c, Max: 1}},
 		Jobs:    map[string]pool.Jobs{},
-		Logger:  slog.New(slog.NewTextHandler(&l, nil)),
 	}
 	for name, run := range runs {
 		cfg.Jobs[name] = pool.Jobs{
@@ -114,7 +126,8 @@ func newTestDaemon(
 			},
 		}
 	}
-	d, err := newDaemon(cfg, keyFile, nil)
+	d, err := newDaemon(&parts{config: config.Config{KeyFile: keyFile}, pool: cfg},
+		slog.New(slog.NewTextHandler(&l, nil)))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -139,7 +152,7 @@ func TestProviderEnds(t *testing.T) {
 					},
 				})
 				start := time.Now()
-				if err := d.Run(t.Context()); !errors.Is(err, errEnded) {
+				if err := d.Run(t.Context(), nil, nil); !errors.Is(err, errEnded) {
 					t.Errorf("error = %v, want %v", err, errEnded)
 				}
 				if got := time.Since(start); got != time.Minute+time.Second || !stopped.Load() {
@@ -169,7 +182,7 @@ func TestStopWaitsForCalls(t *testing.T) {
 		d, l := newTestDaemon(t, c, keyFile(t), map[string]func(context.Context, jobs.Pool) error{"ci": oneJob})
 		ctx, cancel := context.WithCancel(t.Context())
 		result := make(chan error, 1)
-		go func() { result <- d.Run(ctx) }()
+		go func() { result <- d.Run(ctx, nil, nil) }()
 		synctest.Wait()
 		if got := c.calls.Load(); got != 2 {
 			t.Fatalf("%d calls, want List and Create", got)
@@ -201,14 +214,14 @@ func TestLock(t *testing.T) {
 		defer cancel()
 		first, _ := newTestDaemon(t, &fakeCompute{}, key, runs)
 		result := make(chan error, 1)
-		go func() { result <- first.Run(ctx) }()
+		go func() { result <- first.Run(ctx, nil, nil) }()
 		synctest.Wait()
 
 		c := &fakeCompute{}
 		second, _ := newTestDaemon(t, c, key, runs)
 		short, cancelShort := context.WithTimeout(t.Context(), time.Minute)
 		defer cancelShort()
-		if err := second.Run(short); err == nil || !strings.Contains(err.Error(), "another onejob process") {
+		if err := second.Run(short, nil, nil); err == nil || !strings.Contains(err.Error(), "another onejob process") {
 			t.Errorf("error = %v, want one about another process", err)
 		}
 		if got := c.calls.Load(); got != 0 {
@@ -220,7 +233,7 @@ func TestLock(t *testing.T) {
 			t.Error(err)
 		}
 		third, _ := newTestDaemon(t, &fakeCompute{}, key, runs)
-		if err := third.Run(ctx); err != nil {
+		if err := third.Run(ctx, nil, nil); err != nil {
 			t.Errorf("after the first one has ended: %v", err)
 		}
 	})
@@ -232,7 +245,7 @@ func TestCannotLock(t *testing.T) {
 		d, l := newTestDaemon(t, &fakeCompute{}, filepath.Join(t.TempDir(), "gone"), nil)
 		ctx, cancel := context.WithCancel(t.Context())
 		cancel()
-		if err := d.Run(ctx); err != nil || !strings.Contains(l.String(), "level=WARN") {
+		if err := d.Run(ctx, nil, nil); err != nil || !strings.Contains(l.String(), "level=WARN") {
 			t.Errorf("error = %v, want only a warning:\n%s", err, l)
 		}
 	})
@@ -271,14 +284,7 @@ func (f roundTripper) RoundTrip(r *http.Request) (*http.Response, error) { retur
 // Krystal answers only what the list of machines needs and what comes before the rule of
 // the security group. The pool must go on meanwhile, and onejob must still stop at once.
 func TestPrepareNextToPool(t *testing.T) {
-	public, key, err := ed25519.GenerateKey(nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	block, err := gossh.MarshalPrivateKey(key, "")
-	if err != nil {
-		t.Fatal(err)
-	}
+	key, public := newSSHKey(t)
 	group := "onejob-" + compute.ConfigTag("london") + "-" + compute.InstallationTag(public)
 	const page = `"pagination":{"total_pages":0,"total":0}}`
 	answers := map[string]string{
@@ -318,7 +324,7 @@ func TestPrepareNextToPool(t *testing.T) {
 		var l logs
 		d, err := New(config.Config{
 			SSH: ssh.Config{
-				Key:            string(pem.EncodeToMemory(block)),
+				Key:            key,
 				AllowedSources: []netip.Prefix{netip.MustParsePrefix("203.0.113.10/32")},
 			},
 			KeyFile: keyFile(t),
@@ -332,7 +338,7 @@ func TestPrepareNextToPool(t *testing.T) {
 		}
 		ctx, cancel := context.WithCancel(t.Context())
 		result := make(chan error, 1)
-		go func() { result <- d.Run(ctx) }()
+		go func() { result <- d.Run(ctx, nil, nil) }()
 		time.Sleep(35 * time.Second)
 		synctest.Wait()
 

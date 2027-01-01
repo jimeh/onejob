@@ -16,8 +16,9 @@ import (
 // Config is the configuration of a Pool. A duration of zero means its default.
 type Config struct {
 	// Compute holds the compute configs by name. The names are part of the names of
-	// the machines, so machines of a config that is removed or renamed are not
-	// found anymore. A config that no runner set uses is only emptied.
+	// the machines. A config that no runner set uses is only emptied, and so is one
+	// that Reconfigure removes or renames. A new Pool does not find the machines of a
+	// config that it does not have.
 	//
 	// No two configs may cover the same machines.
 	Compute map[string]Compute
@@ -50,15 +51,26 @@ type Config struct {
 	// machines before nobody relies on them. The default is 1 minute.
 	RetireAfter time.Duration
 
-	// Logger is where the pool reports what it does. The default discards it.
+	// Logger is where the pool reports what it does. The default discards it. A pool
+	// keeps the one that New got.
 	Logger *slog.Logger
 }
 
 // Compute is a compute config.
 type Compute struct {
+	// Provider can be replaced by Reconfigure. The new one must find the machines of the
+	// old one, with the same IDs, and understand their handles. Providers must be
+	// comparable, such as pointers, and one that stays must be equal to itself.
 	Provider compute.Provider
 	// Max is the number of its machines that may exist in total.
 	Max int
+	// Place says where the machines are, in words that an error can show. It is
+	// optional. Reconfigure refuses another place for a config that it still has,
+	// because the machines in the old one would be forgotten.
+	Place string
+	// Variants says for each variant what a new machine is like. It is optional. If that
+	// changes, machines of the variant that no queue got are replaced.
+	Variants map[string]string
 }
 
 // Jobs is a jobs provider and the runner sets that it offers, by name.
@@ -117,6 +129,20 @@ func (cfg *Config) setDefaults() error {
 	return nil
 }
 
+// read checks a config and returns its compute configs and runner sets. They know
+// nothing yet about what runs, and the sets have no setup script.
+func read(cfg *Config) ([]*service, []*set, error) {
+	if err := cfg.setDefaults(); err != nil {
+		return nil, nil, err
+	}
+	services, err := newServices(*cfg)
+	if err != nil {
+		return nil, nil, err
+	}
+	sets, err := newSets(*cfg, services)
+	return services, sets, err
+}
+
 // newServices checks the compute configs and returns them sorted by name.
 func newServices(cfg Config) ([]*service, error) {
 	var services []*service
@@ -136,6 +162,7 @@ func newServices(cfg Config) ([]*service, error) {
 			name:          name,
 			tag:           compute.ConfigTag(name),
 			provider:      c.Provider,
+			place:         c.Place,
 			max:           c.Max,
 			createTimeout: max(cfg.CallTimeout, c.Provider.CreateTimeout()),
 			deleted:       map[string]bool{},
@@ -164,7 +191,7 @@ func newSets(cfg Config, services []*service) ([]*set, error) {
 			return nil, fmt.Errorf("pool: jobs provider %q: the provider is missing", provider)
 		}
 		for _, name := range slices.Sorted(maps.Keys(j.RunnerSets)) {
-			s, err := newSet(j.RunnerSets[name], name, services)
+			s, err := newSet(j.RunnerSets[name], name, cfg.Compute, services)
 			if err != nil {
 				return nil, fmt.Errorf("pool: runner set %q of %q: %w", name, provider, err)
 			}
@@ -181,7 +208,9 @@ func newSets(cfg Config, services []*service) ([]*set, error) {
 	return sets, nil
 }
 
-func newSet(cfg RunnerSet, name string, services []*service) (*set, error) {
+func newSet(
+	cfg RunnerSet, name string, configs map[string]Compute, services []*service,
+) (*set, error) {
 	if err := checkName(name); err != nil {
 		return nil, err
 	}
@@ -201,7 +230,9 @@ func newSet(cfg RunnerSet, name string, services []*service) (*set, error) {
 		case slices.Contains(cfg.Targets[:i], t):
 			return nil, fmt.Errorf("the target %s/%s is repeated", t.Compute, t.Variant)
 		}
-		s.targets = append(s.targets, &target{service: services[at], variant: t.Variant})
+		s.targets = append(s.targets, &target{
+			service: services[at], variant: t.Variant, description: configs[t.Compute].Variants[t.Variant],
+		})
 		if !slices.Contains(s.services, services[at]) {
 			s.services = append(s.services, services[at])
 			limit += services[at].max

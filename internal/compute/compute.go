@@ -27,6 +27,11 @@ var ErrDeleting = errors.New("the deletion needs more time")
 // Size, image, network and credentials are specific to a service, so they belong
 // to the configuration of an implementation and not to this interface.
 //
+// If the configuration changes while onejob runs, another provider can take over the same
+// machines. It must use the same IDs and understand the handles of the old one, whose
+// calls in progress go on next to its own. The pool compares providers with ==, so use
+// pointers or structs of them.
+//
 // Methods must be safe for concurrent use. They must return soon after their
 // context is canceled, because the pool waits for them.
 type Provider interface {
@@ -111,8 +116,8 @@ type Machine struct {
 	// CreatedAt is always set, because the pool deletes machines by age.
 	CreatedAt time.Time
 	// Handle is what the provider needs to reach the machine in Check and Start,
-	// such as an address. Only the provider that set it reads it. It is nil if the
-	// provider needs nothing.
+	// such as an address. Only the provider that set it reads it, or the one that took
+	// over from it. It is nil if the provider needs nothing.
 	Handle any
 }
 

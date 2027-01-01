@@ -24,18 +24,39 @@ const (
 )
 
 // scope is what the runners of a queue are registered for. It is a repository that is
-// or was served, or that the installation has access to, or the only organization. A
-// repository stays the same scope when its name changes.
+// or was served, or that the installation has access to, or an organization with a group.
+// A repository stays the same scope when its name changes. A scope has all that is needed
+// to ask about its runners, whatever the provider serves now.
 type scope struct {
-	id       int64  // at GitHub, or 0 without Discover, because it is not known
+	id       int64  // at GitHub, or 0 if it is only known from the configuration
 	name     string // of its queues
 	fullName string // as GitHub or the configuration spells it
 	served   bool
-	// missing is true if the last complete list did not have it.
-	missing bool
+	// missing is how many complete lists in a row did not have it.
+	missing int
+	// public and inactive are what the last list said that had it.
+	public, inactive bool
+	// organization and group are only set for an organization, and the group can be empty.
+	organization, group string
+	lookup              lookup
+	app                 *app
 	// queues has those that were needed so far, by runner set.
 	queues map[string]*queue
 }
+
+// lookup is how the installation of the App is found that has a scope.
+type lookup struct {
+	path  string // what has it at api.github.com
+	login string // the account that it must belong to
+}
+
+// gone is how many complete lists in a row must lack a repository until it is not served
+// anymore.
+const gone = 2
+
+// repositoryKey is the key of a repository that GitHub listed. The name of an account can
+// be a number too, but has no such sign.
+func repositoryKey(id string) string { return "#" + id }
 
 // queueName returns the name of the queues of a repository. The name of a
 // repository can move to another one, so the ID after it decides. The rest is for
@@ -59,33 +80,46 @@ func organizationQueueName(organization, group string) string {
 // forged, so it is only compared with what GitHub or the configuration named. It
 // needs the lock.
 func (p *Provider) find(queue string) *scope {
-	if p.discover == "" {
-		return p.scopes[queue]
+	if _, id, ok := strings.CutLast(queue, "#"); ok {
+		return p.scopes[repositoryKey(id)]
 	}
-	_, id, _ := strings.CutLast(queue, "#")
-	return p.scopes[id]
+	return p.scopes[queue]
 }
 
-// newAPI returns a client for the installation that has a scope. With Discover, all
-// repositories have the same one. The body is the one of its requests for a token, or
-// empty.
-func (p *Provider) newAPI(fullName, body string) api {
-	finder := &installationFinder{body: body}
-	switch {
-	case p.organization != "":
-		finder.path, finder.login = "/orgs/"+p.organization, p.organization
-	case p.discover != "":
-		// This works for an organization too.
-		finder.path, finder.login = "/users/"+p.discover, p.discover
-	default:
-		finder.path = "/repos/" + fullName
-		finder.login, _, _ = strings.Cut(fullName, "/")
+// serve decides which scopes are served with the current settings. Those use the current
+// App, and the others keep the one that they had. It needs the lock.
+func (p *Provider) serve() {
+	for _, s := range p.scopes {
+		switch {
+		case s.id != 0:
+			s.served = s.missing < gone && !s.inactive &&
+				(!s.public || p.discoverPublic || p.listed[strings.ToLower(s.fullName)])
+		case p.organization != "":
+			s.served = s.name == organizationQueueName(p.organization, p.group)
+		default:
+			s.served = p.discover == "" && p.listed[s.name]
+		}
+		if s.served && s.app != p.app {
+			s.app = p.app
+			s.queues = nil // Their clients have the old one.
+		}
 	}
-	finder.path += "/installation"
+}
+
+// accountLookup finds the installation that has all repositories of an account. It
+// works for an organization too.
+func accountLookup(account string) lookup {
+	return lookup{"/users/" + account, account}
+}
+
+// newAPI returns a client for an installation. The body is the one of its requests for a
+// token, or empty.
+func (p *Provider) newAPI(l lookup, a *app, body string) api {
 	client := p.newClient()
-	finder.RoundTripper = client.Transport
-	client.Transport = apiAnswers{finder}
-	return api{client: client, jwt: p.jwt}
+	client.Transport = apiAnswers{&installationFinder{
+		RoundTripper: client.Transport, path: l.path + "/installation", login: l.login, body: body,
+	}}
+	return api{client: client, jwt: a}
 }
 
 // queue returns a queue of a scope under its current name. It needs the lock.
@@ -99,12 +133,12 @@ func (p *Provider) queue(s *scope, set string) (*queue, error) {
 		// one, GitHub refuses the requests instead of answering for the wrong one.
 		body = fmt.Sprintf(`{"repository_ids":[%d]}`, s.id)
 	}
-	a := p.newAPI(s.fullName, body)
+	a := p.newAPI(s.lookup, s.app, body)
 	client, err := scaleset.NewClientWithJWTProvider(scaleset.ClientWithJWTProviderConfig{
 		GitHubConfigURL: "https://github.com/" + s.fullName,
 		InstallationID:  placeholderInstallation,
 		SystemInfo:      scaleset.SystemInfo{System: "onejob"},
-	}, p.jwt, scaleset.WithHTTPClient(a.client))
+	}, s.app, scaleset.WithHTTPClient(a.client))
 	if err != nil {
 		return nil, errors.New("github: cannot create a client for the queue")
 	}
@@ -113,8 +147,9 @@ func (p *Provider) queue(s *scope, set string) (*queue, error) {
 	}
 	s.queues[set] = &queue{
 		id:           jobs.Queue{RunnerSet: set, Name: s.name},
-		organization: p.organization,
-		group:        p.group,
+		organization: s.organization,
+		group:        s.group,
+		app:          s.app,
 		client:       client,
 		api:          a,
 		log:          p.log.With("queue", s.name, "runner_set", set),
@@ -122,25 +157,26 @@ func (p *Provider) queue(s *scope, set string) (*queue, error) {
 	return s.queues[set], nil
 }
 
-// servedQueue returns a queue that can get new runners.
-func (p *Provider) servedQueue(id jobs.Queue) (*queue, error) {
+// servedQueue returns a queue that can get new runners, and the image for them.
+func (p *Provider) servedQueue(id jobs.Queue) (*queue, string, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	s := p.find(id.Name)
-	if p.images[id.RunnerSet] == "" || s == nil || !s.served || s.name != id.Name {
-		return nil, errors.New("github: this queue is not configured or not served")
+	s, image := p.find(id.Name), p.images[id.RunnerSet]
+	if image == "" || s == nil || !s.served || s.name != id.Name {
+		return nil, "", errors.New("github: this queue is not configured or not served")
 	}
-	return p.queue(s, id.RunnerSet)
+	q, err := p.queue(s, id.RunnerSet)
+	return q, image, err
 }
 
-// queueOfRunner returns the queue to ask about a runner. The repository does not
-// have to be served anymore, and can have another name now.
+// queueOfRunner returns the queue to ask about a runner. The repository or organization
+// does not have to be served anymore, and a repository can have another name now.
 func (p *Provider) queueOfRunner(id jobs.Queue) (*queue, error) {
-	if p.images[id.RunnerSet] == "" {
-		return nil, errors.New("github: this runner set is not configured")
-	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	if !p.offered[id.RunnerSet] {
+		return nil, errors.New("github: this runner set is not configured")
+	}
 	s := p.find(id.Name)
 	switch {
 	case s == nil && !p.loaded:
@@ -163,27 +199,34 @@ func (p *Provider) served() map[string]string {
 	return served
 }
 
-func (p *Provider) servedQueues() map[jobs.Queue]bool {
+// servedQueues returns the queues that need a worker.
+func (p *Provider) servedQueues() map[jobs.Queue]*queue {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	queues := map[jobs.Queue]bool{}
-	for name := range p.served() {
+	queues := map[jobs.Queue]*queue{}
+	for _, s := range p.scopes {
+		if !s.served {
+			continue
+		}
 		for set := range p.images {
-			queues[jobs.Queue{RunnerSet: set, Name: name}] = true
+			q, err := p.queue(s, set)
+			if err != nil {
+				p.log.Error("cannot serve a queue", "queue", s.name, "runner_set", set, "error", err)
+				continue
+			}
+			queues[q.id] = q
 		}
 	}
 	return queues
 }
 
-// allowsPublic decides whether a public repository is served.
-func (p *Provider) allowsPublic(name string) bool {
-	return p.discoverPublic || p.listed[name]
-}
-
-// discovery keeps the repositories up to date. Only the goroutine of Run uses it.
+// discovery keeps the repositories of an account up to date. Only the goroutine of Run
+// uses it.
 type discovery struct {
 	*Provider
-	api api
+	// current are the settings of the provider, unless the context of run is canceled.
+	current settings
+	api     api
 	// absent has the names in the configuration that the last complete list did not
 	// have.
 	absent map[string]bool
@@ -213,21 +256,24 @@ type listing struct {
 	complete bool
 }
 
-func (d *discovery) run(ctx context.Context, w *workers) {
+// run reads the list again and again until ctx is canceled. It calls update after each.
+func (d *discovery) run(ctx context.Context, update func()) {
 	var failures backoff
 	for ctx.Err() == nil {
 		l, err := d.list(ctx)
 		if ctx.Err() != nil {
 			return
 		}
-		delay := d.interval
+		delay := d.current.interval
 		if err != nil {
 			delay = failures.next(err)
 			d.log.Warn("cannot get the repositories from GitHub", "error", err, "delay", delay)
 		} else {
 			failures = 0
-			d.apply(l)
-			w.update(ctx)
+			if !d.apply(ctx, l) {
+				return
+			}
+			update()
 		}
 		sleepUntil(ctx, time.Now().Add(delay))
 	}
@@ -236,39 +282,44 @@ func (d *discovery) run(ctx context.Context, w *workers) {
 // apply changes the repositories to what a list says. A repository is only gone
 // if two complete lists in a row do not have it. When the repositories change
 // between two pages, one can move to a page that was read before.
-func (d *discovery) apply(l listing) {
+//
+// It does nothing and returns false if ctx is canceled, because the list can be about
+// another account then.
+func (d *discovery) apply(ctx context.Context, l listing) bool {
 	d.mu.Lock()
+	if ctx.Err() != nil {
+		d.mu.Unlock()
+		return false
+	}
 	before := d.served()
 	for id, f := range l.repositories {
-		key := strconv.FormatInt(id, 10)
+		key := repositoryKey(strconv.FormatInt(id, 10))
 		r := d.scopes[key]
 		if r == nil {
-			r = &scope{id: id}
+			r = &scope{id: id, lookup: accountLookup(d.discover), app: d.app}
 			d.scopes[key] = r
 		}
 		if name := queueName(f.fullName, id); r.name != name {
 			r.name = name
-			r.queues = nil // Their clients have the old name.
+			r.lookup = accountLookup(d.discover) // It can have moved to another account.
+			r.queues = nil                       // Their clients have the old name.
 		}
 		r.fullName = f.fullName
-		r.missing = false
-		r.served = !f.inactive && (f.private || d.allowsPublic(f.name()))
+		r.missing, r.public, r.inactive = 0, !f.private, f.inactive
 	}
 	if l.complete {
 		for _, r := range d.scopes {
-			if _, ok := l.repositories[r.id]; ok {
-				continue
+			if _, ok := l.repositories[r.id]; !ok {
+				r.missing++
 			}
-			if r.missing {
-				r.served = false
-			}
-			r.missing = true
 		}
 	}
+	d.serve()
 	d.loaded = true
 	after := d.served()
 	d.mu.Unlock()
 	d.report(l, before, after)
+	return true
 }
 
 // report logs what a list changed.
@@ -289,7 +340,7 @@ func (d *discovery) report(l listing, before, after map[string]string) {
 	}
 	d.incomplete = !l.complete
 
-	queues := len(after) * len(d.images)
+	queues := len(after) * len(d.current.images)
 	if queues > manyQueues && !d.many {
 		d.log.Warn("Discover is not well suited for this many repositories, because each "+
 			"one has its own sessions with GitHub",
@@ -308,7 +359,7 @@ func (d *discovery) report(l listing, before, after map[string]string) {
 			n.public++
 		}
 	}
-	for name := range d.listed {
+	for name := range d.current.listed {
 		switch {
 		case names[name]:
 			delete(d.absent, name)

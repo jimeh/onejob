@@ -83,22 +83,27 @@ type vm struct {
 	compute.Machine
 	label   string // what the test calls it
 	service string // the compute config
-	set     string // what its setup script is for, such as "ci/set"
-	readyAt time.Time
-	queue   string // the queue of its runner, as the tests write it
-	record  string // the name of the queue that is recorded on the machine
-	runner  bool   // the runner can still take a job
-	job     bool
-	jobEnds time.Time // set by work
-	removed bool      // RemoveRunner told the pool that the runner is gone
-	hidden  bool      // List does not return the machine
-	old     bool      // the running pool did not create the machine
+	variant string
+	// description is what the config said about the variant.
+	description string
+	set         string // what its setup script is for, such as "ci/set"
+	setup       string // the version of that script
+	readyAt     time.Time
+	queue       string // the queue of its runner, as the tests write it
+	record      string // the name of the queue that is recorded on the machine
+	runner      bool   // the runner can still take a job
+	job         bool
+	jobEnds     time.Time // set by work
+	removed     bool      // RemoveRunner told the pool that the runner is gone
+	hidden      bool      // List does not return the machine
+	old         bool      // the running pool did not create the machine
 }
 
 // world is some compute services, some CI systems and the machines themselves. It
 // fails the test when the pool breaks a rule.
 type world struct {
-	t   *testing.T
+	t *testing.T
+	// cfg is the config that the pool has. The lock guards it once the pool runs.
 	cfg Config
 	// createTimeout is what the compute providers ask for.
 	createTimeout time.Duration
@@ -114,6 +119,13 @@ type world struct {
 	calls  []call
 	// reason is why no machine is ready, if it is set.
 	reason string
+	// setups has the version of the setup script of a runner set, such as of "ci/set".
+	// The runner that a provider prepares has the same one.
+	setups map[string]string
+	// commit runs while the pool takes over a config, if it is set.
+	commit func()
+	// versions has the version of the provider of each compute config.
+	versions map[string]int
 	// before and after run around the effect of a call. They can delay it or make
 	// it fail.
 	before, after map[string]hook
@@ -125,6 +137,7 @@ type call struct {
 	service  string // of the machine or the List
 	set      string // of the machine
 	variant  string
+	version  int // of the provider, for Create and List
 	at       time.Time
 }
 
@@ -159,7 +172,54 @@ func newWorld(t *testing.T, cfg Config) *world {
 	return &world{
 		t: t, cfg: cfg, boot: bootTime, nextID: map[string]int{},
 		before: map[string]hook{}, after: map[string]hook{},
+		setups: map[string]string{}, versions: map[string]int{},
 	}
+}
+
+// reconfigure changes a copy of the config of the world and gives it to the pool.
+func (w *world) reconfigure(p testPool, change func(cfg *Config)) error {
+	synctest.Wait() // Calls that have just begun must meet the config that they are for.
+	w.mu.Lock()
+	cfg := w.cfg
+	w.mu.Unlock()
+	cfg.Compute, cfg.Jobs = maps.Clone(cfg.Compute), maps.Clone(cfg.Jobs)
+	for name, j := range cfg.Jobs {
+		cfg.Jobs[name] = Jobs{RunnerSets: maps.Clone(j.RunnerSets)}
+	}
+	change(&cfg)
+	cfg = w.providers(cfg)
+	return p.Reconfigure(cfg, func() {
+		w.mu.Lock()
+		defer w.mu.Unlock()
+		w.cfg = cfg
+		if w.commit != nil {
+			w.commit()
+		}
+	})
+}
+
+// mustReconfigure is reconfigure with a config that the pool must accept.
+func (w *world) mustReconfigure(p testPool, change func(cfg *Config)) {
+	w.t.Helper()
+	if err := w.reconfigure(p, change); err != nil {
+		w.t.Fatal(err)
+	}
+}
+
+// setup changes the setup script of a runner set. The pool reads it with the next config.
+func (w *world) setup(set, version string) {
+	synctest.Wait() // See reconfigure.
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.setups[set] = version
+}
+
+// has reports whether the config has the target of a machine, as it was when the machine
+// was created. The lock must be held.
+func (w *world) has(v *vm) bool {
+	provider, set, _ := strings.Cut(v.set, "/")
+	return slices.Contains(w.cfg.Jobs[provider].RunnerSets[set].Targets, Target{v.service, v.variant}) &&
+		w.cfg.Compute[v.service].Variants[v.variant] == v.description && w.setups[v.set] == v.setup
 }
 
 // realistic makes the machines about as slow as real ones.
@@ -172,7 +232,7 @@ func (w *world) realistic() {
 func (w *world) providers(cfg Config) Config {
 	cfg.Compute, cfg.Jobs = maps.Clone(cfg.Compute), maps.Clone(cfg.Jobs)
 	for name, c := range cfg.Compute {
-		c.Provider = fakeCompute{w, name}
+		c.Provider = fakeCompute{w, name, w.versions[name]}
 		cfg.Compute[name] = c
 	}
 	for name, j := range cfg.Jobs {
@@ -327,59 +387,69 @@ func (w *world) callFor(op, name string) call {
 	return call{op: op, name: name}
 }
 
-// checkLimits checks the maximum of every compute config and runner set. The
-// lock must be held.
-func (w *world) checkLimits(what string, machines []*vm) {
-	count := map[string]int{}
+// limits returns the maximum of the compute config and of the runner set of a machine.
+// The lock must be held.
+func (w *world) limits(v *vm) (onService, inSet int) {
+	provider, set, _ := strings.Cut(v.set, "/")
+	return w.cfg.Compute[v.service].Max, w.cfg.Jobs[provider].RunnerSets[set].Max
+}
+
+// checkLimits checks some machines, of which the last one is new, against the limits that
+// it had when its call began. A maximum that was lowered only counts for what comes after
+// that. The lock must be held.
+func (w *world) checkLimits(what string, last *vm, machines []*vm, serviceLimit, setLimit int) {
+	onService, inSet := 0, 0
 	for _, v := range machines {
-		count[v.service]++
-		count[v.set]++ // It contains a slash, and the name of a service does not.
-	}
-	for name, c := range w.cfg.Compute {
-		if count[name] > c.Max {
-			w.t.Errorf("%d machines %s on %q, but the maximum is %d", count[name], what, name, c.Max)
+		if v.service == last.service {
+			onService++
+		}
+		if v.set == last.set {
+			inSet++
 		}
 	}
-	for provider, j := range w.cfg.Jobs {
-		for name, s := range j.RunnerSets {
-			if n := count[provider+"/"+name]; s.Max > 0 && n > s.Max {
-				w.t.Errorf("%d machines %s in %s/%s, but the maximum is %d", n, what, provider, name, s.Max)
-			}
-		}
+	if onService > serviceLimit {
+		w.t.Errorf("%d machines %s on %q, but the maximum is %d", onService, what, last.service, serviceLimit)
+	}
+	if setLimit > 0 && inSet > setLimit {
+		w.t.Errorf("%d machines %s in %s, but the maximum is %d", inSet, what, last.set, setLimit)
 	}
 }
 
-// fakeCompute is one compute service of the world.
+// fakeCompute is one compute service of the world. Another version is another provider
+// for the same machines.
 type fakeCompute struct {
 	*world
 	service string
+	version int
 }
 
 func (w fakeCompute) CreateTimeout() time.Duration { return w.createTimeout }
 
 func (w fakeCompute) Create(ctx context.Context, req compute.CreateRequest) (compute.Machine, error) {
-	v := &vm{label: req.Name, service: w.service, Machine: compute.Machine{
+	v := &vm{label: req.Name, service: w.service, variant: req.Variant, Machine: compute.Machine{
 		Name:  req.Name,
 		State: compute.StatePending,
 	}}
-	v.set, _ = strings.CutPrefix(req.SetupScript, "setup of ")
-	provider, set, _ := strings.Cut(v.set, "/")
+	script, _ := strings.CutPrefix(req.SetupScript, "setup of ")
+	v.set, v.setup, _ = strings.Cut(script, " ")
 	config, tag, _ := compute.ParseName(req.Name)
 	if config != compute.ConfigTag(w.service) || tag != setTag(v.set) {
 		w.t.Errorf("machine %q on %q got the setup script of %q", req.Name, w.service, v.set)
 	}
-	if want := (Target{w.service, req.Variant}); !slices.Contains(
-		w.cfg.Jobs[provider].RunnerSets[set].Targets, want) {
-		w.t.Errorf("a machine of %s has the target %v", v.set, want)
-	}
 
 	w.mu.Lock()
+	v.description = w.cfg.Compute[w.service].Variants[req.Variant]
+	if !w.has(v) {
+		w.t.Errorf("a machine of %s has the setup script %q and the target %s/%s",
+			v.set, v.setup, v.service, v.variant)
+	}
 	w.coming = append(w.coming, v)
-	w.checkLimits("exist", slices.Concat(w.vms, w.coming))
+	serviceLimit, setLimit := w.limits(v)
+	w.checkLimits("exist", v, slices.Concat(w.vms, w.coming), serviceLimit, setLimit)
 	w.mu.Unlock()
 
 	c, err := w.begin(ctx, call{
-		op: "Create", name: req.Name, service: w.service, set: v.set, variant: req.Variant,
+		op: "Create", name: req.Name, service: w.service, set: v.set, variant: req.Variant, version: w.version,
 	})
 	w.mu.Lock()
 	w.coming = slices.DeleteFunc(w.coming, func(other *vm) bool { return other == v })
@@ -399,7 +469,7 @@ func (w fakeCompute) Create(ctx context.Context, req compute.CreateRequest) (com
 }
 
 func (w fakeCompute) List(ctx context.Context) ([]compute.Machine, error) {
-	c, err := w.begin(ctx, call{op: "List", service: w.service})
+	c, err := w.begin(ctx, call{op: "List", service: w.service, version: w.version})
 	if err != nil {
 		return nil, err
 	}
@@ -473,11 +543,22 @@ func (w fakeCompute) Start(ctx context.Context, m compute.Machine, queue string,
 	w.wantNew("Start", m.Name)
 	c := w.callFor("Start", m.Name)
 	label, forMachine := strings.CutPrefix(r.Script, secret+m.Name)
+	label, setup, _ := strings.Cut(label, "\n")
 	provider, id := parse(label)
 	if !forMachine || id.Name != queue {
 		w.t.Errorf("Start got the script of another runner on machine %s", m.Name)
 	}
 	c.queue = label
+	var serviceLimit, setLimit int
+	w.mu.Lock()
+	if v := w.named(m.Name); v != nil {
+		if !w.has(v) || v.setup != setup {
+			w.t.Errorf("Start of a runner for %q on machine %s with the setup %q, which the config may not have anymore",
+				setup, m.Name, v.setup)
+		}
+		serviceLimit, setLimit = w.limits(v)
+	}
+	w.mu.Unlock()
 	c, err := w.begin(ctx, c)
 	if err != nil {
 		return err
@@ -501,7 +582,7 @@ func (w fakeCompute) Start(ctx context.Context, m compute.Machine, queue string,
 			busy = append(busy, v)
 		}
 	}
-	w.checkLimits("have a runner", busy)
+	w.checkLimits("have a runner", v, busy, serviceLimit, setLimit)
 	w.mu.Unlock()
 	return w.end(ctx, c)
 }
@@ -513,7 +594,10 @@ type fakeJobs struct {
 }
 
 func (w fakeJobs) SetupScript(runnerSet string) string {
-	return "setup of " + w.provider + "/" + runnerSet
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	set := w.provider + "/" + runnerSet
+	return "setup of " + set + " " + w.setups[set]
 }
 
 // Run is not called by the pool. The tests report the demand themselves.
@@ -544,7 +628,10 @@ func (w fakeJobs) NewRunner(ctx context.Context, id jobs.Queue, name string) (jo
 	if err != nil {
 		return jobs.Runner{}, err
 	}
-	return jobs.Runner{Script: secret + name + c.queue}, w.end(ctx, c)
+	err = w.end(ctx, c)
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return jobs.Runner{Script: secret + name + c.queue + "\n" + w.setups[w.provider+"/"+id.RunnerSet]}, err
 }
 
 func (w fakeJobs) RemoveRunner(ctx context.Context, id jobs.Queue, name string) (bool, error) {

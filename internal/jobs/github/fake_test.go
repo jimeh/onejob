@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"slices"
@@ -20,7 +21,10 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
+
+	"github.com/golang-jwt/jwt/v5"
 
 	"github.com/jimeh/onejob/internal/jobs"
 )
@@ -28,7 +32,10 @@ import (
 // canary is a part of every credential, so that a test can look for it.
 const canary = "canary"
 
-var testKey = sync.OnceValue(func() string {
+// testKey is the key that most tests use, and newKey is the one that replaces it.
+var testKey, newKey = sync.OnceValue(makeKey), sync.OnceValue(makeKey)
+
+func makeKey() string {
 	key, err := rsa.GenerateKey(rand.Reader, 2048)
 	if err != nil {
 		panic(err)
@@ -36,7 +43,7 @@ var testKey = sync.OnceValue(func() string {
 	return string(pem.EncodeToMemory(&pem.Block{
 		Type: "RSA PRIVATE KEY", Bytes: x509.MarshalPKCS1PrivateKey(key),
 	}))
-})
+}
 
 // fakeGitHub answers the requests of the library without a network. It is also
 // the pool, so that events has the order of everything that happened.
@@ -70,6 +77,11 @@ type fakeGitHub struct {
 	discovers bool
 	// organized is true if the provider serves an organization.
 	organized bool
+	// mixed is true if an update changed one of these, so that questions about runners can
+	// be about something else.
+	mixed bool
+	// keys has the key that each App must use, by client ID. Without it, every key works.
+	keys map[string]string
 	// changed is closed when there is a new message.
 	changed chan struct{}
 }
@@ -200,6 +212,18 @@ func (f *fakeGitHub) provider(cfg Config) *Provider {
 		f.t.Fatal(err)
 	}
 	return p
+}
+
+// update gives the provider another config.
+func (f *fakeGitHub) update(p *Provider, cfg Config) {
+	f.t.Helper()
+	synctest.Wait() // Requests for the old config must not meet the new one.
+	discovers, organized := f.discovers, f.organized
+	next := f.provider(cfg)
+	if f.discovers != discovers || f.organized != organized {
+		f.mixed = true
+	}
+	p.Update(next)
 }
 
 // run calls Run until stop is called.
@@ -391,6 +415,32 @@ func (f *fakeGitHub) wantJWT(r *http.Request) {
 	}
 }
 
+// refusesKey reports whether the request has a JWT with another key than the one of its
+// App, after an answer that says so.
+func (f *fakeGitHub) refusesKey(w http.ResponseWriter, r *http.Request) bool {
+	f.mu.Lock()
+	keys := maps.Clone(f.keys)
+	f.mu.Unlock()
+	if keys == nil {
+		return false
+	}
+	_, err := jwt.Parse(strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer "), func(t *jwt.Token) (any, error) {
+		client, err := t.Claims.GetIssuer()
+		if err != nil {
+			return nil, err
+		}
+		key, err := jwt.ParseRSAPrivateKeyFromPEM([]byte(keys[client]))
+		if err != nil {
+			return nil, err
+		}
+		return &key.PublicKey, nil
+	})
+	if err != nil {
+		reply(w, http.StatusUnauthorized, map[string]string{"message": canary})
+	}
+	return err != nil
+}
+
 // setInstallation changes the installation on octo. Without an ID there is none.
 func (f *fakeGitHub) setInstallation(id int) {
 	f.edit(func() { f.installations["octo"] = id })
@@ -399,6 +449,9 @@ func (f *fakeGitHub) setInstallation(id int) {
 func (f *fakeGitHub) getInstallation(w http.ResponseWriter, r *http.Request) {
 	if r.Header.Get("User-Agent") != "onejob" || r.Header.Get("Accept") != "application/vnd.github+json" {
 		f.t.Errorf("headers of the lookup = %v", r.Header)
+	}
+	if f.refusesKey(w, r) {
+		return
 	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -419,6 +472,9 @@ func installation(id int, login string) map[string]any {
 // home is then a part of it.
 func (f *fakeGitHub) getToken(w http.ResponseWriter, r *http.Request) {
 	f.wantJWT(r)
+	if f.refusesKey(w, r) {
+		return
+	}
 	account := ""
 	f.edit(func() {
 		for name, id := range f.installations {
@@ -440,8 +496,9 @@ func (f *fakeGitHub) getToken(w http.ResponseWriter, r *http.Request) {
 	case f.organized && string(body) == `{"permissions":{"organization_self_hosted_runners":"read"}}`:
 		token = groupToken
 	case f.discovers && string(body) == `{"permissions":{"metadata":"read"}}`:
-		token = metadataToken
-	case f.discovers:
+		token = metadataToken + "-" + account
+	case f.mixed && len(body) == 0:
+	case f.discovers || f.mixed:
 		var id int
 		if _, err := fmt.Sscanf(string(body), `{"repository_ids":[%d]}`, &id); err != nil ||
 			string(body) != fmt.Sprintf(`{"repository_ids":[%d]}`, id) {
@@ -461,7 +518,8 @@ func (f *fakeGitHub) getToken(w http.ResponseWriter, r *http.Request) {
 }
 
 func (f *fakeGitHub) listRepositories(w http.ResponseWriter, r *http.Request) {
-	if r.Header.Get("Authorization") != "Bearer "+metadataToken {
+	account, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer "+metadataToken+"-")
+	if !ok {
 		f.t.Error("the token for the repositories can do more than read metadata")
 	}
 	if got := r.FormValue("per_page"); got != "100" {
@@ -469,9 +527,15 @@ func (f *fakeGitHub) listRepositories(w http.ResponseWriter, r *http.Request) {
 	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	var installed []*fakeRepository
+	for _, r := range f.installed {
+		if owner, _, _ := strings.Cut(r.name, "/"); strings.EqualFold(owner, account) {
+			installed = append(installed, r)
+		}
+	}
 	page, _ := strconv.Atoi(r.FormValue("page"))
-	from := min(100*(page-1), len(f.installed))
-	reply(w, http.StatusOK, page100(len(f.installed), f.installed[from:min(from+100, len(f.installed))]...))
+	from := min(100*(page-1), len(installed))
+	reply(w, http.StatusOK, page100(len(installed), installed[from:min(from+100, len(installed))]...))
 }
 
 // page100 is one page of the list of repositories.
@@ -503,7 +567,7 @@ func (f *fakeGitHub) homeOf(name string) string {
 		return "orgs/" + name
 	}
 	f.mu.Lock()
-	everyName := f.installed == nil
+	everyName := f.installed == nil || strings.HasPrefix(name, "orgs/")
 	f.mu.Unlock()
 	if everyName {
 		return name
@@ -520,7 +584,7 @@ func (f *fakeGitHub) getRegistration(w http.ResponseWriter, r *http.Request) {
 	_, own, _ := strings.Cut(r.Header.Get("Authorization"), canary+"-")
 	owner, _, _ := strings.Cut(repositoryOf(r), "/")
 	allowed := home != "" && (own == owner || "orgs/"+own == home)
-	if f.discovers {
+	if f.discovers && !f.mixed || strings.HasPrefix(own, "id/") {
 		allowed = own == home
 		// The name can belong to another repository now, but the provider must have
 		// seen it as the name of this one.

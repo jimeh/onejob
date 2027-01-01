@@ -303,15 +303,27 @@ func TestSignals(t *testing.T) {
 		})
 	}
 
-	t.Run("SIGHUP changes nothing", func(t *testing.T) {
+	t.Run("SIGHUP reads the config again", func(t *testing.T) {
 		t.Parallel()
-		c := startChild(t, newProxy(t, false), "run", "--config", example(t, "onejob.yaml"))
-		// The pool lists the machines at the start and then every 10 seconds.
-		const list = "cannot list machines"
-		c.waitFor(list)
-		c.signal(syscall.SIGHUP)
-		if got := c.waitFor(list, "stopping"); got != list {
-			t.Fatalf("the log has %q after SIGHUP, want another list", got)
+		path := example(t, "onejob.yaml")
+		usual, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		c := startChild(t, newProxy(t, false), "run", "--config", path)
+		c.waitFor("onejob has started")
+		for _, tt := range []struct{ old, new, want string }{
+			{"max: 8", "max: eight", `compute.london.max`}, // the problem
+			{"max: 8", "max: 9", `msg="the new config is in use" changed=compute.london.max`},
+			{"", "", `msg="the new config is in use" changed=compute.london.max`},
+			{"", "", "nothing changed"},
+		} {
+			content := bytes.Replace(usual, []byte(tt.old), []byte(tt.new), 1)
+			if err := os.WriteFile(path, content, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			c.signal(syscall.SIGHUP)
+			c.waitFor(tt.want)
 		}
 		c.signal(syscall.SIGTERM)
 		c.waitFor("stopping")

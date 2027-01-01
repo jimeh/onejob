@@ -22,6 +22,7 @@ const usage = `onejob runs each CI job on a fresh virtual machine.
 Usage:
 
   onejob run --config FILE    Run the daemon until it gets SIGINT or SIGTERM.
+                              SIGHUP makes it read the config again.
   onejob check --config FILE  Check the config file without any request.
   onejob version              Show the version.
   onejob help                 Show this help.
@@ -113,9 +114,13 @@ func check(path string, stdout, stderr io.Writer) error {
 }
 
 func run(path string, _, stderr io.Writer) error {
-	// SIGHUP would end the process at once, and so would SIGPIPE at the next line of the
-	// log if nobody reads it anymore. Both could cut the creation of a machine in half.
-	signal.Ignore(syscall.SIGHUP, syscall.SIGPIPE)
+	// SIGPIPE would end the process at the next line of the log if nobody reads it
+	// anymore. That could cut the creation of a machine in half.
+	signal.Ignore(syscall.SIGPIPE)
+	// SIGHUP would do the same. One that comes before Run counts too, because the config
+	// can have changed after it was read.
+	reload := make(chan os.Signal, 1)
+	signal.Notify(reload, syscall.SIGHUP)
 	// Further signals have no effect, for the same reason.
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
@@ -132,5 +137,5 @@ func run(path string, _, stderr io.Writer) error {
 	if err != nil {
 		return err
 	}
-	return d.Run(ctx)
+	return d.Run(ctx, reload, func() (config.Config, []string, error) { return config.Load(path) })
 }

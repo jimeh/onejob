@@ -3,6 +3,7 @@ package github
 import (
 	"context"
 	"errors"
+	"strings"
 	"sync"
 	"time"
 
@@ -58,21 +59,32 @@ func (p *Provider) Run(ctx context.Context, pool jobs.Pool) error {
 	if p.started.Swap(true) {
 		return errors.New("github: Run was called before")
 	}
-	w := &workers{provider: p, pool: pool, running: map[jobs.Queue]*running{}}
-	if p.discover == "" {
-		if p.organization != "" {
-			p.log.Info("serving an organization", "organization", p.organization)
+	w := &workers{provider: p, pool: pool, running: map[jobs.Queue]*running{}, pace: &pace{}}
+	var before settings
+	var d *discovery
+	for ctx.Err() == nil {
+		// A change of the settings cancels the inner context.
+		current, cancel := context.WithCancel(ctx)
+		p.mu.Lock()
+		p.interrupt = cancel
+		s := p.settings
+		p.mu.Unlock()
+
+		if s.organization != "" && s.organization != before.organization {
+			p.log.Info("serving an organization", "organization", s.organization)
 		}
 		w.update(ctx)
-		<-ctx.Done()
-	} else {
-		d := &discovery{
-			Provider: p,
-			api:      p.newAPI("", ""),
-			absent:   map[string]bool{},
-			numbers:  numbers{served: -1},
+		if s.discover == "" {
+			<-current.Done()
+		} else {
+			if !strings.EqualFold(s.discover, before.discover) {
+				d = &discovery{Provider: p, absent: map[string]bool{}, numbers: numbers{served: -1}}
+			}
+			d.current, d.api = s, p.newAPI(accountLookup(s.discover), s.app, "")
+			d.run(current, func() { w.update(ctx) })
 		}
-		d.run(ctx, w)
+		before = s
+		cancel()
 	}
 	for _, r := range w.running {
 		<-r.done
@@ -86,85 +98,104 @@ type workers struct {
 	provider *Provider
 	pool     jobs.Pool
 	running  map[jobs.Queue]*running
-	// lastStart is the last time that was given to a worker. It is in the past if
-	// a part of startBurst is left.
-	lastStart time.Time
+	pace     *pace
 }
 
 type running struct {
-	cancel context.CancelFunc
-	done   chan struct{}
+	*worker // not used by others before done is closed, except for its queue
+	cancel  context.CancelFunc
+	done    chan struct{}
 }
 
 // update stops and starts workers so that they match what is served. A queue
 // never has two workers, so its old demand cannot replace the new one, and the
 // old session is closed before the next one opens.
+//
+// A queue that is served with another App gets another worker. It keeps its demand until
+// that one reports it again, because nothing says that it has changed.
 func (w *workers) update(ctx context.Context) {
 	wanted := w.provider.servedQueues()
-	var stopped []jobs.Queue
+	var stopped []*running
 	for id, r := range w.running {
-		if !wanted[id] {
+		if wanted[id] != r.queue {
 			r.cancel()
-			stopped = append(stopped, id)
+			stopped = append(stopped, r)
 		}
 	}
-	for _, id := range stopped {
-		<-w.running[id].done
+	for _, r := range stopped {
+		<-r.done
 	}
 	if ctx.Err() != nil {
 		return // The demand stays as it is when onejob stops.
 	}
-	for _, id := range stopped {
-		delete(w.running, id)
-		w.pool.SetDemand(id, 0)
+	reported := map[jobs.Queue]bool{}
+	for _, r := range stopped {
+		delete(w.running, r.id)
+		if wanted[r.id] == nil {
+			w.pool.SetDemand(r.id, 0)
+		} else {
+			reported[r.id] = r.reported
+		}
 	}
-	for id := range wanted {
+	for id, q := range wanted {
 		if w.running[id] == nil {
-			w.start(ctx, id)
+			w.start(ctx, &worker{
+				queue: q, pool: w.pool, pace: w.pace, answered: time.Now(), reported: reported[id],
+			})
 		}
 	}
 }
 
-func (w *workers) start(ctx context.Context, id jobs.Queue) {
-	q, err := w.provider.servedQueue(id)
-	if err != nil {
-		w.provider.log.Error("cannot serve a queue", "queue", id.Name, "runner_set", id.RunnerSet, "error", err)
-		return
-	}
+func (w *workers) start(ctx context.Context, added *worker) {
 	ctx, cancel := context.WithCancel(ctx)
 	done := make(chan struct{})
-	w.running[id] = &running{cancel: cancel, done: done}
-	begin := w.nextStart()
+	w.running[added.id] = &running{added, cancel, done}
+	begin := w.pace.next()
 	go func() {
 		defer close(done)
 		defer cancel()
-		if sleepUntil(ctx, begin) {
-			(&worker{queue: q, pool: w.pool}).run(ctx)
-		}
+		added.wait(ctx, begin)
+		added.run(ctx)
 	}()
 }
 
-// nextStart returns when the next worker may start. Only first attempts are
-// paced, so that queues that fail cannot hold up others.
-func (w *workers) nextStart() time.Time {
+// pace spreads out the attempts of workers that would otherwise come together: the first
+// ones, and those after the key of the App has changed. Others are not paced, so that
+// queues that fail cannot hold up others.
+type pace struct {
+	mu sync.Mutex
+	// last is the last time that was given out. It is in the past if a part of startBurst
+	// is left.
+	last time.Time
+}
+
+// next returns when the next worker may make an attempt.
+func (p *pace) next() time.Time {
+	p.mu.Lock()
+	defer p.mu.Unlock()
 	now := time.Now()
-	w.lastStart = w.lastStart.Add(startInterval)
-	if earliest := now.Add(-(startBurst - 1) * startInterval); w.lastStart.Before(earliest) {
-		w.lastStart = earliest
+	p.last = p.last.Add(startInterval)
+	if earliest := now.Add(-(startBurst - 1) * startInterval); p.last.Before(earliest) {
+		p.last = earliest
 	}
-	if w.lastStart.Before(now) {
+	if p.last.Before(now) {
 		return now
 	}
-	return w.lastStart
+	return p.last
 }
 
 // worker reports the demand of one queue. Nothing else does while it runs.
 type worker struct {
 	*queue
 	pool jobs.Pool
-	// answered is when GitHub last opened a session or answered a poll.
+	pace *pace
+	// keyChanged is closed if the key of the App has changed since the last attempt began.
+	keyChanged <-chan struct{}
+	// answered is when GitHub last opened a session or answered a poll, or when the
+	// worker was made.
 	answered time.Time
-	// reported is true while the pool has a demand from this worker.
+	// reported is true while the pool has a demand from this worker, or from the one
+	// before it.
 	reported bool
 	// check runs beside the sessions, and the first one starts it.
 	check      sync.WaitGroup
@@ -175,6 +206,7 @@ type worker struct {
 func (w *worker) run(ctx context.Context) {
 	defer w.check.Wait()
 	for ctx.Err() == nil {
+		w.keyChanged = w.app.keyChanged()
 		session, err := w.open(ctx)
 		conflict := errors.Is(err, errConflict)
 		if err == nil {
@@ -194,7 +226,7 @@ func (w *worker) run(ctx context.Context) {
 			delay = w.backoff.next(err)
 		}
 		w.log.Warn("cannot get jobs from GitHub", "error", err, "delay", delay)
-		w.wait(ctx, delay)
+		w.wait(ctx, time.Now().Add(delay))
 	}
 }
 
@@ -276,6 +308,7 @@ func (q *queue) checkGroup(ctx context.Context, group int) {
 func (w *worker) listen(ctx context.Context, session *scaleset.MessageSessionClient) error {
 	last := 0
 	for {
+		w.keyChanged = w.app.keyChanged()
 		// GitHub does not show the jobs above this number. One more than the pool can
 		// take lets it see that a job waits.
 		capacity := w.pool.Capacity(w.id) + 1
@@ -342,20 +375,37 @@ func (b *backoff) next(err error) time.Duration {
 	return delay
 }
 
-// wait also gives up the demand when it gets too old. Until then it is kept,
+// wait waits for the next attempt. If the key of the App has changed, that may be the fix
+// for the last error, so the attempt comes as soon as the pace allows it.
+//
+// It also gives up the demand when it gets too old. Until then it is kept,
 // because the pool soon deletes machines when it falls. But a repository that
 // never answers again must not hold machines forever. The next session reports
 // the demand again. A worker that never had a session has nothing to give up.
-func (w *worker) wait(ctx context.Context, delay time.Duration) {
-	end := time.Now().Add(delay)
-	if old := w.answered.Add(keepDemand); w.reported && !old.After(end) {
-		if !sleepUntil(ctx, old) {
+func (w *worker) wait(ctx context.Context, end time.Time) {
+	for {
+		until, old := end, w.answered.Add(keepDemand)
+		givesUp := w.reported && !old.After(end)
+		if givesUp {
+			until = old
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-w.keyChanged:
+			w.keyChanged, w.backoff = nil, 0
+			if turn := w.pace.next(); turn.Before(end) {
+				end = turn
+			}
+			continue
+		case <-time.After(time.Until(until)):
+		}
+		if !givesUp {
 			return
 		}
 		w.reported = false
 		w.pool.SetDemand(w.id, 0)
 	}
-	sleepUntil(ctx, end)
 }
 
 // sleepUntil returns false if ctx ended first.

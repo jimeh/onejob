@@ -264,14 +264,22 @@ func (d *Driver) callAt(
 // send sends a request once. It returns the time of the answer by the clock of Krystal,
 // or the zero Time if the answer does not show it.
 //
-// It notes every change of a security group, before and after the request, because
-// nobody knows when in between it was made. It counts even if the answer is lost.
+// It sends no change of a group once another driver has taken over. It notes every change
+// of a security group, before and after the request, because nobody knows when in between
+// it was made. It counts even if the answer is lost.
 func (d *Driver) send(
 	ctx context.Context, operation string, req *katapult.Request, answer any,
 ) (time.Time, error) {
-	if req.Method != http.MethodGet && strings.Contains(req.URL.Path, pathSecurityGroups) {
-		d.noteChange()
-		defer d.noteChange()
+	if req.Method != http.MethodGet {
+		security := strings.Contains(req.URL.Path, pathSecurityGroups)
+		if security || strings.Contains(req.URL.Path, pathMachineGroups) {
+			if err := d.beginChange(security); err != nil {
+				return time.Time{}, err
+			}
+		}
+		if security {
+			defer d.noteChange()
+		}
 	}
 	resp, err := d.client.Do(ctx, req, answer)
 	switch {

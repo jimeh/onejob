@@ -4,6 +4,7 @@ package pool
 import (
 	"context"
 	"log/slog"
+	"slices"
 	"sync"
 	"time"
 
@@ -17,18 +18,22 @@ const maxDemand = 1_000_000
 
 // Pool decides how many machines exist and which queue gets one.
 type Pool struct {
-	cfg     Config
-	log     *slog.Logger
-	started time.Time // when Run was called
-
+	log   *slog.Logger
 	wake  chan struct{}
 	calls sync.WaitGroup
 
 	// mu guards everything below. It is never held during a call to a provider,
-	// so SetDemand and Capacity always return at once.
+	// so SetDemand and Capacity always return at once. The only exception is
+	// SetupScript, which returns at once too.
 	mu       sync.Mutex
-	services []*service
+	cfg      Config
+	started  time.Time  // when Run was called
+	look     bool       // the next turn lists all machines
+	services []*service // also those that were removed and may still have machines
 	sets     []*set
+	// removed has the runner sets that were in the config before. Their machines may
+	// have a runner, and only the jobs provider can tell.
+	removed  []*set
 	machines []*machine // in the order in which they became known
 	queues   []*queue   // only those that have jobs or a machine, or failed recently
 	places   int        // the last place given out in the line of queues
@@ -38,9 +43,15 @@ type Pool struct {
 type service struct {
 	name, tag     string
 	provider      compute.Provider
+	place         string
 	max           int
 	createTimeout time.Duration
 	used          bool // a runner set has a target on it
+	// removed is set while the config only has the service because it may still have
+	// machines. No runner set uses it then.
+	removed bool
+	// since is when the service was added, removed, or last used.
+	since time.Time
 
 	listing bool // a List is in progress
 	listed  bool // a List has succeeded
@@ -61,15 +72,30 @@ type set struct {
 	min, max  int
 	targets   []*target
 	services  []*service // those of the targets, without repetition
+	// former has services that the set had targets on before, whose first List had not
+	// ended when the config changed. They may still show machines of the set.
+	former []*service
+	// setupScript is for new machines.
+	setupScript string
+	// removed is set if the set is not in the config anymore. It then has no targets, no
+	// services, and no min and max.
+	removed bool
 	// failedAt is when a machine of any target last failed to work.
 	failedAt time.Time
 }
 
+// answered reports whether the first List has ended, successfully or not.
+func (s *service) answered() bool { return s.listed || !s.failingSince.IsZero() }
+
 // target is what the pool knows about a target of one runner set. Another set
 // with the same target has its own, because the setup script can be what fails.
+//
+// It is replaced if its description or the setup script of the set changes. A machine is
+// therefore only used if its target is still one of its set.
 type target struct {
-	service *service
-	variant string
+	service     *service
+	variant     string
+	description string // what a new machine is like
 	// failedAt is when a machine of this target last failed to work. It is zero if
 	// none did, or if the failure was forgotten.
 	failedAt time.Time
@@ -111,34 +137,26 @@ type waited struct {
 
 // New returns a pool that does nothing until Run is called.
 func New(cfg Config) (*Pool, error) {
-	if err := cfg.setDefaults(); err != nil {
-		return nil, err
-	}
-	services, err := newServices(cfg)
+	services, sets, err := read(&cfg)
 	if err != nil {
 		return nil, err
 	}
-	sets, err := newSets(cfg, services)
-	if err != nil {
-		return nil, err
-	}
-	return &Pool{
-		cfg:      cfg,
-		log:      cfg.Logger,
-		wake:     make(chan struct{}, 1),
-		services: services,
-		sets:     sets,
-	}, nil
+	p := &Pool{log: cfg.Logger, wake: make(chan struct{}, 1)}
+	p.apply(cfg, services, sets)
+	return p, nil
 }
 
 // Run manages the machines until ctx is canceled, and then returns once the
 // calls in progress have ended. It leaves all machines as they are, so that the
 // next process can take over. It must be called only once.
 func (p *Pool) Run(ctx context.Context) {
+	defer p.warnRemoved()
 	defer p.calls.Wait()
 
+	p.mu.Lock()
 	p.started = time.Now()
 	ticker := time.NewTicker(p.cfg.Interval)
+	p.mu.Unlock()
 	defer ticker.Stop()
 
 	look := true
@@ -159,6 +177,8 @@ func (p *Pool) turn(ctx context.Context, look bool) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 
+	look = look || p.look
+	p.look = false
 	for _, s := range p.services {
 		if look && !s.listing {
 			p.list(ctx, s)
@@ -217,7 +237,7 @@ func (p *Pool) capacity(provider string, id jobs.Queue) int {
 	defer p.mu.Unlock()
 
 	s := p.set(provider, id.RunnerSet)
-	if s == nil {
+	if s == nil || s.removed {
 		return 0
 	}
 	room := 0
@@ -273,10 +293,15 @@ func (p *Pool) wakeUp() {
 	}
 }
 
+// set returns a runner set, also one that was removed.
 func (p *Pool) set(provider, name string) *set {
-	for _, s := range p.sets {
-		if s.provider == provider && s.name == name {
-			return s
+	return p.findSet(func(s *set) bool { return s.provider == provider && s.name == name })
+}
+
+func (p *Pool) findSet(match func(*set) bool) *set {
+	for _, sets := range [][]*set{p.sets, p.removed} {
+		if i := slices.IndexFunc(sets, match); i >= 0 {
+			return sets[i]
 		}
 	}
 	return nil

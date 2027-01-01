@@ -188,7 +188,7 @@ Create an **API token** with these scopes:
 - `tasks:read`
 
 These two are optional. With them, onejob checks the packages and disk templates
-in the config when it starts:
+in the config when it starts, and when they change:
 
 - `virtual_machine_packages:read`
 - `disk_templates:read`
@@ -301,7 +301,8 @@ onejob create the groups instead:
 1. Run the new version with `group` until the machines that the older version
    made are gone. That takes at most as long as `max_lifetime`, which is 12
    hours by default. Without `group`, onejob does not recognize them.
-2. Give the token the scopes above, remove `group`, and start onejob again.
+2. Give the token the scopes above, remove `group`, and restart onejob. It does
+   not accept this change while it runs.
 3. Delete the old groups once the virtual machine group is empty.
 
 To go back to a version that requires `group`, set it to the ID of the group
@@ -319,10 +320,10 @@ ssh-keygen -t ed25519 -N '' -f ~/.config/onejob/ssh_key
 ```
 
 Keep a copy of this file in a safe place, and never replace it while there are
-machines. With another key, onejob cannot reach the machines that exist. Without
-a `group` in the config, it does not recognize them either, and never deletes
-them. With a `group`, it still deletes those in the group once they ended. See
-[Lost SSH key](#lost-ssh-key).
+machines. onejob refuses another key while it runs. After a start with one,
+onejob cannot reach the machines that exist. Without a `group` in the config, it
+does not recognize them either, and never deletes them. With a `group`, it still
+deletes those in the group once they ended. See [Lost SSH key](#lost-ssh-key).
 
 ## Config
 
@@ -366,18 +367,24 @@ you forgot.
 bin/onejob run --config ~/.config/onejob/onejob.yaml
 ```
 
-The log goes to stderr. After a few seconds, it should say `listening for jobs`
-for each repository and runner set, or once for each runner set of an
-organization, and have no lines with `WARN` or `ERROR`. If it says
-`check the client ID and the private key`, also check the name in the config,
-the permissions of the App and where it is installed.
+The log goes to stderr. After a few seconds, it should have no lines with `WARN`
+or `ERROR`, and two signs that everything works:
 
-onejob has then reached GitHub and Krystal, and created its groups there. If a
-setting for Krystal is wrong, an error names it and its value. onejob goes on
-after such an error, so correct the setting and start it again. Without the two
-optional scopes, a wrong package or disk template only shows when onejob creates
-a machine, which with a `min` of 0 is when the first job waits. The log then
-says `cannot create machine` with a reason.
+- `listening for jobs` comes from GitHub, for each repository and runner set, or
+  once for each runner set of an organization.
+- `the virtual machine group and the security group are ready` comes from
+  Krystal, for each compute config without a `group`. With a `group`, there is
+  no such line.
+
+If the log says `check the client ID and the private key`, also check the name
+in the config, the permissions of the App and where it is installed.
+
+If a setting for Krystal is wrong, an error names it and its value. onejob goes
+on after such an error, so correct the setting and
+[apply the change](#applying-a-change). Without the two optional scopes, a wrong
+package or disk template only shows when onejob creates a machine, which with a
+`min` of 0 is when the first job waits. The log then says
+`cannot create machine` with a reason.
 
 The names of the runner sets are what workflows use in `runs-on`. To try it, put
 this into the file `.github/workflows/onejob.yml` in one of the repositories:
@@ -395,15 +402,41 @@ The first job waits about 3 minutes, because its machine has to boot and to
 install Docker. With a `min` of 1 or more, onejob keeps idle machines ready,
 which cost money all the time.
 
-onejob reads its config and all secrets when it starts, for now. To apply a
-change, stop it and start it again.
+### Applying a change
+
+After a change of the config or of a file with a secret, check the config and
+tell onejob to read it again:
+
+```sh
+bin/onejob check --config ~/.config/onejob/onejob.yaml && pkill -HUP -x onejob
+```
+
+With systemd, as described below, use `sudo systemctl reload onejob` in place of
+`pkill`. The log then says `the new config is in use` with the settings that
+changed. If it says `the new config is not used, and the old one stays in use`,
+it also has the reason. Correct that before onejob starts again. With most
+mistakes, it does not start, but it does with these:
+
+- With another SSH key, onejob cannot reach the machines from before. It only
+  finds those in a `group` from the config.
+- With another `organization` for a compute config, it finds none of them.
+- With another `group` or without one, it still finds those that have the tag of
+  this SSH key. Machines from a version without such tags, or from before the
+  SSH key changed, are only found in a `group` from the config.
+
+Machines that onejob does not find stay and cost money until you delete them.
+
+Jobs go on, and there is no need to wait for them.
+[Configuration](configuration.md#applying-a-change) says what needs more care. A
+new version of onejob needs a restart.
 
 ### Keep it running
 
 onejob stays in the foreground. If you close its terminal, it goes on without a
-visible log, and `pkill -TERM -x onejob` stops it. To start it with the computer
-and to keep its log, let systemd run it. Stop the one in the terminal first, and
-then run this in the Git checkout:
+visible log, and `pkill -TERM -x onejob` stops it. The terminal sends the signal
+SIGHUP when it closes, so onejob also reads its config again. To start it with
+the computer and to keep its log, let systemd run it. Stop the one in the
+terminal first, and then run this in the directory of onejob:
 
 ```sh
 sudo tee /etc/systemd/system/onejob.service > /dev/null <<EOF
@@ -415,6 +448,7 @@ After=network-online.target
 [Service]
 User=$USER
 ExecStart=$PWD/bin/onejob run --config $HOME/.config/onejob/onejob.yaml
+ExecReload=/bin/kill -HUP \$MAINPID
 Restart=on-failure
 RestartSec=10
 TimeoutStopSec=3min
@@ -426,8 +460,11 @@ sudo systemctl daemon-reload
 sudo systemctl enable --now onejob
 ```
 
-`journalctl -u onejob -f` shows the log, and `sudo systemctl restart onejob`
-applies a change of the config.
+`journalctl -u onejob -f` shows the log, and `sudo systemctl reload onejob`
+applies a change of the config. After an update of onejob, use
+`sudo systemctl restart onejob` instead. If your unit is from before this
+command worked, add the line with `ExecReload`, run
+`sudo systemctl daemon-reload`, and restart onejob once.
 
 ### Stopping
 

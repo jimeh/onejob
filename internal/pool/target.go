@@ -28,7 +28,12 @@ func (p *Pool) avoided(t *target, now time.Time) bool {
 // The attempt used up the turn of the queues that wait, unless there is a good
 // target for which they can wait. Broken targets would otherwise keep the first
 // place in the line, and all others could never use the place that they share.
+//
+// A target that the set does not have anymore says nothing about those that it has.
 func (p *Pool) fail(s *set, t *target, now time.Time) {
+	if !slices.Contains(s.targets, t) {
+		return
+	}
 	if !p.avoided(t, now) {
 		t.failures++
 	}
@@ -51,17 +56,21 @@ func (p *Pool) down(s *service, now time.Time) bool {
 	return !s.failingSince.IsZero() && now.Sub(s.failingSince) >= p.cfg.RetireAfter
 }
 
-// held reports whether a runner set must wait after a restart, because one of its
-// queues may already have a machine for its job, or because the set may already
-// have as many machines as it can.
+// unseen reports whether a runner set may have machines that no List has shown yet. A
+// service that cannot be listed only counts if the set has a maximum and still uses it.
+// Otherwise one that is gone for good would stop the set forever.
+func (s *set) unseen() bool {
+	return slices.ContainsFunc(s.services, func(service *service) bool {
+		return !service.answered() || !service.listed && s.max > 0
+	}) || slices.ContainsFunc(s.former, func(service *service) bool { return !service.answered() })
+}
+
+// held reports whether a runner set must wait after a restart or a change of the config,
+// because one of its queues may already have a machine for its job, or because the set may
+// already have as many machines as it can.
 func (p *Pool) held(s *set) bool {
-	for _, service := range s.services {
-		switch {
-		case !service.listed && service.failingSince.IsZero():
-			return true // The first List has not ended.
-		case !service.listed && s.max > 0:
-			return true
-		}
+	if s.unseen() {
+		return true
 	}
 	// The first check of a machine that List found settles whether it runs the job
 	// that a queue seems to wait for, or sets retryAt if it could not tell.
@@ -105,10 +114,11 @@ func (p *Pool) usable(s *set, now time.Time) (good, old, recent []*target) {
 }
 
 // resting keeps a creation or a build that always fails from being repeated at
-// once. A machine that cannot be deleted for long does not hold up a job.
+// once. A machine that cannot be deleted for long does not hold up a job. Neither does
+// one that another provider created, because what has changed may be the fix.
 func (p *Pool) resting(t *target, now time.Time) bool {
 	return now.Before(t.restUntil) || slices.ContainsFunc(p.machines, func(m *machine) bool {
-		return m.target == t && m.failed && m.phase == deleting &&
+		return m.target == t && m.failed && m.phase == deleting && m.creator == t.service.provider &&
 			now.Sub(m.since) < p.cfg.ReadyTimeout
 	})
 }
@@ -119,8 +129,12 @@ func (p *Pool) resting(t *target, now time.Time) bool {
 // success they keep their order, so that all of them get a turn.
 //
 // A target still rests after a creation that failed. A machine that was created
-// before does not prove that another one can be.
+// before does not prove that another one can be. One that is outdated proves nothing
+// about the targets that the set has now.
 func (p *Pool) succeeded(m *machine, now time.Time) {
+	if m.outdated() {
+		return
+	}
 	m.target.failures = 0
 	for _, t := range m.set.targets {
 		if !p.avoided(t, now) {

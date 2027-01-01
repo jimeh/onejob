@@ -17,7 +17,8 @@ import (
 
 // fakeMachines are ready as soon as they are created.
 type fakeMachines struct {
-	github *fakeGitHub // has the events
+	github *fakeGitHub   // has the events
+	slow   time.Duration // how long it takes to create a machine
 
 	mu       sync.Mutex
 	machines []compute.Machine
@@ -27,6 +28,7 @@ type fakeMachines struct {
 func (f *fakeMachines) CreateTimeout() time.Duration { return 0 }
 
 func (f *fakeMachines) Create(_ context.Context, r compute.CreateRequest) (compute.Machine, error) {
+	time.Sleep(f.slow)
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	m := compute.Machine{ID: r.Name, Name: r.Name, State: compute.StateRunning, CreatedAt: time.Now()}
@@ -64,8 +66,12 @@ func (f *fakeMachines) Start(_ context.Context, m compute.Machine, queue string,
 
 // runPool runs a real pool with the provider until stop is called.
 func (f *fakeGitHub) runPool(provider *Provider, machines *fakeMachines) (stop func()) {
-	f.t.Helper()
-	p, err := pool.New(pool.Config{
+	_, stop = f.runPoolWith(provider, f.poolConfig(provider, machines))
+	return stop
+}
+
+func (f *fakeGitHub) poolConfig(provider *Provider, machines *fakeMachines) pool.Config {
+	return pool.Config{
 		Compute: map[string]pool.Compute{"one": {Provider: machines, Max: 5}},
 		Jobs: map[string]pool.Jobs{"github": {
 			Provider: provider,
@@ -74,7 +80,12 @@ func (f *fakeGitHub) runPool(provider *Provider, machines *fakeMachines) (stop f
 			},
 		}},
 		Logger: slog.New(slog.NewTextHandler(&f.log, nil)),
-	})
+	}
+}
+
+func (f *fakeGitHub) runPoolWith(provider *Provider, cfg pool.Config) (p *pool.Pool, stop func()) {
+	f.t.Helper()
+	p, err := pool.New(cfg)
 	if err != nil {
 		f.t.Fatal(err)
 	}
@@ -82,7 +93,7 @@ func (f *fakeGitHub) runPool(provider *Provider, machines *fakeMachines) (stop f
 	var running sync.WaitGroup
 	running.Go(func() { p.Run(ctx) })
 	running.Go(func() { _ = provider.Run(ctx, p.For("github")) })
-	return func() {
+	return p, func() {
 		cancel()
 		running.Wait()
 	}

@@ -29,7 +29,8 @@ const (
 )
 
 const (
-	pathMachineGroup      = "virtual_machine_groups/virtual_machine_group"
+	pathMachineGroups     = "virtual_machine_groups"
+	pathMachineGroup      = pathMachineGroups + "/virtual_machine_group"
 	pathSecurityGroups    = "security_groups"
 	pathSecurityGroup     = pathSecurityGroups + "/security_group"
 	pathSecurityGroupRule = pathSecurityGroups + "/rules/security_group_rule"
@@ -73,6 +74,10 @@ func (d *Driver) groupName() string {
 // wait gets the result of an attempt that ended meanwhile, also if it failed. But if it
 // failed after its own caller had no time left, the next caller makes another attempt.
 //
+// It fails once another driver has taken over, also if that happens meanwhile. A new driver
+// first waits for the requests for machines that the old one was sending, because those must
+// not come between a change of the security group and the moment when it is in force.
+//
 // A success is not enough to request a machine, see readyGroup.
 func (d *Driver) prepare(ctx context.Context) (prepared, error) {
 	began := time.Now()
@@ -81,6 +86,12 @@ func (d *Driver) prepare(ctx context.Context) (prepared, error) {
 		defer func() { <-d.preparing }()
 	case <-ctx.Done():
 		return prepared{}, fmt.Errorf("krystal: waiting for the groups: %w", ctx.Err())
+	}
+	if err := d.superseded(); err != nil {
+		return prepared{}, err
+	}
+	if err := d.awaitOldRequests(ctx); err != nil {
+		return prepared{}, err
 	}
 	if last := d.prepared; last.ended.After(began) ||
 		last.err == nil && !last.changed && time.Since(last.ended) < preparedFor {
@@ -130,6 +141,21 @@ func (d *Driver) readyGroup(ctx context.Context) (string, error) {
 			return "", fmt.Errorf("krystal: waiting for the security group to be in force: %w", err)
 		}
 	}
+}
+
+// beginChange must come right before each request that changes a group. It returns an error
+// if another driver has taken over, and otherwise notes a change of a security group.
+func (d *Driver) beginChange(security bool) error {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.latest != d {
+		return errSuperseded
+	}
+	if security {
+		d.changed = time.Now()
+		d.changes++
+	}
+	return nil
 }
 
 // noteChange notes that a change of the security group may be made right now.
@@ -217,7 +243,7 @@ func (d *Driver) makeMachineGroup(ctx context.Context) (string, error) {
 	var found struct {
 		Groups []machineGroup `json:"virtual_machine_groups"`
 	}
-	err := d.call(ctx, operation, get(pathOrganization+"virtual_machine_groups",
+	err := d.call(ctx, operation, get(pathOrganization+pathMachineGroups,
 		url.Values{"organization[id]": {d.cfg.Organization}}), &found)
 	if err != nil {
 		return "", err

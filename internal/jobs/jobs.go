@@ -30,6 +30,10 @@ type Provider interface {
 	// does not belong to a queue yet. It must not contain credentials, because the
 	// compute service and every job can read it. Services limit the size of what a
 	// machine gets when it is created, so keep it small.
+	//
+	// It must return at once and must not call the Pool. If the configuration changes
+	// while onejob runs, the pool calls it again, and replaces the machines that no
+	// queue got yet if the script is another one.
 	SetupScript(runnerSet string) string
 
 	// NewRunner prepares a runner that takes exactly one job from the queue and
@@ -58,8 +62,12 @@ type Provider interface {
 	//
 	// After a restart, the name of the queue comes from the machine, where a job
 	// with root access could have changed it. The provider must not trust it, and
-	// returns an error if it does not serve a queue of that name. The runner set
-	// does not come from the machine.
+	// returns an error if it never served a queue of that name since it started. The
+	// runner set does not come from the machine.
+	//
+	// A provider whose configuration can change while it runs must still answer for
+	// queues and runner sets that it does not serve anymore. Otherwise their runners
+	// that wait would hold their machines.
 	RemoveRunner(ctx context.Context, queue Queue, name string) (bool, error)
 }
 
