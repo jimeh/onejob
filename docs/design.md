@@ -311,8 +311,8 @@ lasts for 5 minutes:
 - A jobs provider gets no answer at all from its CI system. One queue that works
   is enough. The time begins with the last answer, or with the first request for
   the queues that it serves now if that was later. A wait before that, such as
-  during a slow start, does not count. Neither does a repository that GitHub
-  refuses while others still wait for their first request.
+  during a slow start, does not count. A repository that fails although GitHub
+  answered another one since then only counts if all others fail too.
 
 Once onejob stops, it asks no service anymore, and the silence after that is no
 outage, here and in the status. An outage from before the stop is still shown.

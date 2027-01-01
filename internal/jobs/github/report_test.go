@@ -76,39 +76,21 @@ func TestReportSlowStartAgain(t *testing.T) {
 		}
 		return names
 	}
-	// GitHub always refuses this one, which says nothing about the others.
-	const refused = "octo/refused"
 	for name, tt := range map[string]struct {
 		at, back time.Duration // of the change, and of the end of a break if there is one
 		change   func(cfg *Config)
-		refused  bool // whether there is also a repository that is refused
 	}{
 		"another App":               {at: time.Second, change: func(cfg *Config) { cfg.ClientID = "other" }},
 		"other repositories":        {at: time.Second, change: func(cfg *Config) { cfg.Repositories = names("new") }},
 		"retired for a moment":      {at: time.Second, back: 2 * time.Second},
 		"retired for a long time":   {at: 20 * time.Minute, back: time.Hour},
 		"another App after a while": {at: time.Hour, change: func(cfg *Config) { cfg.ClientID = "other" }},
-		"all that work are replaced during the start": {at: 6 * time.Minute, refused: true, change: func(cfg *Config) {
-			cfg.Repositories = append(names("new"), refused)
-		}},
-		"all that work are replaced after a while": {at: time.Hour, refused: true, change: func(cfg *Config) {
-			cfg.Repositories = append(names("new"), refused)
-		}},
 	} {
 		t.Run(name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				f := newFake(t)
-				f.answer = func(_ string, r *http.Request) (*http.Response, error) {
-					if strings.Contains(r.URL.Path, refused) {
-						return response(http.StatusNotFound, ""), nil
-					}
-					return nil, nil
-				}
 				cfg := f.config()
 				cfg.Repositories = names("old")
-				if tt.refused {
-					cfg.Repositories = append([]string{refused}, cfg.Repositories...)
-				}
 				p := f.provider(cfg)
 				defer f.run(p)()
 				f.after(tt.at)
@@ -126,9 +108,69 @@ func TestReportSlowStartAgain(t *testing.T) {
 					f.after(began + at)
 				}
 				for _, name := range cfg.Repositories {
-					if q := reports(p)[name]; q.Connected == (name == refused) {
-						t.Errorf("%s: %+v", name, q)
+					if q := reports(p)[name]; !q.Connected {
+						t.Errorf("%s is not connected: %+v", name, q)
 					}
+				}
+			})
+		})
+	}
+}
+
+// The refused one is the only one that has asked for a while. Its failure is the newest thing
+// that is known, but it still says nothing about GitHub.
+func TestReportRefusedAmongNew(t *testing.T) {
+	const refused = "octo/refused"
+	for name, tt := range map[string]struct {
+		later time.Duration // between the refusal and the change
+		added int           // how many repositories replace those that work
+	}{
+		"right after the refusal": {0, 120},
+		// It is the last one that waits, and then the only other one that asks.
+		"by a single one": {10 * time.Second, 1},
+	} {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				f := newFake(t)
+				f.answer = func(request string, r *http.Request) (*http.Response, error) {
+					if strings.Contains(r.URL.Path, refused) {
+						return response(http.StatusNotFound, ""), nil
+					}
+					if request == "open session" {
+						sleepUntil(r.Context(), time.Now().Add(2*time.Second))
+					}
+					return nil, nil
+				}
+				cfg := f.config()
+				cfg.Repositories = []string{refused}
+				for i := range 120 {
+					cfg.Repositories = append(cfg.Repositories, fmt.Sprintf("octo/old-%d", i))
+				}
+				p := f.provider(cfg)
+				defer f.run(p)()
+				at := time.Duration(0)
+				// The order is random. Without any answer, the refusal would be all that is known.
+				answered := func() bool {
+					for _, q := range reports(p) {
+						if q.Connected {
+							return true
+						}
+					}
+					return false
+				}
+				for ; reports(p)[refused].Failing.IsZero() || !answered(); at += 100 * time.Millisecond {
+					f.after(at)
+				}
+				at += tt.later
+				f.after(at)
+				cfg.Repositories = []string{refused}
+				for i := range tt.added {
+					cfg.Repositories = append(cfg.Repositories, fmt.Sprintf("octo/new-%d", i))
+				}
+				p.Update(f.provider(cfg))
+				for end := at + 7*time.Minute; at < end; at += time.Second {
+					f.after(at)
+					f.wantReachable(p, fmt.Sprintf("at %v", at), -1)
 				}
 			})
 		})

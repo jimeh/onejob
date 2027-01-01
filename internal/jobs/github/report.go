@@ -29,9 +29,9 @@ func (p *Provider) Report() jobs.Report {
 	defer p.mu.Unlock()
 	now := time.Now()
 	var r jobs.Report
-	// first is when a worker first asked. firstSound is the same without the queues that
-	// failed already when GitHub last answered another one, so that their own failure says
-	// nothing about GitHub.
+	// first is when a worker first asked. firstSound is the same without the queues that fail
+	// although GitHub has answered another one since they last worked, because that can be
+	// their own fault.
 	var first, firstSound time.Time
 	waiting := false // whether a worker has not asked yet
 	for _, s := range p.serving {
@@ -42,7 +42,7 @@ func (p *Provider) Report() jobs.Report {
 				waiting = true
 			} else {
 				first = earliest(first, q.seen.asked)
-				if q.seen.failing.IsZero() || !q.seen.failing.Before(p.answered) {
+				if q.seen.failing.IsZero() || !q.seen.answered.Before(p.answered) {
 					firstSound = earliest(firstSound, q.seen.asked)
 				}
 			}
@@ -56,8 +56,9 @@ func (p *Provider) Report() jobs.Report {
 			r.Queues = append(r.Queues, report)
 		}
 	}
-	if waiting {
-		first = firstSound // Those that wait can still show that GitHub works.
+	// The others only count if they are all that there is.
+	if waiting || !firstSound.IsZero() {
+		first = firstSound
 	}
 	silent := first
 	if p.answered.After(first) {
