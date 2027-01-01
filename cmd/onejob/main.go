@@ -23,6 +23,7 @@ Usage:
 
   onejob run --config FILE    Run the daemon until it gets SIGINT or SIGTERM.
   onejob check --config FILE  Check the config file without any request.
+  onejob version              Show the version.
   onejob help                 Show this help.
 
 The name of FILE must end in .yaml, .yml or .toml.
@@ -68,6 +69,11 @@ func parseArgs(args []string) (command, string, error) {
 	switch args[0] {
 	case "help", "-h", "-help", "--help":
 		return nil, "", flag.ErrHelp
+	case "version", "-version", "--version":
+		if len(args) > 1 {
+			return nil, "", fmt.Errorf("unexpected argument %q", args[1])
+		}
+		return printVersion, "", nil
 	case "run":
 		c = run
 	case "check":

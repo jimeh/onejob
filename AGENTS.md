@@ -37,11 +37,18 @@ it in the same change when behavior or a provider interface changes.
   annotations and group names at Krystal must stay compatible, because a new
   version finds machines and groups of an older one.
 - CI for this repository stays on GitHub-hosted runners.
+- Merging the pull request of release-please publishes a release. Never do that,
+  and never make a tag or change a release, unless the user asked for it.
+- The title of a pull request decides the next version and is its line in the
+  changelog. See [docs/releasing.md](docs/releasing.md).
 
 ## Commands
 
 - `mise run setup` installs the tools and git hooks.
-- `mise run check` runs everything that CI runs. Run it before handing off.
+- `mise run check` runs everything that CI runs, except for the build of a
+  release. Run it before handing off.
+- `mise run release:snapshot` builds the files of a release into `dist/` and
+  publishes nothing. Run it after a change of `.goreleaser.yaml`.
 - `mise run format` formats all files.
 
 `mise.toml` limits tools to a major version and `mise.lock` pins the exact one.

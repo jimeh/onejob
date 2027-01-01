@@ -4,8 +4,7 @@ Every VM has one job. onejob is a small daemon that creates a fresh virtual
 machine for each CI job, and deletes it when the job is done.
 
 > **Status:** early development. onejob runs jobs of GitHub Actions on virtual
-> machines at Krystal Cloud. There is no release yet, and settings can still
-> change.
+> machines at Krystal Cloud. Settings can still change between versions.
 
 ## Goals
 
@@ -22,9 +21,11 @@ machine for each CI job, and deletes it when the job is done.
 ```sh
 onejob check --config onejob.yaml  # Check the config, without any request.
 onejob run --config onejob.yaml    # Run the daemon.
+onejob version                     # Show the version.
 ```
 
-- [Setup](docs/setup.md) goes from nothing to a running daemon.
+- [Setup](docs/setup.md) goes from nothing to a running daemon. It installs a
+  release, or builds onejob from source.
 - [Configuration](docs/configuration.md) describes every setting.
 - There are complete examples in [YAML](docs/examples/onejob.yaml) and
   [TOML](docs/examples/onejob.toml).
@@ -56,6 +57,11 @@ mise run setup  # Install the tools and git hooks.
 mise run check  # Run everything that CI runs.
 mise run build  # Build bin/onejob.
 ```
+
+The title of a pull request must be a
+[conventional commit](https://www.conventionalcommits.org), because versions and
+the changelog come from it. [docs/releasing.md](docs/releasing.md) describes how
+a release is made.
 
 The tests of the SSH provider run small machines in Docker containers, and those
 of the scripts for GitHub run in a container too. Without Docker they are

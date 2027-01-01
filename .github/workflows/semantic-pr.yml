@@ -1,0 +1,28 @@
+name: semantic-pr
+
+# The title of a pull request becomes the commit on main, which release-please
+# makes the version and the changelog from.
+on:
+  pull_request:
+    types: [opened, edited, synchronize, reopened]
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+permissions: {}
+
+jobs:
+  semantic-pr:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - env:
+          TITLE: ${{ github.event.pull_request.title }}
+        run: |
+          types='build|chore|ci|docs|feat|fix|perf|refactor|revert|style|test'
+          if [[ ! $TITLE =~ ^($types)(\([a-z0-9._/-]+\))?!?:\ [^\ ] ]]; then
+            echo "The title must be a conventional commit, such as \"fix: delete machines once\"." >&2
+            echo "It can start with: ${types//|/, }" >&2
+            exit 1
+          fi

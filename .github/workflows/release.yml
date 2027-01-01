@@ -1,0 +1,130 @@
+name: release
+
+# Builds onejob and tries it on every platform. With a tag, it then adds the files
+# to the draft that release-please made, and publishes that. In a pull request it
+# only builds and tries, as a rehearsal. See docs/releasing.md.
+on:
+  pull_request:
+  workflow_call:
+    inputs:
+      tag:
+        description: The tag of the version
+        type: string
+        required: true
+  # Repairs a release that failed.
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: The tag of the version, such as v1.2.3
+        type: string
+        required: true
+
+# Not with github.workflow, which is the name of the caller if there is one.
+concurrency:
+  group: release-${{ inputs.tag || github.event.pull_request.number }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions: {}
+
+env:
+  MISE_LOCKED: "true"
+  TAG: ${{ inputs.tag }}
+
+jobs:
+  build:
+    if: github.event_name == 'pull_request' || github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    env:
+      # mise would otherwise install all other tools before it runs one.
+      MISE_EXEC_AUTO_INSTALL: "false"
+      MISE_TASK_RUN_AUTO_INSTALL: "false"
+    outputs:
+      commit: ${{ steps.commit.outputs.commit }}
+      artifact: ${{ steps.upload.outputs.artifact-id }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      # Nothing of the tag runs before this has found that it is a version of main.
+      - id: commit
+        if: inputs.tag
+        run: |
+          commit=$(scripts/release.sh commit "$TAG")
+          git checkout --detach "$commit"
+          echo "commit=$commit" >>"$GITHUB_OUTPUT"
+      # Nothing of a release comes from a cache, which other runs can write.
+      - uses: jdx/mise-action@c722c743dbd892aaee8cd40b27c07c71f159aa28 # v5.7.0
+        with:
+          version: 2026.12.12
+          install_args: go goreleaser
+          cache: false
+      - if: ${{ !inputs.tag }}
+        run: mise run release:snapshot
+      - if: inputs.tag
+        env:
+          GORELEASER_CURRENT_TAG: ${{ inputs.tag }}
+        run: mise exec -- goreleaser release --clean --skip=publish
+      - id: upload
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release
+          path: |
+            dist/*.tar.gz
+            dist/checksums.txt
+          if-no-files-found: error
+          retention-days: 7
+
+  # The scripts of this job and the next one are those of main and not of the
+  # version, so that a mistake in them can be repaired there.
+  #
+  # Both jobs get the files by the ID of the artifact, so that nothing else can
+  # take its place.
+  test:
+    needs: build
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, ubuntu-24.04-arm, macos-latest, macos-15-intel]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.build.outputs.artifact }}
+          path: dist
+      - run: scripts/release.sh test dist "$TAG"
+
+  # The only job that can write, so it runs nothing that was built.
+  publish:
+    needs: [build, test]
+    if: inputs.tag && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write # to add the files and publish the draft
+      id-token: write # to sign the attestations as this workflow
+      attestations: write # to store them
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.build.outputs.artifact }}
+          path: dist
+      - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-checksums: dist/checksums.txt
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          COMMIT: ${{ needs.build.outputs.commit }}
+        run: scripts/release.sh publish dist "$TAG" "$COMMIT"

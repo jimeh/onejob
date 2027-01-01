@@ -11,11 +11,53 @@ the machines that it creates. Nothing has to reach it from outside. It needs a
 fixed public IPv4 address, because the machines only let that address in.
 
 Run all commands on this page on that computer, and those with `bin/onejob` in
-the directory of the Git checkout.
+the directory of onejob, which the next section creates.
 
-## Build onejob
+## Install onejob
 
-There is no release yet, so you build it yourself. First
+Install a [release](https://github.com/jimeh/onejob/releases), or build onejob
+yourself. If that page has no release yet, you have to build it. Both create the
+program `bin/onejob`, and `bin/onejob version` shows its version.
+
+### From a release
+
+Each release has programs for Linux and macOS. Set the version to that of the
+release, without the `v`, and the system to `linux_amd64`, `linux_arm64`,
+`darwin_amd64` or `darwin_arm64`, where `darwin` is macOS:
+
+```sh
+version=X.Y.Z
+system=linux_amd64
+```
+
+Then download the program, check it and unpack it into the directory `onejob`:
+
+```sh
+url=https://github.com/jimeh/onejob/releases/download/v$version
+curl -fLO "$url/onejob_${version}_$system.tar.gz"
+curl -fLO "$url/checksums.txt"
+sha256sum --check --ignore-missing checksums.txt
+mkdir -p onejob
+tar -xzf "onejob_${version}_$system.tar.gz" -C onejob --strip-components=1
+cd onejob
+```
+
+On macOS, use `shasum -a 256` in place of `sha256sum`. The programs are not
+signed by Apple, so macOS refuses to start one that a browser downloaded.
+
+With the [command line program of GitHub](https://cli.github.com), you can also
+check that the workflow of this repository built the file:
+
+```sh
+gh attestation verify "../onejob_${version}_$system.tar.gz" --repo jimeh/onejob
+```
+
+To update onejob, do the same again in the same place, and restart it. Read the
+changes of the new version first, because settings can still change.
+
+### From source
+
+First
 [install mise and activate it in your shell](https://mise.jdx.dev/getting-started.html),
 and open a new shell. Then run:
 
@@ -26,11 +68,11 @@ mise run setup
 mise run build
 ```
 
-This creates the program `bin/onejob`.
+### Directory for the config
 
 The rest of this page puts the config and its secrets into one directory that
-only the user of onejob can read. It is outside of the Git checkout, so that the
-secrets cannot end up in a commit:
+only the user of onejob can read. It is outside of the directory of onejob, so
+that the secrets cannot end up in a commit:
 
 ```sh
 mkdir -p -m 700 ~/.config/onejob

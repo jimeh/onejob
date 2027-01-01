@@ -1,0 +1,60 @@
+name: release-please
+
+# Keeps a pull request open with the next version and its changelog. Once that is
+# merged, it makes the tag and a draft of the release, and has release.yml build
+# and publish it. See docs/releasing.md.
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions: {}
+
+jobs:
+  release-please:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    # Has the key of the release bot, and only gives it to jobs on main.
+    environment:
+      name: release-please
+      deployment: false
+    outputs:
+      release_created: ${{ steps.release.outputs.release_created }}
+      tag_name: ${{ steps.release.outputs.tag_name }}
+    steps:
+      # Checks do not run for a pull request that the token of the workflow made.
+      - id: app-token
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
+        with:
+          client-id: ${{ vars.RELEASE_BOT_CLIENT_ID }}
+          private-key: ${{ secrets.RELEASE_BOT_PRIVATE_KEY }}
+          permission-contents: write
+          permission-issues: write
+          permission-pull-requests: write
+      - id: release
+        uses: googleapis/release-please-action@27f1e904f8f8f51ba798e71484ab92895a74d0dc # v5.0.4
+        with:
+          token: ${{ steps.app-token.outputs.token }}
+          config-file: .github/release-please-config.json
+          manifest-file: .github/.release-please-manifest.json
+
+  # Also if the job above failed after it made the draft, for example while it
+  # updated the next pull request.
+  release:
+    needs: release-please
+    if:
+      ${{ !cancelled() && needs.release-please.outputs.release_created == 'true'
+      }}
+    # What the jobs of that workflow need, which cannot get more than this.
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    uses: $/.github/workflows/release.yml
+    with:
+      tag: ${{ needs.release-please.outputs.tag_name }}
