@@ -29,7 +29,7 @@ run = "go test -race -shuffle=on ./..."
 
 [tasks.lint]
 description = "Run every linter"
-depends = ["lint:go", "lint:shell", "lint:workflows"]
+depends = ["lint:go", "lint:shell", "lint:workflows", "lint:licenses"]
 
 [tasks."lint:go"]
 description = "Lint the Go code"
@@ -42,6 +42,10 @@ run = "shellcheck internal/access/ssh/machine/*.sh internal/jobs/github/machine/
 [tasks."lint:workflows"]
 description = "Check GitHub Actions workflows: syntax, security, pinned versions"
 run = ["arbitre", "zizmor --offline .", "pinact run --check"]
+
+[tasks."lint:licenses"]
+description = "Check the licenses of the dependencies and write their texts to THIRD_PARTY_LICENSES.txt"
+run = "go run ./scripts/licenses"
 
 [tasks.format]
 description = "Format all files"

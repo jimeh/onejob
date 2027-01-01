@@ -27,6 +27,30 @@ such as `feat: ...`. They change the version or the changelog too.
 Each pull request also builds the programs and tries them on the same systems,
 with the same workflow. To build them on your own computer, run
 `mise run release:snapshot`, which writes them to `dist/` and publishes nothing.
+Every build of the same commit makes the same files.
+
+## Licenses of dependencies
+
+Each archive has the file `THIRD_PARTY_LICENSES.txt`, because most licenses
+require their text with every copy of the software. It has the licenses and
+notices of the modules that are compiled into the programs, and of Go with its
+standard library. It also has notices that are only in the source code, such as
+those of code that Go copied from other projects. Modules that only tests or
+tools use are not in it.
+
+The program [`scripts/licenses`](../scripts/licenses/main.go) makes the file in
+each build, from what `.goreleaser.yaml` compiles for all platforms. Nothing has
+to be committed when a dependency changes. It fails if a module has no license
+in its main directory, or if it does not know or allow all of the text in a
+license file. `mise run check` runs it too, so this shows in the pull request
+that adds or updates the dependency. Then read the license:
+
+- If an MIT project can publish programs with it, and only has to include the
+  text, add its name to `allowed` in that program. If only some lines in a
+  license file are not known, and they are not conditions, add them to `known`.
+- Otherwise do not use the dependency, or that version of it.
+
+Run `mise run lint:licenses` to try it again and to read the file.
 
 ## When a release fails
 
