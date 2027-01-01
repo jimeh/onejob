@@ -19,7 +19,8 @@ const (
 )
 
 // checkTimeout limits each run of a check, so that one that gets no answer does not hold
-// up the others. It is enough for prepare, which may have to wait for another attempt.
+// up the others. It is enough for prepare, which may have to wait for another attempt. If
+// it is over before reportGroups has looked again, the next run does.
 const checkTimeout = 2 * prepareTimeout
 
 // settingError says that a setting is certainly wrong.
@@ -138,13 +139,23 @@ func isPermanent(err error) bool {
 		e.status != http.StatusRequestTimeout && !isTooMany(err)
 }
 
+// reportGroups prepares the groups and logs that they are ready. After a change, it looks
+// at them again at once. It does not wait until the change is in force.
 func (d *Driver) reportGroups(ctx context.Context) error {
-	id, err := d.prepare(ctx)
-	if err == nil && d.cfg.Group == "" {
-		d.cfg.Logger.Info("the virtual machine group and the security group are ready",
-			"name", d.groupName(), "virtual_machine_group", id)
+	p, err := d.prepare(ctx)
+	if err == nil && p.changed {
+		p, err = d.prepare(ctx)
 	}
-	return err
+	switch {
+	case err != nil:
+		return err
+	case p.changed:
+		return errors.New("krystal: a change of the security group had no effect")
+	case d.cfg.Group == "":
+		d.cfg.Logger.Info("the virtual machine group and the security group are ready",
+			"name", d.groupName(), "virtual_machine_group", p.group)
+	}
+	return nil
 }
 
 func (d *Driver) checkDataCenter(ctx context.Context) error {

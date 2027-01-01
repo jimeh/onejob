@@ -68,55 +68,63 @@ func (d *Driver) groupName() string {
 	return "onejob-" + compute.ConfigTag(d.cfg.Name) + "-" + d.cfg.Installation
 }
 
-// prepare returns the ID of the virtual machine group for new machines, once a
+// prepare makes sure that there is a virtual machine group for new machines and that a
 // security group protects it. Only one attempt runs at a time. A caller that had to
-// wait gets the result of an attempt that ended meanwhile, also if it failed.
+// wait gets the result of an attempt that ended meanwhile, also if it failed. But if it
+// failed after its own caller had no time left, the next caller makes another attempt.
 //
-// That is not enough to request a machine, see readyGroup.
-func (d *Driver) prepare(ctx context.Context) (string, error) {
+// A success is not enough to request a machine, see readyGroup.
+func (d *Driver) prepare(ctx context.Context) (prepared, error) {
 	began := time.Now()
 	select {
 	case d.preparing <- struct{}{}:
 		defer func() { <-d.preparing }()
 	case <-ctx.Done():
-		return "", fmt.Errorf("krystal: waiting for the groups: %w", ctx.Err())
+		return prepared{}, fmt.Errorf("krystal: waiting for the groups: %w", ctx.Err())
 	}
 	if last := d.prepared; last.ended.After(began) ||
 		last.err == nil && !last.changed && time.Since(last.ended) < preparedFor {
-		return last.group, last.err
+		return last, last.err
 	}
 
-	ctx, cancel := context.WithTimeout(ctx, prepareTimeout)
+	limited, cancel := context.WithTimeout(ctx, prepareTimeout)
 	defer cancel()
-	p, before := prepared{group: d.cfg.Group}, d.lastChange()
+	p := prepared{group: d.cfg.Group}
+	_, before := d.lastChange()
 	if p.group != "" {
-		p.err = d.checkAssociation(ctx)
+		p.err = d.checkAssociation(limited)
 	} else {
-		p.group, p.err = d.makeGroups(ctx)
+		p.group, p.err = d.makeGroups(limited)
 		if isMissingScope(p.err) {
 			// Krystal also names scopes that are only enough to look for the groups.
 			p.err = fmt.Errorf("%w; without a group in the config, the token needs the scopes "+
 				"virtual_machine_groups and security_groups", p.err)
 		}
 	}
-	p.ended, p.changed = time.Now(), !d.lastChange().Equal(before)
+	_, after := d.lastChange()
+	p.ended, p.changed = time.Now(), after != before
 	d.prepared = p
-	return p.group, p.err
+	if p.err != nil && ctx.Err() != nil {
+		d.prepared = prepared{} // The failure says nothing about the groups.
+	}
+	return p, p.err
 }
 
 // readyGroup returns the ID of the virtual machine group once a machine may be requested
 // in it. It waits until the last change of the security group is in force. After that, it
 // looks at the groups again, because the change may not have been made, or another call
-// may have found something else meanwhile.
+// may have found something else meanwhile. It also looks again if the attempt that made
+// the change took so long that there is nothing left to wait.
 func (d *Driver) readyGroup(ctx context.Context) (string, error) {
 	for {
-		group, err := d.prepare(ctx)
+		p, err := d.prepare(ctx)
 		if err != nil {
 			return "", err
 		}
-		left := settleTime - time.Since(d.lastChange())
-		if left <= 0 {
-			return group, nil
+		at, _ := d.lastChange()
+		left := settleTime - time.Since(at)
+		if left <= 0 && !p.changed {
+			return p.group, nil
 		}
 		if err := wait(ctx, left); err != nil {
 			return "", fmt.Errorf("krystal: waiting for the security group to be in force: %w", err)
@@ -129,12 +137,14 @@ func (d *Driver) noteChange() {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	d.changed = time.Now()
+	d.changes++
 }
 
-func (d *Driver) lastChange() time.Time {
+// lastChange returns when the last change was noted, and how many were.
+func (d *Driver) lastChange() (time.Time, int) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	return d.changed
+	return d.changed, d.changes
 }
 
 // checkAssociation returns an error if the virtual machine group in the config has no

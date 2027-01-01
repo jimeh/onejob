@@ -85,8 +85,9 @@ type Driver struct {
 
 	mu sync.Mutex
 	// changed is when the last change of the security group was sent, or when that
-	// request ended.
+	// request ended. changes counts both, because two can have the same time.
 	changed time.Time
+	changes int
 	// warned has when List last warned about the machines of another installation, by
 	// its tag.
 	warned map[string]time.Time

@@ -321,11 +321,11 @@ onejob stops after SIGTERM or SIGINT (Ctrl-C), and then exits with 0. Jobs that
 run go on, and the next start takes their machines over. Machines that exist
 cost money while onejob is stopped, because nothing deletes them.
 
-It first waits for its calls in progress. Creating a machine can take 2 minutes,
-so let a supervisor wait for at least 3 minutes before it ends the process by
-force, such as with `TimeoutStopSec=3min` in systemd or `stop_grace_period: 3m`
-in Docker Compose. Otherwise a machine may stay behind that onejob does not know
-yet.
+It first waits for its calls in progress. Creating a machine can take 2 and a
+half minutes, so let a supervisor wait for at least 3 minutes before it ends the
+process by force, such as with `TimeoutStopSec=3min` in systemd or
+`stop_grace_period: 3m` in Docker Compose. Otherwise a machine may stay behind
+that onejob does not know yet.
 
 If onejob exits with 1, it failed or the config is wrong. A supervisor should
 start it again, because one reason is a part that ended unexpectedly. The exit

@@ -18,8 +18,8 @@ import (
 const (
 	createTimeout = prepareTimeout + settleTime + appearTime
 	// appearTime is how long a machine may need until it is in the list. It took up
-	// to 51 seconds. A machine that is requested later would only be deleted.
-	appearTime = 60 * time.Second
+	// to 69 seconds. A machine that is requested later would only be deleted.
+	appearTime = 90 * time.Second
 )
 
 // CreateTimeout implements vm.Driver.

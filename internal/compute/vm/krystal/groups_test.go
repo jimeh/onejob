@@ -1,6 +1,7 @@
 package krystal
 
 import (
+	"context"
 	"errors"
 	"io"
 	"maps"
@@ -367,21 +368,44 @@ func TestChangeWithoutEffect(t *testing.T) {
 	}
 }
 
-// An attempt can end so late that its own success would still count after the wait.
+// An attempt can end so late that its own success would still count after the wait, or
+// that there is nothing left to wait. Both calls get the result of the same attempt.
 func TestChangeWithoutEffectInSlowAttempt(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		c, d := damaged(t, securityWrites["update security group"])
-		c.intercept["update security group"] = always(200, "<html>")
-		c.intercept["rules"] = func(_ int, next exchange, _ *http.Request) (*http.Response, error) {
-			time.Sleep(25 * time.Second)
-			return next()
+	for op, damage := range securityWrites {
+		for _, delay := range []time.Duration{25 * time.Second, prepareTimeout} {
+			t.Run(op+", "+delay.String(), func(t *testing.T) {
+				synctest.Test(t, func(t *testing.T) {
+					c, d := damaged(t, damage)
+					c.intercept[op] = always(200, "<html>")
+					last := op // the last request of the attempt
+					if op == "update security group" {
+						last = "rules"
+					}
+					answer := c.intercept[last]
+					c.intercept[last] = func(n int, next exchange, req *http.Request) (*http.Response, error) {
+						time.Sleep(delay)
+						if answer != nil {
+							return answer(n, next, req)
+						}
+						return next()
+					}
+					var calls sync.WaitGroup
+					for range 2 {
+						calls.Go(func() {
+							_, err := d.Create(limit(t, createTimeout), createRequest())
+							if !errors.Is(err, compute.ErrNotCreated) {
+								t.Errorf("error = %v, want ErrNotCreated", err)
+							}
+						})
+					}
+					calls.Wait()
+					if got := c.count("create"); got != 0 {
+						t.Errorf("%d build requests, want none", got)
+					}
+				})
+			})
 		}
-		_, err := d.Create(limit(t, createTimeout), createRequest())
-		if !errors.Is(err, compute.ErrNotCreated) || c.count("create") != 0 {
-			t.Errorf("error = %v after %d build requests, want ErrNotCreated and none",
-				err, c.count("create"))
-		}
-	})
+	}
 }
 
 // A change can take effect long after it was sent, and the answer can still get lost.
@@ -521,6 +545,54 @@ func TestCreateTogether(t *testing.T) {
 			}
 		})
 	})
+}
+
+// A call that waits for the attempt of another one must not fail because that one has no
+// time left.
+func TestAttemptOfEndedCall(t *testing.T) {
+	for name, tt := range map[string]struct {
+		cancelAfter time.Duration
+		want        int // the second of the build request
+	}{
+		"out of time": {createTimeout, 60},
+		"canceled":    {57 * time.Second, 57},
+	} {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				c, d := newAutomatic(t)
+				c.intercept["groups"] = func(n int, next exchange, _ *http.Request) (*http.Response, error) {
+					switch n {
+					case 1:
+						time.Sleep(25500 * time.Millisecond)
+					case 2: // after 55.5 seconds
+						return text(429, ""), nil
+					}
+					return next()
+				}
+				ctx, cancel := context.WithCancel(limit(t, createTimeout))
+				defer cancel()
+				time.AfterFunc(tt.cancelAfter, cancel)
+				start := time.Now()
+				var calls sync.WaitGroup
+				calls.Go(func() {
+					_, err := d.Create(ctx, createRequest())
+					if got := int(time.Since(start).Seconds()); !errors.Is(err, compute.ErrNotCreated) || got != tt.want {
+						t.Errorf("error = %v after %d seconds, want ErrNotCreated after %d", err, got, tt.want)
+					}
+				})
+				pass(56 * time.Second)
+				calls.Go(func() {
+					if _, err := d.Create(limit(t, createTimeout), createRequest()); err != nil {
+						t.Errorf("the call that waited failed too: %v", err)
+					}
+				})
+				calls.Wait()
+				if got := c.times("create", start); !slices.Equal(got, []int{tt.want}) {
+					t.Errorf("build requests after %v seconds, want one after %d", got, tt.want)
+				}
+			})
+		})
+	}
 }
 
 // The cloud fails the test if the driver changes a group although the config has one.

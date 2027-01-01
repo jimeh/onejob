@@ -1145,18 +1145,21 @@ until then. After the wait, the provider looks at the groups again. This finds a
 change that had no effect although the answer said so, and one that someone made
 meanwhile. If it has to change something again, it also waits again. Each
 request for a machine needs such a look with a good result, also one that is
-repeated because of the limit of requests.
+repeated because of the limit of requests. A look that changed something is not
+enough, even if it took so long that the 30 seconds are over when it ends.
 
 The provider does not know about a change of an earlier process. This is
 accepted, because a machine has no traffic for about 50 seconds after its
 request.
 
 Only one attempt runs at a time, and it takes at most 30 seconds. Calls that
-wait for it get its result. A success counts for 10 seconds, so that machines
-that are created together do not each need the requests. It does not count for
-later calls if the attempt changed the security group. If someone deletes the
-security group or its association between this check and the boot of a machine,
-only the [firewall on the machine](#access-over-ssh) protects it.
+wait for it get its result. But if it fails because the call that started it was
+canceled or ran out of time, the next call makes its own attempt. A success
+counts for 10 seconds, so that machines that are created together do not each
+need the requests. It does not count for later calls if the attempt changed the
+security group. If someone deletes the security group or its association between
+this check and the boot of a machine, only the
+[firewall on the machine](#access-over-ssh) protects it.
 
 The provider never deletes its groups. [Setup](setup.md#groups-at-krystal) says
 how to do it.
@@ -1177,6 +1180,10 @@ that
 - `group` exists, if it is set, and
 - each package and disk template exists.
 
+If the provider had to change the security group, it looks at the groups again
+at once, without the wait of 30 seconds. The log only says that the groups are
+ready if there was nothing left to change.
+
 Each check ends by itself, in one of these ways:
 
 - The setting is wrong: the log has an error with its name and value. No machine
@@ -1185,9 +1192,9 @@ Each check ends by itself, in one of these ways:
   information. This can happen for `group`, packages and disk templates.
 - Krystal refused the request for another reason, with a status from 400 to 499
   and a code: the log has one error, even if several checks get the same one.
-- Anything else is not certain, such as a timeout, a rate limit or a server
-  error. The log has a warning, and the check is repeated after 10 seconds. The
-  delay doubles up to 5 minutes.
+- Anything else is not certain, such as a timeout, a rate limit, a server error
+  or a change of the security group that had no effect. The log has a warning,
+  and the check is repeated after 10 seconds. The delay doubles up to 5 minutes.
 
 A check that has no result after 60 seconds ends as not certain, so that the
 others run too. A wrong `data_center` can also show as an error for `network`,
@@ -1205,8 +1212,9 @@ the provider repeats it after 5 seconds, and then after 10, 20 and 40 seconds,
 until the time for the call runs out. In tests, the count started again after
 about a minute, but Krystal does not say when it does. The growing delay keeps
 the repetitions from using up the limit, because each call then sends at most 4
-requests per minute. No other failed request is repeated within a call, except
-to look again at a machine that is being created.
+requests per minute. A request for a machine also needs a look at the groups
+before each repetition. No other failed request is repeated within a call,
+except to look again at a machine that is being created.
 
 A list needs one request for each machine and two more, and a third one if the
 trash has a machine that the provider does not know. With a list every 10
@@ -1239,14 +1247,14 @@ error only counts if its reasons can be read and none of them contains the
 requested name. If the host name is in use, there may be a machine from an
 earlier request.
 
-`CreateTimeout` returns 2 minutes: 30 seconds to prepare the [groups](#groups),
-30 seconds until a change of them is in force, and 60 seconds for the machine to
-appear, which took up to 51 seconds in tests. The provider does not request a
-machine if less than 60 seconds are left, because `Create` could end before it
-appears. If the first look was very slow or the second one finds something to
-change, the time may not be enough, and `Create` then fails without a machine.
-The pool gives up on all other calls after 1 minute. That is enough for
-`Delete`, because the pool repeats it.
+`CreateTimeout` returns 2 and a half minutes: 30 seconds to prepare the
+[groups](#groups), 30 seconds until a change of them is in force, and 90 seconds
+for the machine to appear, which took up to 69 seconds in tests. The provider
+does not request a machine if less than 90 seconds are left, because `Create`
+could end before it appears. If the first look was very slow or the second one
+finds something to change, the time may not be enough, and `Create` then fails
+without a machine. The pool gives up on all other calls after 1 minute. That is
+enough for `Delete`, because the pool repeats it.
 
 Machines start from a standard Ubuntu template, and the setup script does the
 rest. A new machine is ready for a runner after about 3 minutes. The setup

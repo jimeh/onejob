@@ -130,7 +130,8 @@ func TestPrepareTriesAgain(t *testing.T) {
 		c.intercept["packages"] = first(1, 404, "<html>")
 		start := time.Now()
 		d.Prepare(t.Context())
-		if got, want := c.times("groups", start), []int{0, 10, 30, 70, 150, 310, 610, 910}; !slices.Equal(got, want) {
+		// The last attempt makes the groups, so another look follows at once.
+		if got, want := c.times("groups", start), []int{0, 10, 30, 70, 150, 310, 610, 910, 910}; !slices.Equal(got, want) {
 			t.Errorf("attempts after %v seconds, want %v", got, want)
 		}
 		if c.count("packages") != 2 || c.count("data center") != 1 {
@@ -141,6 +142,57 @@ func TestPrepareTriesAgain(t *testing.T) {
 		c.wantLogged("level=ERROR", 0)
 		c.wantLogged("are ready", 1)
 	})
+}
+
+// The groups are only ready if a change had an effect. Otherwise, that is not certain.
+func TestPrepareChangeWithoutEffect(t *testing.T) {
+	for op, damage := range securityWrites {
+		once, always200 := []int{0, 0}, []int{0, 0, 10, 10, 30, 30, 70, 70}
+		problem := "a change of the security group had no effect"
+		if op == "create security group" {
+			// The answer lacks the ID, so the first attempt fails already.
+			once, always200 = []int{0, 10}, []int{0, 10, 30, 70}
+			problem = "create security group: unexpected answer"
+		}
+		t.Run(op+", once", func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				c, d := damaged(t, damage)
+				c.intercept[op] = first(1, 200, "<html>")
+				start := time.Now()
+				go d.Prepare(t.Context())
+				pass(firstCheckDelay - time.Second)
+				c.wantLogged("level=WARN", 1)
+				c.wantLogged(problem, 1)
+				c.wantLogged("are ready", 0)
+				pass(time.Hour)
+				c.wantLogged("level=WARN", 1)
+				c.wantLogged("are ready", 1)
+				if got := c.times(op, start); !slices.Equal(got, once) {
+					t.Errorf("changes after %v seconds, want %v", got, once)
+				}
+				// The cloud checks the groups.
+				writes := c.writes()
+				create(t, d)
+				if got := c.writes(); got != writes {
+					t.Errorf("%d changes after the groups were ready, want none", got-writes)
+				}
+			})
+		})
+		t.Run(op+", always", func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				c, d := damaged(t, damage)
+				c.intercept[op] = always(200, "<html>")
+				start := time.Now()
+				d.Prepare(limit(t, 100*time.Second))
+				if got := c.times(op, start); !slices.Equal(got, always200) {
+					t.Errorf("changes after %v seconds, want %v", got, always200)
+				}
+				c.wantLogged("level=WARN", 1)
+				c.wantLogged(problem, 1)
+				c.wantLogged("are ready", 0)
+			})
+		})
+	}
 }
 
 // A check that gets no answer ends after a minute, so that the others run too.
