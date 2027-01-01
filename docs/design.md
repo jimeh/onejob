@@ -837,12 +837,12 @@ answer that has another name or no valid ID is an error too.
 
 GitHub keeps public repositories out of a group until an owner of the
 organization lets them in. Everyone can propose a change to a public repository,
-and its workflow may then run on a machine. When a worker starts, the provider
-therefore asks GitHub about the group, with a token that can only read
-self-hosted runners. If public repositories can use the group, it logs a
-warning. It does not refuse to work, because that was a decision of an owner,
-and someone can change the group after any check. The check runs beside the
-sessions, and nothing waits for it. If it fails, the provider logs that and
+and its workflow may then run on a machine. When a worker opens its first
+session, the provider therefore asks GitHub about the group, with a token that
+can only read self-hosted runners. If public repositories can use the group, it
+logs a warning. It does not refuse to work, because that was a decision of an
+owner, and someone can change the group after any check. The check runs beside
+the sessions, and nothing waits for it. If it fails, the provider logs that and
 checks again after 15 minutes, or later if GitHub asks for that.
 
 ### Growth and limits of GitHub

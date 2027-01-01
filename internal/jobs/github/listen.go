@@ -166,16 +166,14 @@ type worker struct {
 	answered time.Time
 	// reported is true while the pool has a demand from this worker.
 	reported bool
-	backoff  backoff
+	// check runs beside the sessions, and the first one starts it.
+	check      sync.WaitGroup
+	startCheck sync.Once
+	backoff    backoff
 }
 
 func (w *worker) run(ctx context.Context) {
-	if w.organization != "" {
-		// No session waits for this, because it is only for a warning.
-		var check sync.WaitGroup
-		check.Go(func() { w.checkGroup(ctx) })
-		defer check.Wait()
-	}
+	defer w.check.Wait()
 	for ctx.Err() == nil {
 		session, err := w.open(ctx)
 		conflict := errors.Is(err, errConflict)
@@ -206,6 +204,9 @@ func (w *worker) open(ctx context.Context) (*scaleset.MessageSessionClient, erro
 	group, err := w.groupID(ctx, callTimeout)
 	if err != nil {
 		return nil, err
+	}
+	if w.organization != "" {
+		w.startCheck.Do(func() { w.check.Go(func() { w.checkGroup(ctx, group) }) })
 	}
 	scaleSet, err := w.scaleSet(ctx, callTimeout, group)
 	if err != nil {
@@ -246,13 +247,12 @@ func (w *worker) open(ctx context.Context) (*scaleset.MessageSessionClient, erro
 // checkGroup warns if public repositories can use the runners. It does not keep them
 // from doing so: an owner of the organization has allowed it on purpose, and can do
 // that after any check. It tries until it knows or ctx ends.
-func (q *queue) checkGroup(ctx context.Context) {
+//
+// It does not use the client of the library, because a session would then have to wait
+// while this waits for a token.
+func (q *queue) checkGroup(ctx context.Context, group int) {
 	for ctx.Err() == nil {
-		public := false
-		group, err := q.groupID(ctx, callTimeout)
-		if err == nil {
-			public, err = q.groupIsPublic(ctx, group)
-		}
+		public, err := q.groupIsPublic(ctx, group)
 		if ctx.Err() != nil {
 			return
 		}

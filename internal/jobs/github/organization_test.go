@@ -3,6 +3,7 @@ package github
 import (
 	"net/http"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -163,27 +164,41 @@ func TestDoubtfulRunnerGroup(t *testing.T) {
 
 // The check is only for a warning, so a check that hangs must not hold up anything.
 func TestGroupCheckHangs(t *testing.T) {
-	for name, at := range map[string]time.Duration{
-		"stop during the check": 10 * time.Second, "stop before the next one": time.Minute,
+	for name, tt := range map[string]struct {
+		request string
+		nth     int // the request of this kind that hangs
+		stop    time.Duration
+	}{
+		"stop during the check":    {"check group", 1, 10 * time.Second},
+		"stop before the next one": {"check group", 1, time.Minute},
+		// The session made the first lookup.
+		"lookup for the check": {"get installation", 2, 10 * time.Second},
 	} {
 		t.Run(name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				f := newFake(t)
-				f.addScaleSetIn(organizationHome, "small").assigned = 2
+				f.groups = map[string]int{"builders": 5}
+				s := f.addScaleSetIn(organizationHome, "small")
+				s.group, s.assigned = 5, 2
+				var seen atomic.Int32
 				f.answer = func(request string, r *http.Request) (*http.Response, error) {
-					if request == "check group" {
+					if request == tt.request && int(seen.Add(1)) == tt.nth {
 						<-r.Context().Done()
 						return nil, r.Context().Err()
 					}
 					return nil, nil
 				}
-				stop := f.run(f.provider(f.organizing("")))
-				f.after(at)
-				f.wantEvents([]string{"check group"}, "0s check group")
-				f.wantEvents([]string{"open session", "demand"}, "0s open session", "0s demand octo small 2")
+				stop := f.run(f.provider(f.organizing("builders")))
+				f.after(tt.stop)
+				if int(seen.Load()) != tt.nth {
+					t.Errorf("%d requests to %s, want %d", seen.Load(), tt.request, tt.nth)
+				}
+				f.wantEvents([]string{"open session", "demand"}, "0s open session", "0s demand octo@builders small 2")
+				// Another lookup of the group would share the token of the session.
+				f.wantEvents([]string{"get group"}, "0s get group")
 				stop()
-				if got := time.Since(f.began); got != at {
-					t.Errorf("Run returned %s after it was told to", got-at)
+				if got := time.Since(f.began); got != tt.stop {
+					t.Errorf("Run returned %s after it was told to", got-tt.stop)
 				}
 			})
 		})
