@@ -309,12 +309,14 @@ lasts for 5 minutes:
   again when it is used again. Pausing it while its service is down therefore
   ends the alert.
 - A jobs provider gets no answer at all from its CI system. One queue that works
-  is enough. The time begins with the first request for the queues that it
-  serves now. A wait before that, such as during a slow start, does not count.
+  is enough. The time begins with the last answer, or with the first request for
+  the queues that it serves now if that was later. A wait before that, such as
+  during a slow start, does not count. Neither does a repository that GitHub
+  refuses while others still wait for their first request.
 
-Once onejob stops, it asks no service anymore. What was so when the stop began
-stays as it is then, here and in the status. An outage from before the stop is
-therefore still shown, and the silence after it is none.
+Once onejob stops, it asks no service anymore, and the silence after that is no
+outage, here and in the status. An outage from before the stop is still shown.
+Only a list of machines that was in progress can still end it.
 
 Do not let a supervisor restart onejob because of `/readyz`. A restart does not
 repair a service. A pool that is full, a config that was refused and a machine
@@ -1334,9 +1336,10 @@ Errors of the library can contain credentials: the URL of the message queue, or
 parts of an answer that could not be decoded. The provider replaces every error
 by one of its own. It says what failed and has the HTTP status, the network
 error or the time that a rate limit lasts, but no URL and no text from GitHub.
-The status leaves out that time, because it has the time of the next attempt. If
-GitHub refuses a request, the error also says to check where the App is
-installed, its permissions and the name in the configuration.
+For a queue that cannot get jobs, the status leaves out that time, because it
+has the time of the next attempt. If GitHub refuses a request, the error also
+says to check where the App is installed, its permissions and the name in the
+configuration.
 
 ### Capacity and waiting jobs
 

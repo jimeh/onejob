@@ -107,6 +107,9 @@ type Provider struct {
 	scopes map[string]*scope
 	// serving has those that are served.
 	serving []*scope
+	// answered is when GitHub last opened a session or answered a poll of the current App,
+	// also for a queue that is not served anymore. It is zero if it did not yet.
+	answered time.Time
 	// listFailing is since when the list of repositories cannot be read, and listFailure is
 	// why. They are empty if the last attempt succeeded.
 	listFailing time.Time

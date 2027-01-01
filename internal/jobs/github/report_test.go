@@ -76,21 +76,39 @@ func TestReportSlowStartAgain(t *testing.T) {
 		}
 		return names
 	}
+	// GitHub always refuses this one, which says nothing about the others.
+	const refused = "octo/refused"
 	for name, tt := range map[string]struct {
 		at, back time.Duration // of the change, and of the end of a break if there is one
 		change   func(cfg *Config)
+		refused  bool // whether there is also a repository that is refused
 	}{
 		"another App":               {at: time.Second, change: func(cfg *Config) { cfg.ClientID = "other" }},
 		"other repositories":        {at: time.Second, change: func(cfg *Config) { cfg.Repositories = names("new") }},
 		"retired for a moment":      {at: time.Second, back: 2 * time.Second},
 		"retired for a long time":   {at: 20 * time.Minute, back: time.Hour},
 		"another App after a while": {at: time.Hour, change: func(cfg *Config) { cfg.ClientID = "other" }},
+		"all that work are replaced during the start": {at: 6 * time.Minute, refused: true, change: func(cfg *Config) {
+			cfg.Repositories = append(names("new"), refused)
+		}},
+		"all that work are replaced after a while": {at: time.Hour, refused: true, change: func(cfg *Config) {
+			cfg.Repositories = append(names("new"), refused)
+		}},
 	} {
 		t.Run(name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				f := newFake(t)
+				f.answer = func(_ string, r *http.Request) (*http.Response, error) {
+					if strings.Contains(r.URL.Path, refused) {
+						return response(http.StatusNotFound, ""), nil
+					}
+					return nil, nil
+				}
 				cfg := f.config()
 				cfg.Repositories = names("old")
+				if tt.refused {
+					cfg.Repositories = append([]string{refused}, cfg.Repositories...)
+				}
 				p := f.provider(cfg)
 				defer f.run(p)()
 				f.after(tt.at)
@@ -107,14 +125,41 @@ func TestReportSlowStartAgain(t *testing.T) {
 					f.wantReachable(p, fmt.Sprintf("%v after the change", at), -1)
 					f.after(began + at)
 				}
-				for name, q := range reports(p) {
-					if !q.Connected {
-						t.Errorf("%s is not connected", name)
+				for _, name := range cfg.Repositories {
+					if q := reports(p)[name]; q.Connected == (name == refused) {
+						t.Errorf("%s: %+v", name, q)
 					}
 				}
 			})
 		})
 	}
+}
+
+// One that is refused is enough if there is no other.
+func TestReportOnlyRefused(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := newFake(t)
+		f.answer = func(_ string, r *http.Request) (*http.Response, error) {
+			if strings.Contains(r.URL.Path, "octo/refused") {
+				return response(http.StatusNotFound, ""), nil
+			}
+			return nil, nil
+		}
+		cfg := f.config()
+		cfg.Repositories = []string{"octo/refused", "octo/works"}
+		p := f.provider(cfg)
+		defer f.run(p)()
+		f.after(time.Hour)
+		f.wantReachable(p, "with both", -1)
+		cfg.Repositories = []string{"octo/refused"}
+		p.Update(f.provider(cfg))
+		f.after(time.Hour + time.Second)
+		f.wantReachable(p, "right after the change", -1)
+		f.after(2 * time.Hour)
+		if at := p.Report().Unreachable.Sub(f.began); at < 58*time.Minute || at > time.Hour {
+			t.Errorf("unreachable since %v, want the last answer for the other one", at)
+		}
+	})
 }
 
 // Only time in which a worker has asked counts. The attempts of later workers do not move

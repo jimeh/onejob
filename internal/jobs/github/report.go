@@ -29,32 +29,39 @@ func (p *Provider) Report() jobs.Report {
 	defer p.mu.Unlock()
 	now := time.Now()
 	var r jobs.Report
-	// first is when a worker first asked, and last is the last answer to one.
-	var first, last time.Time
+	// first is when a worker first asked. firstSound is the same without the queues that
+	// failed already when GitHub last answered another one, so that their own failure says
+	// nothing about GitHub.
+	var first, firstSound time.Time
+	waiting := false // whether a worker has not asked yet
 	for _, s := range p.serving {
 		for set := range p.images {
 			report := jobs.QueueReport{Queue: jobs.Queue{RunnerSet: set, Name: s.name}}
-			if q := s.queues[set]; q != nil { // Making one here would be too slow.
+			q := s.queues[set] // Making one here would be too slow.
+			if q == nil || q.seen.asked.IsZero() {
+				waiting = true
+			} else {
+				first = earliest(first, q.seen.asked)
+				if q.seen.failing.IsZero() || !q.seen.failing.Before(p.answered) {
+					firstSound = earliest(firstSound, q.seen.asked)
+				}
+			}
+			if q != nil {
 				report.Connected, report.Answered = q.seen.connected, q.seen.answered
 				report.Failing, report.Failure = q.seen.failing, q.seen.failure
 				if q.seen.next.After(now) {
 					report.NextAttempt = q.seen.next
 				}
-				if asked := q.seen.asked; !asked.IsZero() {
-					if first.IsZero() || asked.Before(first) {
-						first = asked
-					}
-					if at := q.seen.answered; !at.Before(asked) && at.After(last) {
-						last = at
-					}
-				}
 			}
 			r.Queues = append(r.Queues, report)
 		}
 	}
+	if waiting {
+		first = firstSound // Those that wait can still show that GitHub works.
+	}
 	silent := first
-	if last.After(first) {
-		silent = last
+	if p.answered.After(first) {
+		silent = p.answered
 	}
 	switch {
 	case len(r.Queues) == 0:
@@ -66,6 +73,14 @@ func (p *Provider) Report() jobs.Report {
 		r.Problems = append(r.Problems, "cannot get the repositories from GitHub: "+p.listFailure)
 	}
 	return r
+}
+
+// earliest returns the earlier time. The first one is zero if there is none yet.
+func earliest(a, b time.Time) time.Time {
+	if a.IsZero() || b.Before(a) {
+		return b
+	}
+	return a
 }
 
 // noteListFailure does nothing if ctx is canceled, because the list can be about another
@@ -102,6 +117,9 @@ func (w *worker) noteAnswer() {
 	w.answered = time.Now()
 	w.observe(func(o *observation) {
 		*o = observation{asked: o.asked, connected: true, answered: w.answered}
+		if w.app == w.provider.app { // An answer to the last App says nothing about this one.
+			w.provider.answered = w.answered
+		}
 	})
 }
 
