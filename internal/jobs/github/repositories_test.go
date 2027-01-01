@@ -52,7 +52,7 @@ func (f *fakeGitHub) setBusy(runner string) {
 func (f *fakeGitHub) discovering() Config {
 	cfg := f.config()
 	cfg.Repositories = nil
-	cfg.Discover = true
+	cfg.Discover = "octo"
 	cfg.DiscoverInterval = time.Minute
 	return cfg
 }
@@ -83,27 +83,28 @@ func (f *fakeGitHub) lastDemand() map[string]string {
 
 func TestDiscover(t *testing.T) {
 	for _, tt := range []struct {
-		discover, public bool
-		listed           []string
-		want             []string
+		discover string
+		public   bool
+		listed   []string
+		want     []string
 	}{
-		{false, true, []string{"octo/private", "octo/listed"}, []string{"octo/listed", "octo/private"}},
+		{"", true, []string{"octo/private", "octo/listed"}, []string{"octo/listed", "octo/private"}},
 		{
-			true, false, nil,
+			"octo", false, nil,
 			[]string{"octo/internal#2", "octo/private#1"},
 		},
 		{
-			true, false,
+			"octo", false,
 			[]string{"octo/listed", "octo/archived"},
 			[]string{"octo/internal#2", "octo/listed#4", "octo/private#1"},
 		},
 		{
-			true, true,
+			"octo", true,
 			[]string{"octo/archived"},
 			[]string{"octo/internal#2", "octo/listed#4", "octo/private#1", "octo/public#3"},
 		},
 	} {
-		t.Run(fmt.Sprintf("%t %t %v", tt.discover, tt.public, tt.listed), func(t *testing.T) {
+		t.Run(fmt.Sprintf("%q %t %v", tt.discover, tt.public, tt.listed), func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				f := newFake(t)
 				f.install(1, "Octo/Private", 0)
@@ -124,7 +125,7 @@ func TestDiscover(t *testing.T) {
 				if !slices.Equal(got, tt.want) {
 					t.Errorf("served = %q, want %q", got, tt.want)
 				}
-				if !tt.discover {
+				if tt.discover == "" {
 					f.wantEvents([]string{"list repositories"})
 				} else {
 					f.wantEvents([]string{"list repositories"}, "0s list repositories page=1", "1m30s list repositories page=1")
@@ -376,13 +377,6 @@ func TestDoubtfulListKeepsRepositories(t *testing.T) {
 	for id := 1001; id <= 1101; id++ {
 		archived = append(archived, &fakeRepository{id: id, name: "octo/r" + strconv.Itoa(id), archived: true})
 	}
-	encode := func(value any) string {
-		out, err := json.Marshal(value)
-		if err != nil {
-			t.Fatal(err)
-		}
-		return string(out)
-	}
 	for name, tt := range map[string]struct {
 		status  int
 		pages   []string
@@ -397,13 +391,13 @@ func TestDoubtfulListKeepsRepositories(t *testing.T) {
 		"no number":             {200, []string{`{"repositories":[]}`}, "unexpected answer"},
 		"no repositories":       {200, []string{`{"total_count":0}`}, "unexpected answer"},
 		"repositories are null": {200, []string{`{"total_count":0,"repositories":null}`}, "unexpected answer"},
-		"second page fails":     {200, []string{encode(page100(101, archived[:100]...)), "{}"}, "unexpected answer"},
+		"second page fails":     {200, []string{encode(t, page100(101, archived[:100]...)), "{}"}, "unexpected answer"},
 
 		"fewer than counted": {200, []string{page(2, beta)}, "not complete"},
 		"more than counted":  {200, []string{page(0, beta)}, "not complete"},
 		"one twice":          {200, []string{page(2, beta, beta)}, "not complete"},
 		"number changes": {200, []string{
-			encode(page100(101, archived[:100]...)), encode(page100(102, archived[100:]...)),
+			encode(t, page100(101, archived[:100]...)), encode(t, page100(102, archived[100:]...)),
 		}, "not complete"},
 		"entry is null":    {200, []string{page(1, beta, "null")}, "not complete"},
 		"no ID":            {200, []string{page(1, beta, `{"full_name":"octo/x","private":true,"archived":false,"disabled":false}`)}, "not complete"},
@@ -735,8 +729,8 @@ func TestRequestsForGoneRepository(t *testing.T) {
 
 // GitHub limits the requests per minute, and each queue needs some to start.
 func TestStartsArePaced(t *testing.T) {
-	for _, discover := range []bool{false, true} {
-		t.Run(strconv.FormatBool(discover), func(t *testing.T) {
+	for _, discover := range []string{"", "octo"} {
+		t.Run(strconv.Quote(discover), func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				f := newFake(t)
 				cfg := f.config()
@@ -816,8 +810,10 @@ func TestRetryList(t *testing.T) {
 				stop := f.run(f.provider(f.discovering()))
 				f.after(tt.want + time.Second/2)
 				f.wantEvents([]string{"demand"}, tt.want.String()+" demand octo/alpha#1 small 0")
-				if strings.Contains(f.log.String(), "administrate") {
-					t.Errorf("the advice is about a repository:\n%s", &f.log)
+				// Nobody can change something about a limit or a server error.
+				advice := tt.want == time.Second && tt.status < 500
+				if strings.Contains(f.log.String(), "check the client ID and the private key") != advice {
+					t.Errorf("the log has the wrong advice:\n%s", &f.log)
 				}
 				stop()
 			})
@@ -857,11 +853,12 @@ func TestListHidesCredentials(t *testing.T) {
 		body    string
 		want    string
 	}{
-		"malformed token": {"get token", http.StatusCreated, malformed, "cannot get a token to list the repositories: unexpected answer"},
-		"no token":        {"get token", http.StatusCreated, `{"other":"` + canary + `"}`, "cannot get a token to list the repositories: unexpected answer"},
-		"malformed page":  {"list repositories", http.StatusOK, malformed, "cannot list the repositories: unexpected answer"},
-		"refused token":   {"get token", http.StatusUnauthorized, malformed, "cannot get a token to list the repositories: HTTP 401"},
-		"refused page":    {"list repositories", http.StatusForbidden, malformed, "cannot list the repositories: HTTP 403"},
+		"malformed lookup": {"get installation", http.StatusOK, malformed, "cannot get a token to list the repositories: HTTP 404"},
+		"malformed token":  {"get token", http.StatusCreated, malformed, "cannot get a token to list the repositories: unexpected answer"},
+		"no token":         {"get token", http.StatusCreated, `{"other":"` + canary + `"}`, "cannot get a token to list the repositories: unexpected answer"},
+		"malformed page":   {"list repositories", http.StatusOK, malformed, "cannot list the repositories: unexpected answer"},
+		"refused token":    {"get token", http.StatusUnauthorized, malformed, "cannot get a token to list the repositories: HTTP 401, check the client ID and the private key"},
+		"refused page":     {"list repositories", http.StatusForbidden, malformed, "cannot list the repositories: HTTP 403"},
 		"bad repository": {
 			"list repositories", http.StatusOK,
 			`{"total_count":1,"repositories":[{"id":1,"full_name":"octo/` + canary + `?","private":true,"archived":false,"disabled":false}]}`,

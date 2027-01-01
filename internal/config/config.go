@@ -143,26 +143,53 @@ func (cfg *Config) readJobs(name string, t table) {
 func readGitHub(t table) github.Config {
 	key, _ := t.secret("private_key", "")
 	c := github.Config{
-		ClientID:       t.text("client_id", required),
-		InstallationID: t.number("installation_id", required, 1, math.MaxInt64),
-		PrivateKey:     key,
-		Discover:       t.flag("discover"),
-		DiscoverPublic: t.flag("discover_public"),
+		ClientID:         t.text("client_id", required),
+		PrivateKey:       key,
+		DiscoverPublic:   t.flag("discover_public"),
+		DiscoverInterval: t.duration("discover_interval"),
+		Organization:     t.text("organization", optional),
+		RunnerGroup:      t.text("runner_group", optional),
 	}
-	t.list("repositories", needed(!c.Discover), func(path string, value any) {
+	t.list("repositories", optional, func(path string, value any) {
 		if name, ok := t.asText(path, value); ok {
 			c.Repositories = append(c.Repositories, name)
 		}
 	})
-	c.DiscoverInterval = t.duration("discover_interval")
-	if !c.Discover {
-		const problem = "has no effect without discover"
-		if c.DiscoverPublic {
-			t.fail(t.at("discover_public"), problem)
+
+	// A setting that is not valid still says what shall be served. Otherwise one mistake
+	// would lead to several problems.
+	discover, discovers := t.take("discover", optional)
+	_, listed := t.values["repositories"]
+	_, organized := t.values["organization"]
+	_, isFlag := discover.(bool)
+	problem := "" // of the other settings of discover
+	switch {
+	case organized:
+		problem = "has no effect with organization"
+		if listed {
+			t.fail(t.at("repositories"), problem)
 		}
-		if c.DiscoverInterval != 0 {
-			t.fail(t.at("discover_interval"), problem)
+		if discovers {
+			t.fail(t.at("discover"), problem)
 		}
+	case isFlag: // It was one in earlier versions.
+		t.fail(t.at("discover"), "must be the name of the account whose repositories to serve, such as octo")
+	case discovers:
+		c.Discover, _ = t.asText(t.at("discover"), discover)
+	default:
+		problem = "has no effect without discover"
+		if !listed {
+			t.fail(t.path, "needs repositories, discover or organization, to say what to serve")
+		}
+	}
+	if problem != "" && c.DiscoverPublic {
+		t.fail(t.at("discover_public"), problem)
+	}
+	if problem != "" && c.DiscoverInterval != 0 {
+		t.fail(t.at("discover_interval"), problem)
+	}
+	if !organized && c.RunnerGroup != "" {
+		t.fail(t.at("runner_group"), "has no effect without organization")
 	}
 	return c
 }

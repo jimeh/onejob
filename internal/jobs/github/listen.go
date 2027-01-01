@@ -54,13 +54,16 @@ func (p *Provider) Run(ctx context.Context, pool jobs.Pool) error {
 		return errors.New("github: Run was called before")
 	}
 	w := &workers{provider: p, pool: pool, running: map[jobs.Queue]*running{}}
-	if !p.discover {
+	if p.discover == "" {
+		if p.organization != "" {
+			p.log.Info("serving an organization", "organization", p.organization)
+		}
 		w.update(ctx)
 		<-ctx.Done()
 	} else {
 		d := &discovery{
 			Provider: p,
-			client:   p.newClient(),
+			api:      p.newAPI("", ""),
 			absent:   map[string]bool{},
 			numbers:  numbers{served: -1},
 		}
@@ -158,7 +161,9 @@ type worker struct {
 	answered time.Time
 	// reported is true while the pool has a demand from this worker.
 	reported bool
-	backoff  backoff
+	// checked is true once it is known whether public repositories can use the group.
+	checked bool
+	backoff backoff
 }
 
 func (w *worker) run(ctx context.Context) {
@@ -189,7 +194,11 @@ func (w *worker) run(ctx context.Context) {
 // open opens a session and reports its demand. After an error, there is a session
 // to close if it is not nil.
 func (w *worker) open(ctx context.Context) (*scaleset.MessageSessionClient, error) {
-	scaleSet, err := w.scaleSet(ctx, callTimeout)
+	group, err := w.groupID(ctx, callTimeout)
+	if err != nil {
+		return nil, err
+	}
+	scaleSet, err := w.scaleSet(ctx, callTimeout, group)
 	if err != nil {
 		return nil, err
 	}
@@ -198,7 +207,7 @@ func (w *worker) open(ctx context.Context) (*scaleset.MessageSessionClient, erro
 			func(ctx context.Context) (*scaleset.RunnerScaleSet, error) {
 				return w.client.CreateRunnerScaleSet(ctx, &scaleset.RunnerScaleSet{
 					Name:          w.id.RunnerSet,
-					RunnerGroupID: runnerGroup,
+					RunnerGroupID: group,
 					// The image decides the version of the runner.
 					RunnerSetting: scaleset.RunnerSetting{DisableUpdate: true},
 				})
@@ -206,6 +215,9 @@ func (w *worker) open(ctx context.Context) (*scaleset.MessageSessionClient, erro
 		if err != nil {
 			return nil, err
 		}
+	}
+	if w.organization != "" && !w.checked {
+		w.checkGroup(ctx, group)
 	}
 	session, err := call(ctx, callTimeout, "open a session",
 		func(ctx context.Context) (*scaleset.MessageSessionClient, error) {
@@ -223,6 +235,24 @@ func (w *worker) open(ctx context.Context) (*scaleset.MessageSessionClient, erro
 	w.reported = true
 	w.pool.SetDemand(w.id, statistics.TotalAssignedJobs)
 	return session, nil
+}
+
+// checkGroup warns if public repositories can use the runners. It does not keep them
+// from doing so: an owner of the organization has allowed it on purpose, and can do
+// that after any check. If it fails, the next session tries again.
+func (w *worker) checkGroup(ctx context.Context, group int) {
+	public, err := w.groupIsPublic(ctx, group)
+	switch {
+	case ctx.Err() != nil:
+		return
+	case err != nil:
+		w.log.Warn("cannot find out whether public repositories can use the runner group", "error", err)
+		return
+	case public:
+		w.log.Warn("public repositories can use the runner group, so a workflow in a change that "+
+			"a stranger proposes may run on a machine", "runner_group_id", group)
+	}
+	w.checked = true
 }
 
 // listen polls until something fails.

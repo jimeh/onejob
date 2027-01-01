@@ -35,7 +35,7 @@ type callError struct {
 	// 0 if GitHub did not say.
 	wait time.Duration
 	// refused is true if another attempt soon is not worth its requests, because
-	// GitHub does not let the App use the repository.
+	// GitHub does not let the App use the repository or organization.
 	refused bool
 }
 
@@ -57,7 +57,7 @@ func (e *callError) pause() time.Duration {
 }
 
 // statusError is the status of an answer to a request that does not go through
-// the library. Such a request is not about one repository.
+// the library. Such a request is not about one queue.
 type statusError int
 
 func (e statusError) Error() string { return "HTTP " + strconv.Itoa(int(e)) }
@@ -130,12 +130,10 @@ func newCallError(ctx context.Context, what string, err error) error {
 		switch status {
 		case http.StatusUnauthorized, http.StatusForbidden, http.StatusNotFound,
 			http.StatusUnprocessableEntity: // for a token of a repository that is gone
-			if isOther {
-				break
-			}
-			refused = true
-			reason += ", check the client ID, the installation ID and the private key, and " +
-				"that the GitHub App is installed on the repository and may administrate it"
+			refused = !isOther
+			reason += ", check the client ID and the private key, that the GitHub App is installed on " +
+				"the repository or account and has the permissions it needs, and that the name in the " +
+				"config is right"
 		}
 	case isNetwork:
 		// Go puts what it got from the other side, or from a URL, in quotation marks.

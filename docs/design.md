@@ -9,6 +9,7 @@ young, so the interfaces may still change.
 ```text
 GitHub repo A ──┬─ jobs.Provider ─┐        ┌─ compute.Provider ─┬─ machine
 GitHub repo B ──┘                 ├─ pool ─┤                    └─ machine
+GitHub org ─────── jobs.Provider ─┤        │
 GitLab project ─── jobs.Provider ─┘        └─ compute.Provider ─── machine
 ```
 
@@ -18,7 +19,8 @@ GitLab project ─── jobs.Provider ─┘        └─ compute.Provider ─
 - A **runner set** is a kind of runner that a workflow can ask for by its name.
   It says where its machines are created.
 - A **queue** is the smallest scope that a runner can be registered for, in one
-  runner set. For a personal GitHub account that is one repository.
+  runner set. At GitHub that is one repository of a personal account, or a whole
+  organization.
 - A **compute config** is a named place where machines are created, such as one
   account at a cloud. There can be several, also of the same service. Each has
   its own **compute provider**, which creates, lists and deletes its machines,
@@ -413,7 +415,7 @@ How a provider can answer depends on the CI system:
   if it reached the maximum lifetime. The lifetime is a hard limit and the only
   case in which a job is interrupted, unless the job changed the record of its
   queue, or its repository is only known by a
-  [name that another one got](#limits-when-repositories-change).
+  [name that another one got](#limits-when-something-changes).
 - **Never start a job on an old machine.** An idle machine is replaced when it
   is 4 hours old. Preparing a runner can take a while, so the pool checks the
   age again right before it starts the runner, and also that the machine has not
@@ -493,8 +495,8 @@ services have answered.
 
 **What is not configured anymore.** If a repository is removed while onejob is
 down, its runners are treated like all others that are found. If the jobs
-provider does not know the queue or cannot reach the repository, it returns an
-error. Then the machine stays until it powers off or reaches the maximum
+provider does not know the queue or cannot reach it at the CI system, it returns
+an error. Then the machine stays until it powers off or reaches the maximum
 lifetime.
 
 If a runner set or a jobs provider was removed or renamed, its machines belong
@@ -660,21 +662,22 @@ was interrupted.
 Uses [actions/scaleset](https://github.com/actions/scaleset), the scale set
 client of GitHub. It long-polls, so onejob needs no webhooks or public endpoint.
 
-- A runner set is a scale set with its name in each repository. Workflows use
-  that name in `runs-on`. A queue is therefore one repository and one scale set
-  in it.
-- One GitHub App covers all repositories. The App needs read and write access to
-  the administration of a repository. GitHub adds read access to its metadata.
-- A provider has one installation of the App, which covers the repositories of
-  one account. Another account needs another jobs provider.
-- The configuration lists the repositories, or tells the provider to serve all
-  repositories of the installation, as described
-  [below](#choosing-the-repositories).
+- What a provider serves is a list of repositories, all repositories of an
+  account that it discovers, or a whole organization, as described
+  [below](#choosing-what-to-serve).
+- A queue is one repository or one organization, and one scale set in it. That
+  scale set has the name of the runner set, which workflows use in `runs-on`.
+- Each operator has a GitHub App of their own. For repositories, it needs read
+  and write access to their administration. For an organization, it needs read
+  and write access to self-hosted runners. GitHub adds read access to metadata.
 - The name of a queue is the name of its repository in lower case, such as
   `octo/alpha`. If only the spelling in the configuration changes, onejob still
   recognizes the queues of machines that it finds after a restart. If the
-  provider gets the repositories from GitHub, the ID of the repository follows,
-  such as `octo/alpha#123`. A queue then belongs to one repository for good.
+  provider discovers the repositories, the ID of the repository follows, such as
+  `octo/alpha#123`. A queue then belongs to one repository for good. For an
+  organization it is the name of the organization in lower case, such as `octo`.
+  If a [group](#runner-groups-and-public-repositories) is configured, `@` and
+  its escaped name in lower case follow, such as `octo@big%20builders`.
 - Demand is `TotalAssignedJobs` from the statistics of the scale set. Counting
   individual job messages is unreliable, because GitHub truncates them.
 - A runner has the name of its machine. To retire it, the provider looks it up
@@ -684,23 +687,64 @@ client of GitHub. It long-polls, so onejob needs no webhooks or public endpoint.
   so the provider removes the old runner first. If GitHub says that the old
   runner has a job, the provider returns an error instead.
 
-### Choosing the repositories
+### Choosing what to serve
 
-There are two ways to choose the repositories of a provider:
+There are three ways, and each provider uses exactly one:
 
-- `Repositories` lists them. Installing the App on another repository does not
-  enable onejob for it. An empty list is an error.
-- `Discover` serves the repositories that the installation of the App has access
-  to, and notices changes while onejob runs. It has to be turned on.
+- `Repositories` lists repositories. They can belong to several accounts.
+  Installing the App on another repository does not enable onejob for it. An
+  empty list is an error.
+- `Discover` names an account. It serves the repositories of that account that
+  the App is installed on, and notices changes while onejob runs.
+- `Organization` names an organization. One scale set and one session for each
+  runner set serve all its repositories, however many there are.
 
-Prefer the list. `Discover` is meant for a personal account with a small number
-of repositories, because GitHub has no runners for a whole personal account. It
-is not well suited for many repositories. Each one needs its own scale sets,
-sessions and connections, even if it never has a job, and it takes longer until
-all of them are served, as described [below](#growth-and-limits-of-github). The
-provider logs a warning if there are more than 60 queues. For an organization, a
-scale set of the organization would serve all its repositories with a single
-session for each runner set. The provider does not support that yet.
+Use `Organization` for an organization. GitHub has no runners for a whole
+personal account, so that one needs one of the other two. Prefer the list.
+`Discover` is meant for a small number of repositories. It is not well suited
+for many, because each one needs its own scale sets, sessions and connections,
+even if it never has a job, and it takes longer until all of them are served, as
+described [below](#growth-and-limits-of-github). The provider logs a warning if
+there are more than 60 queues.
+
+### Finding the installation
+
+GitHub gives tokens to an installation of the App on an account. Its ID is not
+in the configuration, because it changes when the App is removed and installed
+again. The provider asks for it with the key of the App, right before each
+request for a token:
+
+| Way            | Request                                   |
+| -------------- | ----------------------------------------- |
+| `Repositories` | `/repos/OWNER/NAME/installation` for each |
+| `Discover`     | `/users/ACCOUNT/installation`             |
+| `Organization` | `/orgs/ORGANIZATION/installation`         |
+
+GitHub documents the second one for users. It also answered for an organization
+in a test.
+
+- The ID is not kept. If the App was installed again, the next token is for the
+  new installation, and no queue has to wait for the lookup of another one.
+- The provider never asks for all installations of the App. Everyone can install
+  a public App, so that list can have accounts that the configuration does not
+  name, and it grows with them.
+- The answer must name the account of the configuration. GitHub follows a
+  repository that moved to another account. Such an answer, and one without a
+  valid ID, counts as a status 404.
+- If the lookup fails, the request for the token fails in the same way. What the
+  provider does about [errors](#sessions), rate limits and
+  [runners to remove](#removing-a-runner) is therefore the same for both. No
+  failure ends onejob, and none says anything about a runner, so the pool keeps
+  the machines. This also applies right after a restart.
+
+**Renamed accounts.** GitHub does not find an account by its old name, and
+another account can take that name. If its owner then installs the App too,
+onejob serves that account. Without `Discover`, it also takes the machines from
+before for machines of that account, and can delete them together with their
+jobs. Others can only install a public App, so the App should be private. The
+provider cannot notice this, because the configuration only has the name.
+
+### Repositories
 
 `Discover` skips public repositories. Everyone can propose a change to one, and
 its workflow may then run on a machine. GitHub recommends self-hosted runners
@@ -711,17 +755,18 @@ do not count as public.
 With `Discover`, archived and disabled repositories are never served, not even
 if they are listed, because they cannot run jobs. If `Repositories` has a name
 that the installation has no access to, the provider logs a warning once and
-does not serve it. There is no list of exceptions. The installation of the App
-can exclude repositories, and so can using `Repositories` alone.
+does not serve it. A name that belongs to another account is an error. There is
+no list of exceptions. The installation of the App can exclude repositories, and
+so can using `Repositories` alone.
 
 **Reading the list.** With `Discover`, the provider asks GitHub for all
 repositories of the installation when it starts, and again 90 seconds after each
 answer. `DiscoverInterval` changes that time, to 10 seconds or more. It first
-requests a new token that can only read metadata. The list has pages of 100
-repositories, which are read one after another. After an error, the provider
-tries again after 1 second, which doubles up to 1 minute, or waits for as long
-as a rate limit lasts, but at most 1 hour. Until the first list was read, no
-repository is served.
+looks up the installation and requests a new token that can only read metadata.
+The list has pages of 100 repositories, which are read one after another. After
+an error, the provider tries again after 1 second, which doubles up to 1 minute,
+or waits for as long as a rate limit lasts, but at most 1 hour. Until the first
+list was read, no repository is served.
 
 A request that fails changes nothing. Neither does an answer that lacks the
 number of repositories or the list. An answer is complete if all pages have the
@@ -776,23 +821,47 @@ without a request. A forged ID can only lead to another repository of the
 installation, which has no runner of this name. The job then only loses its own
 machine, as with a repository that is served.
 
+### Runner groups and public repositories
+
+Each scale set of an organization is in a group of runners, and the group
+decides which repositories can use it. The provider uses the default group,
+whose ID is 1, or the one that `RunnerGroup` names. All runner sets of a
+provider are in the same group. Another group needs another jobs provider.
+
+The provider looks up a group by its name before each lookup of a scale set, and
+does not remember its ID. If there is no such group, it returns or logs an error
+that says so. It never creates a group, and never uses another one instead.
+
+GitHub keeps public repositories out of a group until an owner of the
+organization lets them in. Everyone can propose a change to a public repository,
+and its workflow may then run on a machine. When a worker opens its first
+session, the provider therefore asks GitHub about the group, with a token that
+can only read self-hosted runners. If public repositories can use the group, it
+logs a warning. It does not refuse to work, because that was a decision of an
+owner, and someone can change the group after any check. If the check fails, the
+provider logs that and goes on, and checks again with the next session.
+
 ### Growth and limits of GitHub
 
 With R repositories that are served and S runner sets, there are Q = R x S
-queues. Each has a scale set, a session and a poll that is always open. Queues
-do not share connections, so each has at least one, and about 3 while it opens a
-session. A poll that finds nothing takes 50 seconds, so a queue makes about 72
-an hour. They go to the Actions service, and GitHub does not document whether it
-has limits.
+queues. For an organization there are only S, and nothing below grows with its
+repositories. Each has a scale set, a session and a poll that is always open.
+Queues do not share connections, so each has at least one, and about 3 while it
+opens a session. A poll that finds nothing takes 50 seconds, so a queue makes
+about 72 an hour. They go to the Actions service, and GitHub does not document
+whether it has limits.
 
-Requests to `api.github.com` count towards the limits of the installation:
+Requests to `api.github.com` count towards the limits of the installation. The
+lookup of the installation uses the key of the App instead of a token, and
+GitHub does not document what it counts towards. These numbers include it:
 
 | Purpose                             | Requests                                                                             |
 | ----------------------------------- | ------------------------------------------------------------------------------------ |
-| List of N repositories (`Discover`) | 40 x (1 + N / 100, rounded up) an hour, so 80 for up to 100, at 90 seconds           |
-| Queue                               | 3 when it starts, and 3 whenever its token expired, whose lifetime is not documented |
+| List of N repositories (`Discover`) | 40 x (2 + N / 100, rounded up) an hour, so 120 for up to 100, at 90 seconds          |
+| Queue                               | 4 when it starts, and 4 whenever its token expired, whose lifetime is not documented |
+| Check of the group (`Organization`) | 3 for each runner set when it starts                                                 |
 | Queue that GitHub refuses           | about 4 attempts an hour                                                             |
-| Runners to remove from such a queue | 1 attempt a minute for the queue, mostly 1 or 2 requests                             |
+| Runners to remove from such a queue | 1 attempt a minute for the queue, mostly 1 to 3 requests                             |
 
 GitHub documents these limits, and that they can change:
 
@@ -803,11 +872,12 @@ GitHub documents these limits, and that they can change:
 - In general, 80 requests a minute and 500 an hour that create content. Whether
   the requests for tokens count as such is not documented.
 
-**Pace.** The first attempts of the queues are therefore spread out, however the
-repositories were chosen. 10 queues can start at once, and then one every 3
-seconds. An attempt costs 3 requests of 5 points each, and up to 7 if it fails,
-because the library repeats requests. 20 queues a minute are 300 to 700 points.
-The last queue starts after about 3 x (Q - 10) seconds:
+**Pace.** The first attempts of the queues are therefore spread out, whatever
+the provider serves. 10 queues can start at once, and then one every 3 seconds.
+An attempt costs 3 requests of 5 points each and the lookup, which costs 1. It
+is up to 7 requests of 5 points if it fails, because the library repeats
+requests. 20 queues a minute are 320 to 720 points. The last queue starts after
+about 3 x (Q - 10) seconds:
 
 | Queues | Last one starts after |
 | ------ | --------------------- |
@@ -823,7 +893,7 @@ then wait for as long as GitHub says and try again.
 Applying a list takes time in proportion to N + Q. If there are too many queues,
 serve fewer repositories, with `Repositories` or in the installation of the App.
 
-### Limits when repositories change
+### Limits when something changes
 
 These are accepted:
 
@@ -832,17 +902,23 @@ These are accepted:
   apart. A machine can be deleted together with its job, and jobs of the new
   repository can wait until the machines of the old one are gone. Do not use
   such a name again while jobs run.
-- Turning `Discover` on or off changes the names of the queues. The provider
-  returns an error for runners from before, so their machines stay until they
-  power off or reach the maximum lifetime, and count towards `max`. The pool
-  also creates one machine too many for each job that runs. Change it while no
-  machines are left.
+- Another way to choose what to serve, another organization and another group
+  change the names of the queues. The provider returns an error for runners from
+  before, so their machines stay until they power off or reach the maximum
+  lifetime, and count towards `max`. The pool also creates one machine too many
+  for each job that runs. Change them while no machines are left. The same
+  happens if a group or an organization gets another name.
+- The scale sets from before stay too. GitHub does not document which one gets a
+  job if a repository and its organization both have one with the same name. A
+  job that goes to the old one waits for a runner that does not come. Delete the
+  old scale sets, or give the runner sets new names.
 - After a rename, the demand of the new queue includes the jobs that run, but
   their machines count for the old one. The pool creates one machine too many
   for each of these jobs, until they end. A restart does not change that.
-- If a repository is gone, GitHub cannot be asked about its runners once the
-  token of the queue expired, or after a restart. Machines whose runner waits
-  then stay until they reach the maximum lifetime.
+- If a repository is gone, or the App is not installed anymore, GitHub cannot be
+  asked about its runners once the token of the queue expired, or after a
+  restart. Machines whose runner waits then stay until they reach the maximum
+  lifetime.
 - A public repository that `Repositories` lists has to be renamed there too.
 - The scale sets of a repository that is not served anymore stay, and jobs for
   them wait.
@@ -852,10 +928,10 @@ These are accepted:
 
 ### Scale sets
 
-The provider creates a scale set if the repository has none with the name of the
-runner set, in the default group of runners. It uses an existing one as it is.
-The scale sets that it creates turn off updates of the runner, because the image
-decides its version.
+The provider creates a scale set if the repository or the group of the
+organization has none with the name of the runner set. It uses an existing one
+as it is. The scale sets that it creates turn off updates of the runner, because
+the image decides its version.
 
 The provider does not remember the IDs of scale sets, but looks them up by name.
 If someone deletes a scale set, the next session creates it again. Preparing a
@@ -863,9 +939,9 @@ runner never creates one.
 
 Scale sets are never deleted, unlike in the example of GitHub. Jobs that wait
 while onejob is stopped are still there when it starts again. The scale sets of
-a repository that is not served anymore, or of a runner set that was removed
-from the configuration, stay too. Jobs for them wait for a runner that does not
-come, until someone deletes the scale sets at GitHub.
+a repository or organization that is not served anymore, or of a runner set that
+was removed from the configuration, stay too. Jobs for them wait for a runner
+that does not come, until someone deletes the scale sets at GitHub.
 
 ### Sessions
 
@@ -893,11 +969,11 @@ each time.
 While GitHub cannot be reached, the demand of the queue stays as it was, because
 the pool deletes booting machines as soon as the demand falls. After 5 minutes
 without a new session or a successful poll, the provider reports a demand of 0
-once, if it reported one before. Otherwise a repository on which the App is not
-installed anymore would hold machines forever. This happens between two
-attempts, so it can take a few minutes longer. Runners with a job are not
-affected, because GitHub refuses to remove them, or cannot be asked. The next
-session reports the demand again.
+once, if it reported one before. Otherwise a repository or organization on which
+the App is not installed anymore would hold machines forever. This happens
+between two attempts, so it can take a few minutes longer. Runners with a job
+are not affected, because GitHub refuses to remove them, or cannot be asked. The
+next session reports the demand again.
 
 ### Calls and errors
 
@@ -924,6 +1000,8 @@ Errors of the library can contain credentials: the URL of the message queue, or
 parts of an answer that could not be decoded. The provider replaces every error
 by one of its own. It says what failed and has the HTTP status, the network
 error or the time that a rate limit lasts, but no URL and no text from GitHub.
+If GitHub refuses a request, the error also says to check where the App is
+installed, its permissions and the name in the configuration.
 
 ### Capacity and waiting jobs
 
@@ -957,9 +1035,9 @@ are errors, such as a timeout, a rate limit, or a status 404 or 409 that does
 not name the runner or its job.
 
 A runner that finished its job no longer exists, and counts as removed. The name
-is looked up in the whole repository. If the runner that is found belongs to
-another scale set, the provider leaves it alone and returns an error. It does
-the same if the scale set of the queue does not exist.
+is looked up in the whole repository or organization. If the runner that is
+found belongs to another scale set, the provider leaves it alone and returns an
+error. It does the same if the scale set of the queue does not exist.
 
 The pool asks about each machine every 10 seconds until it gets an answer. If
 GitHub [refuses](#sessions) a request, the provider returns an error without a

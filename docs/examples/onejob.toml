@@ -31,9 +31,11 @@ disk_template = "templates/ubuntu-24-04-cloud"
 
 [jobs.personal.github]
 client_id = "Iv1.example"
-installation_id = 12345678
 private_key_file = "github.pem"
 repositories = ["octo/alpha", "octo/beta"]
+# To serve a whole organization, use these in place of repositories:
+# organization = "octo"
+# runner_group = "builders" # optional
 
 [jobs.personal.runner_sets.linux]
 image = "ghcr.io/krystal/actions-runner"

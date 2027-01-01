@@ -53,6 +53,12 @@ type fakeGitHub struct {
 	// answer replaces the answer of the fake, unless it returns nil and no error.
 	// It is called without the lock.
 	answer func(request string, r *http.Request) (*http.Response, error)
+	// installations has the ID of the installation on each account.
+	installations map[string]int
+	// groups has the IDs of the runner groups of the organization besides the default
+	// one. Public repositories can use publicGroup.
+	groups      map[string]int
+	publicGroup int
 	// installed are the repositories of the installation. If there is none, every
 	// name works, and is also the home of what is in the repository.
 	installed []*fakeRepository
@@ -62,6 +68,8 @@ type fakeGitHub struct {
 	capacity  int
 	// discovers is true if the provider asks for the repositories.
 	discovers bool
+	// organized is true if the provider serves an organization.
+	organized bool
 	// changed is closed when there is a new message.
 	changed chan struct{}
 }
@@ -101,6 +109,7 @@ func (r *fakeRepository) home() string { return "id/" + strconv.Itoa(r.id) }
 type fakeScaleSet struct {
 	id               int
 	repository, name string
+	group            int
 	settings         string
 	assigned         int // the demand that a new session reports, or -1 for none
 	session          string
@@ -127,6 +136,7 @@ func newFake(t *testing.T) *fakeGitHub {
 	f := &fakeGitHub{
 		t: t, mux: http.NewServeMux(), names: map[string]string{},
 		began: time.Now(), changed: make(chan struct{}),
+		installations: map[string]int{"octo": 12},
 	}
 	const (
 		service   = "service.example/{owner}/{name}/_apis/"
@@ -138,10 +148,17 @@ func newFake(t *testing.T) *fakeGitHub {
 		name, pattern string
 		handler       http.HandlerFunc
 	}{
-		{"get token", "POST api.github.com/app/installations/1/access_tokens", f.getToken},
+		{"get installation", "GET api.github.com/repos/{account}/{name}/installation", f.getInstallation},
+		{"get installation", "GET api.github.com/repositories/{id}/installation", f.getInstallation},
+		{"get installation", "GET api.github.com/users/{account}/installation", f.getInstallation},
+		{"get installation", "GET api.github.com/orgs/{account}/installation", f.getInstallation},
+		{"get token", "POST api.github.com/app/installations/{installation}/access_tokens", f.getToken},
 		{"list repositories", "GET api.github.com/installation/repositories", f.listRepositories},
 		{"get registration", "POST api.github.com/repos/{owner}/{name}/actions/runners/registration-token", f.getRegistration},
+		{"get registration", "POST api.github.com/orgs/{name}/actions/runners/registration-token", f.getRegistration},
+		{"check group", "GET api.github.com/orgs/{account}/actions/runner-groups/{group}", f.checkGroup},
 		{"get connection", "POST api.github.com/actions/runner-registration", f.getConnection},
+		{"get group", "GET " + service + "runtime/runnergroups/{$}", f.getGroup},
 		{"get scale set", "GET " + scaleSets, f.getScaleSet},
 		{"create scale set", "POST " + scaleSets, f.createScaleSet},
 		{"open session", "POST " + scaleSets + "/{set}/sessions", f.openSession},
@@ -167,18 +184,17 @@ func newFake(t *testing.T) *fakeGitHub {
 // config has one repository and one runner set.
 func (f *fakeGitHub) config() Config {
 	return Config{
-		ClientID:       "client",
-		InstallationID: 1,
-		PrivateKey:     testKey(),
-		Repositories:   []string{"octo/alpha"},
-		RunnerSets:     map[string]RunnerSet{"small": {}},
-		Logger:         slog.New(slog.NewTextHandler(&f.log, nil)),
+		ClientID:     "client",
+		PrivateKey:   testKey(),
+		Repositories: []string{"octo/alpha"},
+		RunnerSets:   map[string]RunnerSet{"small": {}},
+		Logger:       slog.New(slog.NewTextHandler(&f.log, nil)),
 	}
 }
 
 func (f *fakeGitHub) provider(cfg Config) *Provider {
 	f.t.Helper()
-	f.discovers = cfg.Discover
+	f.discovers, f.organized = cfg.Discover != "", cfg.Organization != ""
 	p, err := newProvider(cfg, &http.Client{Transport: f})
 	if err != nil {
 		f.t.Fatal(err)
@@ -209,7 +225,7 @@ func (f *fakeGitHub) addScaleSetIn(home, name string) *fakeScaleSet {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.lastID++
-	s := &fakeScaleSet{id: f.lastID, repository: home, name: name}
+	s := &fakeScaleSet{id: f.lastID, repository: home, name: name, group: defaultGroup}
 	f.scaleSets = append(f.scaleSets, s)
 	return s
 }
@@ -299,6 +315,8 @@ func (f *fakeGitHub) RoundTrip(r *http.Request) (*http.Response, error) {
 	installed := f.installed != nil
 	f.mu.Unlock()
 	switch {
+	case name == "get installation":
+		event += " " + strings.TrimSuffix(strings.TrimPrefix(r.URL.Path, "/"), "/installation")
 	case name == "poll":
 		event += " capacity=" + r.Header.Get("X-ScaleSetMaxCapacity")
 	case name == "list repositories":
@@ -346,22 +364,79 @@ func list[T any](found []T) map[string]any {
 	return map[string]any{"count": len(found), "value": found}
 }
 
+// repositoryOf returns the home of the organization if there is no owner.
 func repositoryOf(r *http.Request) string {
-	return strings.ToLower(r.PathValue("owner") + "/" + r.PathValue("name"))
+	owner := r.PathValue("owner")
+	if owner == "" {
+		owner = "orgs"
+	}
+	return strings.ToLower(owner + "/" + r.PathValue("name"))
 }
 
-// metadataToken is a token that can only read metadata.
-const metadataToken = canary + "-metadata"
+const (
+	// metadataToken is a token that can only read metadata.
+	metadataToken = canary + "-metadata"
+	// groupToken is a token that can only read what belongs to self-hosted runners.
+	groupToken = canary + "-runners"
+	// organizationHome is where the scale sets and runners of the organization are.
+	organizationHome = "orgs/octo"
+)
+
+func (f *fakeGitHub) wantJWT(r *http.Request) {
+	if jwt := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer "); strings.Count(jwt, ".") != 2 {
+		f.t.Errorf("the request %s has no JWT", r.URL.Path)
+	}
+}
+
+// setInstallation changes the installation on octo. Without an ID there is none.
+func (f *fakeGitHub) setInstallation(id int) {
+	f.edit(func() { f.installations["octo"] = id })
+}
+
+func (f *fakeGitHub) getInstallation(w http.ResponseWriter, r *http.Request) {
+	f.wantJWT(r)
+	if r.Header.Get("User-Agent") != "onejob" || r.Header.Get("Accept") != "application/vnd.github+json" {
+		f.t.Errorf("headers of the lookup = %v", r.Header)
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	id := f.installations[strings.ToLower(r.PathValue("account"))]
+	if id == 0 {
+		reply(w, http.StatusNotFound, map[string]string{"message": canary})
+		return
+	}
+	// The configuration can have another spelling.
+	reply(w, http.StatusOK, installation(id, strings.ToUpper(r.PathValue("account"))))
+}
+
+func installation(id int, login string) map[string]any {
+	return map[string]any{"id": id, "account": map[string]string{"login": login}}
+}
 
 // getToken returns a token for the whole installation or for one repository, whose
 // home is then a part of it.
 func (f *fakeGitHub) getToken(w http.ResponseWriter, r *http.Request) {
+	f.wantJWT(r)
+	account := ""
+	f.edit(func() {
+		for name, id := range f.installations {
+			if id > 0 && strconv.Itoa(id) == r.PathValue("installation") {
+				account = name
+			}
+		}
+	})
+	if account == "" {
+		reply(w, http.StatusNotFound, map[string]string{"message": canary})
+		return
+	}
 	body, _ := io.ReadAll(r.Body)
 	if r.ContentLength != int64(len(body)) {
 		f.t.Errorf("Content-Length = %d, want %d", r.ContentLength, len(body))
 	}
-	token := canary
+	token := canary + "-" + account
 	switch {
+	case f.organized && string(body) == `{"permissions":{"organization_self_hosted_runners":"read"}}`:
+		token = groupToken
 	case f.discovers && string(body) == `{"permissions":{"metadata":"read"}}`:
 		token = metadataToken
 	case f.discovers:
@@ -376,12 +451,9 @@ func (f *fakeGitHub) getToken(w http.ResponseWriter, r *http.Request) {
 			reply(w, http.StatusUnprocessableEntity, map[string]string{"message": canary})
 			return
 		}
-		token += "-" + home
+		token = canary + "-" + home
 	case len(body) > 0:
 		f.t.Errorf("request for a token = %q, want nothing", body)
-	}
-	if jwt := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer "); strings.Count(jwt, ".") != 2 {
-		f.t.Error("the request for a token has no JWT")
 	}
 	reply(w, http.StatusCreated, map[string]string{"token": token})
 }
@@ -425,6 +497,9 @@ func (f *fakeGitHub) installedAs(match func(*fakeRepository) bool) *fakeReposito
 
 // homeOf returns nothing if no repository has the name now.
 func (f *fakeGitHub) homeOf(name string) string {
+	if !strings.Contains(name, "/") {
+		return "orgs/" + name
+	}
 	f.mu.Lock()
 	everyName := f.installed == nil
 	f.mu.Unlock()
@@ -440,9 +515,10 @@ func (f *fakeGitHub) homeOf(name string) string {
 
 func (f *fakeGitHub) getRegistration(w http.ResponseWriter, r *http.Request) {
 	home := f.homeOf(repositoryOf(r))
-	allowed := home != ""
+	_, own, _ := strings.Cut(r.Header.Get("Authorization"), canary+"-")
+	owner, _, _ := strings.Cut(repositoryOf(r), "/")
+	allowed := home != "" && (own == owner || "orgs/"+own == home)
 	if f.discovers {
-		_, own, _ := strings.Cut(r.Header.Get("Authorization"), canary+"-")
 		allowed = own == home
 		// The name can belong to another repository now, but the provider must have
 		// seen it as the name of this one.
@@ -469,12 +545,33 @@ func (f *fakeGitHub) getConnection(w http.ResponseWriter, r *http.Request) {
 	reply(w, http.StatusOK, map[string]string{"url": "https://service.example/" + repository, "token": token})
 }
 
+func (f *fakeGitHub) getGroup(w http.ResponseWriter, r *http.Request) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	found := []map[string]any{}
+	if id := f.groups[r.FormValue("groupName")]; id != 0 {
+		found = append(found, map[string]any{"id": id, "name": r.FormValue("groupName")})
+	}
+	reply(w, http.StatusOK, list(found))
+}
+
+func (f *fakeGitHub) checkGroup(w http.ResponseWriter, r *http.Request) {
+	if r.Header.Get("Authorization") != "Bearer "+groupToken {
+		f.t.Error("the token for the runner group can do more than read it")
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	reply(w, http.StatusOK, map[string]any{
+		"allows_public_repositories": strconv.Itoa(f.publicGroup) == r.PathValue("group"),
+	})
+}
+
 func (f *fakeGitHub) getScaleSet(w http.ResponseWriter, r *http.Request) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	found := []map[string]any{}
 	for _, s := range f.scaleSets {
-		if s.repository == repositoryOf(r) && s.name == r.FormValue("name") && r.FormValue("runnerGroupId") == "1" {
+		if s.repository == repositoryOf(r) && s.name == r.FormValue("name") && r.FormValue("runnerGroupId") == strconv.Itoa(s.group) {
 			found = append(found, map[string]any{"id": s.id, "name": s.name})
 		}
 	}
@@ -492,7 +589,7 @@ func (f *fakeGitHub) createScaleSet(w http.ResponseWriter, r *http.Request) {
 	defer f.mu.Unlock()
 	f.lastID++
 	f.scaleSets = append(f.scaleSets, &fakeScaleSet{
-		id: f.lastID, repository: repositoryOf(r), name: body.Name,
+		id: f.lastID, repository: repositoryOf(r), name: body.Name, group: body.RunnerGroupID,
 		settings: fmt.Sprintf("group %d, %s", body.RunnerGroupID, body.RunnerSetting),
 	})
 	reply(w, http.StatusOK, map[string]any{"id": f.lastID, "name": body.Name})

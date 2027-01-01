@@ -1,8 +1,9 @@
 # Setup
 
-This goes from nothing to a running daemon, with a personal GitHub account and
-virtual machines at Krystal Cloud. [Configuration](configuration.md) describes
-every setting, and [Design](design.md) explains how onejob works.
+This goes from nothing to a running daemon, with a personal GitHub account or an
+organization, and virtual machines at Krystal Cloud.
+[Configuration](configuration.md) describes every setting, and
+[Design](design.md) explains how onejob works.
 
 onejob runs on a computer that is always on, such as a small virtual machine. It
 needs outgoing HTTPS connections to GitHub and Krystal, and SSH connections to
@@ -37,18 +38,58 @@ mkdir -p -m 700 ~/.config/onejob
 
 ## GitHub App
 
-onejob uses a GitHub App of your own to register runners.
+onejob uses a GitHub App of your own to register runners. The App belongs to the
+account whose repositories onejob shall serve, which is your personal account or
+an organization. Follow one of the next two sections, and then
+[Key and installation](#key-and-installation).
 
-1. Open **Settings**, **Developer settings**, **GitHub Apps** and create an App.
-   Any unique name will do, and the address of your GitHub profile works as the
-   homepage. Turn the webhook off, because onejob does not need it. Allow the
-   installation only on your own account.
-2. Under the repository permissions, give it read and write access to
-   **Administration**. GitHub adds read access to the metadata. It needs nothing
-   else.
-3. Note the **Client ID** on the page of the App. It is `client_id` in the
+The App must stay private, so that it can only be installed on the account that
+owns it. That is the choice **Only on this account**. Everyone can install a
+public App. onejob only serves the accounts in its config, but it knows them by
+their names. If your account gets another name, someone else can take the old
+one, install the App and have their jobs run on your machines.
+
+### App for a personal account
+
+This address opens the form with everything filled in. Replace `ACCOUNT` with
+the name of your account, in both places:
+
+```text
+https://github.com/settings/apps/new?name=onejob-ACCOUNT&url=https://github.com/ACCOUNT&public=false&webhook_active=false&administration=write
+```
+
+Or do it by hand. Open **Settings**, **Developer settings**, **GitHub Apps** and
+create an App:
+
+- Any unique name will do, and the address of your GitHub profile works as the
+  homepage.
+- Turn the webhook off, because onejob does not need it.
+- Under the repository permissions, give it read and write access to
+  **Administration**. GitHub adds read access to the metadata. It needs nothing
+  else.
+- Allow the installation only on this account.
+
+### App for an organization
+
+You have to be an owner of the organization. This address opens the form with
+everything filled in. Replace `ORGANIZATION` with the name of the organization,
+in all three places:
+
+```text
+https://github.com/organizations/ORGANIZATION/settings/apps/new?name=onejob-ORGANIZATION&url=https://github.com/ORGANIZATION&public=false&webhook_active=false&organization_self_hosted_runners=write
+```
+
+Or do it by hand. Open the **Settings** of the organization, **Developer
+settings**, **GitHub Apps** and create an App as described
+[above](#app-for-a-personal-account), but with another permission: under the
+organization permissions, give it read and write access to **Self-hosted
+runners**. It needs no access to the administration of repositories.
+
+### Key and installation
+
+1. Note the **Client ID** on the page of the App. It is `client_id` in the
    config.
-4. Generate a private key there. The browser downloads a PEM file, which belongs
+2. Generate a private key there. The browser downloads a PEM file, which belongs
    in the directory as `github.pem`. If onejob runs on another computer than
    your browser, copy it from there and then delete the download:
 
@@ -58,13 +99,34 @@ onejob uses a GitHub App of your own to register runners.
 
    On the computer of onejob, run `chmod 600 ~/.config/onejob/github.pem`.
 
-5. Install the App on your account, on the repositories that onejob shall serve.
-   The address of the page that then opens ends with a number, such as
-   `https://github.com/settings/installations/12345678`. That is
-   `installation_id`.
+3. Install the App on the account. For a personal account, select the
+   repositories that onejob shall serve. For an organization, the
+   [runner group](#runner-group-of-an-organization) decides that.
+
+### Runner group of an organization
+
+In an organization, onejob puts its runners into the default runner group. All
+private repositories can use that one unless someone changed it. To let only
+some repositories use the runners, open the **Settings** of the organization,
+**Actions**, **Runner groups**, and change the access of the group there.
+
+With the Team plan or a higher one, you can also create a group for onejob on
+the same page. Its name is then `runner_group` in the config. onejob does not
+create it.
+
+### Public repositories
 
 Prefer private repositories. Everyone can propose a change to a public one, and
 the workflow in it may then run on your machines.
+
+With a personal account, onejob only serves the public repositories that you
+list, unless you turn on `discover_public`. In an organization, public
+repositories cannot use the runners unless someone allowed them in the runner
+group. If that is so, onejob logs a warning when it starts,
+`public repositories can use the runner group`, and serves them. If it cannot
+find out, it logs
+`cannot find out whether public repositories can use the runner group`, and
+works anyway.
 
 ## Krystal Cloud
 
@@ -187,9 +249,10 @@ The token then needs `security_groups:read` in place of `security_groups` and
 `virtual_machine_groups`. With the optional scope `virtual_machine_groups:read`,
 onejob can tell a wrong ID from a missing security group.
 
-**From an older version.** Older versions always needed a `group`. Such a config
-and its token still work, and nothing changes. To let onejob create the groups
-instead:
+**From an older version.** Older versions always needed a `group`. With one, the
+settings for Krystal and the token still work, and nothing changes there. Those
+for GitHub [have changed](configuration.md#changing-what-is-served). To let
+onejob create the groups instead:
 
 1. Run the new version with `group` until the machines that the older version
    made are gone. That takes at most as long as `max_lifetime`, which is 12
@@ -198,7 +261,8 @@ instead:
 3. Delete the old groups once the virtual machine group is empty.
 
 To go back to an older version, first set `group` to the ID of the group that
-onejob created. The log has it after the start, as `virtual_machine_group`.
+onejob created. The log has it after the start, as `virtual_machine_group`. Also
+go back to the settings for GitHub that the older version knows.
 
 ## SSH key
 
@@ -232,8 +296,9 @@ Then change these settings:
   a router that translates addresses, it is the public address of the router.
 - `organization` and each `package` are what you found
   [above](#ids-and-permalinks). Also compare `data_center` and `network`.
-- `client_id`, `installation_id` and `repositories` are those of your GitHub
-  App.
+- `client_id` is that of your GitHub App.
+- `repositories` are those of your personal account that onejob shall serve. For
+  an organization, replace the setting with `organization` and its name.
 - `max` of the compute config is the highest number of machines that you want to
   pay for at the same time.
 - If one size of machine is enough, remove the variant `large`, the target that
@@ -246,8 +311,8 @@ bin/onejob check --config ~/.config/onejob/onejob.yaml
 ```
 
 This finds mistakes in the config and in the keys. It sends no request, so it
-does not find a wrong token or ID, or a placeholder of the example that you
-forgot.
+does not find a wrong token, ID or name, or a placeholder of the example that
+you forgot.
 
 ## Run it
 
@@ -256,7 +321,10 @@ bin/onejob run --config ~/.config/onejob/onejob.yaml
 ```
 
 The log goes to stderr. After a few seconds, it should say `listening for jobs`
-for each repository and runner set, and have no lines with `WARN` or `ERROR`.
+for each repository and runner set, or once for each runner set of an
+organization, and have no lines with `WARN` or `ERROR`. If it says
+`check the client ID and the private key`, also check the name in the config,
+the permissions of the App and where it is installed.
 
 onejob has then reached GitHub and Krystal, and created its groups there. If a
 setting for Krystal is wrong, an error names it and its value. onejob goes on

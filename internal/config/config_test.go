@@ -40,7 +40,6 @@ jobs:
   personal:
     github:
       client_id: Iv1.example
-      installation_id: 12345678
       private_key_file: github.pem
       repositories: [octo/alpha]
     runner_sets:
@@ -63,7 +62,6 @@ network = "uk-lon-01-public"
 small = {package = "example-small", disk_template = "ubuntu"}
 [jobs.personal.github]
 client_id = "Iv1.example"
-installation_id = 12345678
 private_key_file = "github.pem"
 repositories = ["octo/alpha"]
 [jobs.personal.runner_sets.linux]
@@ -154,7 +152,7 @@ func TestExamples(t *testing.T) {
 			},
 		}},
 		GitHub: map[string]github.Config{"personal": {
-			ClientID: "Iv1.example", InstallationID: 12345678, PrivateKey: "canary-github.pem",
+			ClientID: "Iv1.example", PrivateKey: "canary-github.pem",
 			Repositories: []string{"octo/alpha", "octo/beta"},
 			RunnerSets:   map[string]github.RunnerSet{"linux": {Image: image}, "linux-large": {}},
 		}},
@@ -207,19 +205,27 @@ func TestValid(t *testing.T) {
 			return c.Krystal["london"].Group == "vmgrp_example"
 		}},
 		"discover": {
-			replace(t, minimalYAML, "repositories: [octo/alpha] => discover: true\n"+
+			replace(t, minimalYAML, "repositories: [octo/alpha] => discover: octo\n"+
 				"      discover_public: true\n      discover_interval: 2m"),
-			replace(t, minimalTOML, `repositories = ["octo/alpha"] => discover = true`+
+			replace(t, minimalTOML, `repositories = ["octo/alpha"] => discover = "octo"`+
 				"\ndiscover_public = true\n"+`discover_interval = "2m"`),
 			func(c Config) bool {
 				g := c.GitHub["personal"]
-				return g.Discover && g.DiscoverPublic && g.DiscoverInterval == 2*time.Minute && len(g.Repositories) == 0
+				return g.Discover == "octo" && g.DiscoverPublic && g.DiscoverInterval == 2*time.Minute && len(g.Repositories) == 0
 			},
 		},
 		"discover_public without an effect": {
 			replace(t, minimalYAML, "client_id: Iv1.example => client_id: Iv1.example\n      discover_public: false"),
-			replace(t, minimalTOML, "installation_id => discover_public = false\ninstallation_id"),
+			replace(t, minimalTOML, "client_id => discover_public = false\nclient_id"),
 			func(c Config) bool { return !c.GitHub["personal"].DiscoverPublic },
+		},
+		"organization": {
+			replace(t, minimalYAML, "repositories: [octo/alpha] => organization: octo\n      runner_group: Big Builders"),
+			replace(t, minimalTOML, `repositories = ["octo/alpha"] => organization = "octo"`+"\nrunner_group = \"Big Builders\""),
+			func(c Config) bool {
+				g := c.GitHub["personal"]
+				return g.Organization == "octo" && g.RunnerGroup == "Big Builders" && g.Discover == "" && len(g.Repositories) == 0
+			},
 		},
 		"a name that looks like a number": {
 			strings.ReplaceAll(minimalYAML, "london", `"2404"`),
@@ -352,8 +358,8 @@ func TestProblems(t *testing.T) {
 			"jobs.personal.github.repositories[1]: " + text + "; put it in quotes if it looks like something else",
 		},
 		"text as a boolean": {
-			"client_id: => discover: yes\n      client_id:", "client_id = => discover = \"yes\"\nclient_id =",
-			"jobs.personal.github.discover: must be true or false",
+			"client_id: => discover_public: yes\n      client_id:", "client_id = => discover_public = \"yes\"\nclient_id =",
+			"jobs.personal.github.discover_public: must be true or false",
 		},
 		"a number as a duration": {
 			"jobs:\n => pool: {max_idle: 60}\njobs:\n", "[ssh] => [pool]\nmax_idle = 60\n[ssh]",
@@ -399,7 +405,38 @@ func TestProblems(t *testing.T) {
 				`jobs.personal.runner_sets.linux.targets[1]: the compute config "london" has no variant "smal"`,
 		},
 		"no repositories": {
-			"      repositories: [octo/alpha]\n => ", "repositories = [\"octo/alpha\"]\n => ", "jobs.personal.github.repositories: is missing",
+			"      repositories: [octo/alpha]\n => ", "repositories = [\"octo/alpha\"]\n => ", "jobs.personal.github: " +
+				"needs repositories, discover or organization, to say what to serve",
+		},
+		// It was one in earlier versions.
+		"discover as a boolean": {
+			"repositories: [octo/alpha] => discover: true\n      discover_public: true\n      discover_interval: 2m",
+			"repositories = [\"octo/alpha\"] => discover = true\ndiscover_public = true\ndiscover_interval = \"2m\"",
+			"jobs.personal.github.discover: must be the name of the account whose repositories to serve, such as octo",
+		},
+		"discover as a number": {
+			"repositories: [octo/alpha] => discover: 1", "repositories = [\"octo/alpha\"] => discover = 1",
+			"jobs.personal.github.discover: " + text + "; put it in quotes if it looks like something else",
+		},
+		"an installation ID": {
+			"client_id: => installation_id: 12345678\n      client_id:", "client_id = => installation_id = 12345678\nclient_id =",
+			`jobs.personal.github: unknown setting "installation_id"`,
+		},
+		"an organization with other ways": {
+			"client_id: => organization: octo\n      discover: octo\n      discover_public: true\n      discover_interval: 2m\n      client_id:",
+			"client_id = => organization = \"octo\"\ndiscover = \"octo\"\ndiscover_public = true\ndiscover_interval = \"2m\"\nclient_id =",
+			"jobs.personal.github.repositories: has no effect with organization\n" +
+				"jobs.personal.github.discover: has no effect with organization\n" +
+				"jobs.personal.github.discover_public: has no effect with organization\n" +
+				"jobs.personal.github.discover_interval: has no effect with organization",
+		},
+		"an organization that is empty": {
+			`repositories: [octo/alpha] => organization: ""`, `repositories = ["octo/alpha"] => organization = ""`,
+			"jobs.personal.github.organization: is empty",
+		},
+		"a runner group without an organization": {
+			"client_id: => runner_group: builders\n      client_id:", "client_id = => runner_group = \"builders\"\nclient_id =",
+			"jobs.personal.github.runner_group: has no effect without organization",
 		},
 		"discover settings without discover": {
 			"client_id: => discover_public: true\n      discover_interval: 90s\n      client_id:",
@@ -495,6 +532,7 @@ func TestPrivateKeyInOtherSetting(t *testing.T) {
 		"package: example-small => package: KEY":                   "compute.london.krystal.variants.small.package",
 		"client_id: Iv1.example => client_id: KEY":                 "jobs.personal.github.client_id",
 		"[octo/alpha] => [octo/alpha, KEY]":                        "jobs.personal.github.repositories[1]",
+		"repositories: [octo/alpha] => discover: KEY":              "jobs.personal.github.discover",
 		"        targets: =>         image: KEY\n        targets:": "jobs.personal.runner_sets.linux.image",
 		"{compute: london, => {compute: KEY,":                      "jobs.personal.runner_sets.linux.targets[0].compute",
 		"variant: small} => variant: KEY}":                         "jobs.personal.runner_sets.linux.targets[0].variant",

@@ -4,8 +4,8 @@ package jobs
 import "context"
 
 // Queue is the smallest scope that a runner can be registered for, in one runner
-// set. For GitHub that is one repository, and the scale set in it that has the
-// name of the runner set.
+// set. For GitHub that is one repository or one organization, and the scale set in
+// it that has the name of the runner set.
 type Queue struct {
 	// RunnerSet is a kind of runner that the provider offers. Its name comes from
 	// the configuration.
