@@ -89,12 +89,17 @@ func TestLookupAnswers(t *testing.T) {
 		"no account":      {[]answer{{status: 200, body: `{"id":12}`}}, "HTTP 404"},
 		"no ID":           {[]answer{{status: 200, body: `{"account":{"login":"octo"}}`}}, "HTTP 404"},
 		"negative ID":     {[]answer{{status: 200, body: installation(-12, "octo")}}, "HTTP 404"},
+		"another success": {[]answer{{status: 201, body: `{"token":"` + canary + `-octo"}`}}, "HTTP 404"},
 		"not JSON":        {[]answer{{status: 200, body: "<html>"}}, "HTTP 404"},
 		"refused":         {[]answer{{status: 403}}, "HTTP 403, check the client ID and the private key, that the GitHub App is installed"},
 		// The library tries this 5 times.
 		"limited": {
 			slices.Repeat([]answer{{status: 429, headers: []string{"Retry-After", "70"}}}, 5),
 			"rate limit, try again after 1m10s",
+		},
+		"limited in the body": {
+			[]answer{{status: 403, body: `{"message":"You have exceeded a secondary rate limit."}`}},
+			"rate limit",
 		},
 		"server errors": {[]answer{{status: 500}, {status: 502}}, ""},
 		"renamed": {
@@ -195,6 +200,43 @@ func TestRemoveRunnerWhileLookupFails(t *testing.T) {
 				})
 			})
 		}
+	}
+}
+
+// Only the Actions service knows whether a runner exists. The queue can need new tokens
+// right before the request to remove it, and their failure must not count as the answer.
+func TestRemoveRunnerWhileTokensFail(t *testing.T) {
+	for name, tt := range map[string]struct {
+		request string
+		status  int
+		want    string
+	}{
+		"lookup":                     {"get installation", 404, "HTTP 404"},
+		"lookup, redirected nowhere": {"get installation", 301, "HTTP 301"},
+		"token":                      {"get token", 404, "HTTP 404"},
+		"registration":               {"get registration", 404, "HTTP 404"},
+		"registration, as a success": {"get registration", 200, "unexpected answer"},
+		"connection":                 {"get connection", 404, "HTTP 404"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				f := newFake(t)
+				f.addRunner(testRunner, f.addScaleSet("small").id, true)
+				expired := false
+				f.answer = func(request string, _ *http.Request) (*http.Response, error) {
+					switch {
+					case request == "get scale set":
+						time.Sleep(time.Hour) // The token expires.
+						expired = true
+					case request == tt.request && expired:
+						return response(tt.status, exception("AgentNotFoundException")), nil
+					}
+					return nil, nil
+				}
+				f.wantRemove(f.provider(f.config()), testQueue.Name, testRunner, false, "cannot remove the runner: "+tt.want)
+				f.wantEvents([]string{"get runner", "get scale set", "remove runner"}, "0s get runner", "0s get scale set")
+			})
+		})
 	}
 }
 

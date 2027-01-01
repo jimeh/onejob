@@ -228,7 +228,7 @@ These rules apply:
   that list. Everyone can propose a change to a public repository, and its
   workflow may then run on your machines. `discover_public` allows that for all
   of them.
-- `discover_public` and `discover_interval` are errors without `discover`,
+- `discover_public: true` and `discover_interval` are errors without `discover`,
   because they would have no effect.
 - Without `runner_group`, onejob uses the default group. A group with another
   name must exist. It applies to all runner sets of the jobs provider. For
@@ -239,13 +239,13 @@ These rules apply:
 
 #### Changing what is served
 
-Only change from one of the three to another, or to another organization or
-runner group, when no machine has a job or a runner. Each of these changes the
-names by which onejob finds the queue of a machine, so it could not ask GitHub
-about the runners from before. Their machines would stay until they power off or
-reach `max_lifetime`. So let all jobs end first, and wait a few minutes until
-onejob has deleted their machines. Idle machines that `min` asks for do not
-matter.
+Only change from one of the three to another, or to another organization, runner
+group or account for `discover`, when no machine has a job or a runner. Each of
+these changes the names by which onejob finds the queue of a machine, so it
+could not ask GitHub about the runners from before. Their machines would stay
+until they power off or reach `max_lifetime`. So let all jobs end first, and
+wait a few minutes until onejob has deleted their machines. Idle machines that
+`min` asks for do not matter.
 
 The scale sets from before stay at GitHub, because onejob never deletes them.
 GitHub does not document which one gets a job if a repository and its

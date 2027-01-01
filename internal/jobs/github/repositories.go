@@ -84,7 +84,7 @@ func (p *Provider) newAPI(fullName, body string) api {
 	finder.path += "/installation"
 	client := p.newClient()
 	finder.RoundTripper = client.Transport
-	client.Transport = finder
+	client.Transport = apiAnswers{finder}
 	return api{client: client, jwt: p.jwt}
 }
 

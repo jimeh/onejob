@@ -28,6 +28,22 @@ const (
 
 var tokenPath = fmt.Sprintf("/app/installations/%d/access_tokens", placeholderInstallation)
 
+// apiAnswers makes the library take answers of api.github.com for plain text. Only the
+// Actions service knows the runners. But the library looks for the exceptions of that
+// service in each answer that it did not expect, unless it is plain text. One of them
+// says that a runner does not exist, and its machine is then deleted.
+//
+// It belongs around an installationFinder, because GitHub can redirect a lookup.
+type apiAnswers struct{ http.RoundTripper }
+
+func (a apiAnswers) RoundTrip(r *http.Request) (*http.Response, error) {
+	answer, err := a.RoundTripper.RoundTrip(r)
+	if err == nil && r.URL.Host == apiHost {
+		answer.Header.Set("Content-Type", "text/plain")
+	}
+	return answer, err
+}
+
 // installationFinder sends each request for a token to the installation that the App
 // has at that moment. It keeps nothing, so an App that was installed again works with
 // the next token, and no queue waits for the lookup of another one.
@@ -85,7 +101,8 @@ func (f *installationFinder) find(token *http.Request) (int64, *http.Response, e
 		}
 		return 0, nil, err
 	}
-	if answer.StatusCode != http.StatusOK {
+	// Another success must not count as the answer to the request for the token.
+	if answer.StatusCode >= http.StatusMultipleChoices {
 		return 0, answer, nil
 	}
 	defer answer.Body.Close() //nolint:errcheck // there is nothing left to do with it

@@ -124,6 +124,72 @@ func TestUnknownRunnerGroup(t *testing.T) {
 	})
 }
 
+// Another group has other runners, so without the one of the configuration, nothing is
+// known about a runner.
+func TestDoubtfulRunnerGroup(t *testing.T) {
+	for name, tt := range map[string]struct {
+		group map[string]any // in the answer, or nil for none
+		want  string         // the error, or empty
+	}{
+		"gone":             {nil, `no runner group with the name "builders"`},
+		"another name":     {map[string]any{"id": 5, "name": "others"}, "cannot look up the runner group: unexpected answer"},
+		"no ID":            {map[string]any{"name": "builders"}, "cannot look up the runner group: unexpected answer"},
+		"another spelling": {map[string]any{"id": 5, "name": "Builders"}, ""},
+	} {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				f := newFake(t)
+				s := f.addScaleSetIn(organizationHome, "small")
+				s.group = 5
+				f.addRunnerIn(organizationHome, testRunner, s.id, true)
+				f.answer = func(request string, _ *http.Request) (*http.Response, error) {
+					if request != "get group" {
+						return nil, nil
+					}
+					groups := []map[string]any{}
+					if tt.group != nil {
+						groups = append(groups, tt.group)
+					}
+					return response(http.StatusOK, encode(t, list(groups))), nil
+				}
+				f.wantRemove(f.provider(f.organizing("builders")), "octo@builders", testRunner, false, tt.want)
+				if tt.want != "" {
+					f.wantEvents([]string{"get scale set", "remove runner"})
+				}
+			})
+		})
+	}
+}
+
+// The check is only for a warning, so a check that hangs must not hold up anything.
+func TestGroupCheckHangs(t *testing.T) {
+	for name, at := range map[string]time.Duration{
+		"stop during the check": 10 * time.Second, "stop before the next one": time.Minute,
+	} {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				f := newFake(t)
+				f.addScaleSetIn(organizationHome, "small").assigned = 2
+				f.answer = func(request string, r *http.Request) (*http.Response, error) {
+					if request == "check group" {
+						<-r.Context().Done()
+						return nil, r.Context().Err()
+					}
+					return nil, nil
+				}
+				stop := f.run(f.provider(f.organizing("")))
+				f.after(at)
+				f.wantEvents([]string{"check group"}, "0s check group")
+				f.wantEvents([]string{"open session", "demand"}, "0s open session", "0s demand octo small 2")
+				stop()
+				if got := time.Since(f.began); got != at {
+					t.Errorf("Run returned %s after it was told to", got-at)
+				}
+			})
+		})
+	}
+}
+
 func TestPublicRepositories(t *testing.T) {
 	const public, failed = "public repositories can use the runner group, so", "cannot find out whether public"
 	for name, tt := range map[string]struct {
@@ -139,11 +205,19 @@ func TestPublicRepositories(t *testing.T) {
 		"another group": {group: "builders", public: 1, checks: []string{"0s check group"}},
 		"refused": {
 			public: 1, answer: response(http.StatusForbidden, canary),
-			checks: []string{"0s check group", "1s check group"}, want: map[string]int{public: 1, failed: 1, "HTTP 403": 1},
+			checks: []string{"0s check group", "15m0s check group"}, want: map[string]int{public: 1, failed: 1, "HTTP 403": 1},
 		},
 		"no answer to the question": {
 			public: 1, answer: response(http.StatusOK, `{"id":1,"default":true}`),
-			checks: []string{"0s check group", "1s check group"}, want: map[string]int{public: 1, failed: 1},
+			checks: []string{"0s check group", "15m0s check group"}, want: map[string]int{public: 1, failed: 1},
+		},
+		"limited": {
+			public: 1, answer: response(http.StatusTooManyRequests, "", "Retry-After", "70"),
+			checks: []string{"0s check group", "15m0s check group"}, want: map[string]int{public: 1, failed: 1},
+		},
+		"limited for longer": {
+			public: 1, answer: response(http.StatusTooManyRequests, "", "Retry-After", "1200"),
+			checks: []string{"0s check group", "20m0s check group"}, want: map[string]int{public: 1, failed: 1},
 		},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -162,7 +236,7 @@ func TestPublicRepositories(t *testing.T) {
 					return nil, nil
 				}
 				stop := f.run(f.provider(f.organizing(tt.group)))
-				f.after(time.Minute)
+				f.after(21 * time.Minute)
 				stop()
 				f.wantEvents([]string{"check group"}, tt.checks...)
 				f.wantEvents([]string{"open session"}, "0s open session", "1s open session", "3s open session", "7s open session")

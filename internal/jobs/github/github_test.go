@@ -723,9 +723,12 @@ func TestErrorsHideCredentials(t *testing.T) {
 		answer             func(*http.Request) (*http.Response, error)
 		want               string
 	}{
-		"installation":         {"NewRunner", "get installation", malformedAnswer, "HTTP 404"},
-		"token of the App":     {"NewRunner", "get token", created, "unexpected answer"},
-		"registration token":   {"NewRunner", "get registration", created, "unexpected answer"},
+		"installation":       {"NewRunner", "get installation", malformedAnswer, "HTTP 404"},
+		"token of the App":   {"NewRunner", "get token", created, "unexpected answer"},
+		"registration token": {"NewRunner", "get registration", created, "unexpected answer"},
+		"refused registration": {"NewRunner", "get registration", func(*http.Request) (*http.Response, error) {
+			return response(http.StatusForbidden, malformed), nil
+		}, "HTTP 403"},
 		"connection":           {"NewRunner", "get connection", malformedAnswer, "unexpected answer"},
 		"runner configuration": {"NewRunner", "register runner", malformedAnswer, "unexpected answer"},
 		"session":              {"Run", "open session", malformedAnswer, "unexpected answer"},

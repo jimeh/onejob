@@ -327,6 +327,9 @@ func (f *fakeGitHub) RoundTrip(r *http.Request) (*http.Response, error) {
 		event += " in " + strings.Join(strings.Split(r.URL.Path, "/")[1:3], "/")
 	}
 	f.record(event)
+	if name == "get installation" {
+		f.wantJWT(r) // This is here because most tests replace the answer.
+	}
 	if f.answer != nil {
 		if response, err := f.answer(name, r); response != nil || err != nil {
 			return response, err
@@ -394,7 +397,6 @@ func (f *fakeGitHub) setInstallation(id int) {
 }
 
 func (f *fakeGitHub) getInstallation(w http.ResponseWriter, r *http.Request) {
-	f.wantJWT(r)
 	if r.Header.Get("User-Agent") != "onejob" || r.Header.Get("Accept") != "application/vnd.github+json" {
 		f.t.Errorf("headers of the lookup = %v", r.Header)
 	}

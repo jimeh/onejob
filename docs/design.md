@@ -736,6 +736,8 @@ in a test.
   [runners to remove](#removing-a-runner) is therefore the same for both. No
   failure ends onejob, and none says anything about a runner, so the pool keeps
   the machines. This also applies right after a restart.
+- No answer of `api.github.com` says anything about a runner, whatever is in it.
+  Only the Actions service does.
 
 **Renamed accounts.** GitHub does not find an account by its old name, and
 another account can take that name. If its owner then installs the App too,
@@ -830,16 +832,18 @@ provider are in the same group. Another group needs another jobs provider.
 
 The provider looks up a group by its name before each lookup of a scale set, and
 does not remember its ID. If there is no such group, it returns or logs an error
-that says so. It never creates a group, and never uses another one instead.
+that says so. It never creates a group, and never uses another one instead. An
+answer that has another name or no valid ID is an error too.
 
 GitHub keeps public repositories out of a group until an owner of the
 organization lets them in. Everyone can propose a change to a public repository,
-and its workflow may then run on a machine. When a worker opens its first
-session, the provider therefore asks GitHub about the group, with a token that
-can only read self-hosted runners. If public repositories can use the group, it
-logs a warning. It does not refuse to work, because that was a decision of an
-owner, and someone can change the group after any check. If the check fails, the
-provider logs that and goes on, and checks again with the next session.
+and its workflow may then run on a machine. When a worker starts, the provider
+therefore asks GitHub about the group, with a token that can only read
+self-hosted runners. If public repositories can use the group, it logs a
+warning. It does not refuse to work, because that was a decision of an owner,
+and someone can change the group after any check. The check runs beside the
+sessions, and nothing waits for it. If it fails, the provider logs that and
+checks again after 15 minutes, or later if GitHub asks for that.
 
 ### Growth and limits of GitHub
 
@@ -859,7 +863,7 @@ GitHub does not document what it counts towards. These numbers include it:
 | ----------------------------------- | ------------------------------------------------------------------------------------ |
 | List of N repositories (`Discover`) | 40 x (2 + N / 100, rounded up) an hour, so 120 for up to 100, at 90 seconds          |
 | Queue                               | 4 when it starts, and 4 whenever its token expired, whose lifetime is not documented |
-| Check of the group (`Organization`) | 3 for each runner set when it starts                                                 |
+| Check of the group (`Organization`) | 3 for each runner set when it starts, and every 15 minutes while it fails            |
 | Queue that GitHub refuses           | about 4 attempts an hour                                                             |
 | Runners to remove from such a queue | 1 attempt a minute for the queue, mostly 1 to 3 requests                             |
 
@@ -902,12 +906,13 @@ These are accepted:
   apart. A machine can be deleted together with its job, and jobs of the new
   repository can wait until the machines of the old one are gone. Do not use
   such a name again while jobs run.
-- Another way to choose what to serve, another organization and another group
-  change the names of the queues. The provider returns an error for runners from
-  before, so their machines stay until they power off or reach the maximum
-  lifetime, and count towards `max`. The pool also creates one machine too many
-  for each job that runs. Change them while no machines are left. The same
-  happens if a group or an organization gets another name.
+- Another way to choose what to serve, another account for `Discover`, another
+  organization and another group change the names of the queues. The provider
+  returns an error for runners from before, so their machines stay until they
+  power off or reach the maximum lifetime, and count towards `max`. The pool
+  also creates one machine too many for each job that runs. Change them while no
+  machines are left. The same happens if a group or an organization gets another
+  name.
 - The scale sets from before stay too. GitHub does not document which one gets a
   job if a repository and its organization both have one with the same name. A
   job that goes to the old one waits for a runner that does not come. Delete the

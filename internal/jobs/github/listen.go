@@ -3,6 +3,7 @@ package github
 import (
 	"context"
 	"errors"
+	"sync"
 	"time"
 
 	"github.com/actions/scaleset"
@@ -36,6 +37,10 @@ const (
 	// rateLimitDelay is used if GitHub does not say how long to wait.
 	rateLimitDelay = time.Minute
 	maxDelay       = time.Hour
+
+	// groupCheckDelay is the time between two attempts to find out whether public
+	// repositories can use the runner group.
+	groupCheckDelay = 15 * time.Minute
 
 	// keepDemand is how long the demand of a queue is trusted without an answer
 	// from GitHub.
@@ -161,12 +166,16 @@ type worker struct {
 	answered time.Time
 	// reported is true while the pool has a demand from this worker.
 	reported bool
-	// checked is true once it is known whether public repositories can use the group.
-	checked bool
-	backoff backoff
+	backoff  backoff
 }
 
 func (w *worker) run(ctx context.Context) {
+	if w.organization != "" {
+		// No session waits for this, because it is only for a warning.
+		var check sync.WaitGroup
+		check.Go(func() { w.checkGroup(ctx) })
+		defer check.Wait()
+	}
 	for ctx.Err() == nil {
 		session, err := w.open(ctx)
 		conflict := errors.Is(err, errConflict)
@@ -216,9 +225,6 @@ func (w *worker) open(ctx context.Context) (*scaleset.MessageSessionClient, erro
 			return nil, err
 		}
 	}
-	if w.organization != "" && !w.checked {
-		w.checkGroup(ctx, group)
-	}
 	session, err := call(ctx, callTimeout, "open a session",
 		func(ctx context.Context) (*scaleset.MessageSessionClient, error) {
 			return w.client.MessageSessionClient(ctx, scaleSet.ID, "onejob")
@@ -239,20 +245,31 @@ func (w *worker) open(ctx context.Context) (*scaleset.MessageSessionClient, erro
 
 // checkGroup warns if public repositories can use the runners. It does not keep them
 // from doing so: an owner of the organization has allowed it on purpose, and can do
-// that after any check. If it fails, the next session tries again.
-func (w *worker) checkGroup(ctx context.Context, group int) {
-	public, err := w.groupIsPublic(ctx, group)
-	switch {
-	case ctx.Err() != nil:
-		return
-	case err != nil:
-		w.log.Warn("cannot find out whether public repositories can use the runner group", "error", err)
-		return
-	case public:
-		w.log.Warn("public repositories can use the runner group, so a workflow in a change that "+
-			"a stranger proposes may run on a machine", "runner_group_id", group)
+// that after any check. It tries until it knows or ctx ends.
+func (q *queue) checkGroup(ctx context.Context) {
+	for ctx.Err() == nil {
+		public := false
+		group, err := q.groupID(ctx, callTimeout)
+		if err == nil {
+			public, err = q.groupIsPublic(ctx, group)
+		}
+		if ctx.Err() != nil {
+			return
+		}
+		if err == nil {
+			if public {
+				q.log.Warn("public repositories can use the runner group, so a workflow in a change that "+
+					"a stranger proposes may run on a machine", "runner_group_id", group)
+			}
+			return
+		}
+		q.log.Warn("cannot find out whether public repositories can use the runner group", "error", err)
+		delay := groupCheckDelay
+		if e, ok := errors.AsType[*callError](err); ok {
+			delay = max(delay, e.pause())
+		}
+		sleepUntil(ctx, time.Now().Add(delay))
 	}
-	w.checked = true
 }
 
 // listen polls until something fails.

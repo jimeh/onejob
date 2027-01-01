@@ -433,6 +433,9 @@ func (q *queue) groupID(ctx context.Context, timeout time.Duration) (int, error)
 			if err != nil && strings.Contains(err.Error(), "no runner group found with name") {
 				return nil, nil
 			}
+			if err == nil && (group.ID <= 0 || !strings.EqualFold(group.Name, q.group)) {
+				return nil, errors.New("the answer is about another group")
+			}
 			return group, err
 		})
 	if err != nil {
