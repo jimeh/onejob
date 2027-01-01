@@ -1,5 +1,5 @@
 {
   "proseWrap": "always",
   "printWidth": 80,
-  "ignorePatterns": ["mise.lock"]
+  "ignorePatterns": ["CHANGELOG.md", "mise.lock"]
 }

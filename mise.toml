@@ -9,6 +9,7 @@ golangci-lint = "2"
 lefthook = "2"
 "aqua:oxc-project/oxc/oxfmt" = "0"
 arbitre = "3"
+goreleaser = "2"
 pinact = "5"
 shellcheck = "0"
 zizmor = "1"
@@ -35,8 +36,8 @@ description = "Lint the Go code"
 run = "golangci-lint run"
 
 [tasks."lint:shell"]
-description = "Lint the Bash programs that run on the machines"
-run = "shellcheck internal/access/ssh/machine/*.sh internal/jobs/github/machine/*.sh"
+description = "Lint the Bash programs"
+run = "shellcheck internal/access/ssh/machine/*.sh internal/jobs/github/machine/*.sh scripts/*.sh"
 
 [tasks."lint:workflows"]
 description = "Check GitHub Actions workflows: syntax, security, pinned versions"
@@ -66,6 +67,10 @@ run = "golangci-lint fmt --diff"
 description = "Check the formatting of Markdown, YAML and TOML"
 run = "oxfmt --check ."
 
+[tasks."release:snapshot"]
+description = "Build the files of a release into dist/ without publishing them"
+run = ["goreleaser check", "goreleaser release --snapshot --clean"]
+
 [tasks.check]
-description = "Run everything CI runs: build, lint, formatting and tests"
+description = "Run everything the job check of CI runs: build, lint, formatting and tests"
 depends = ["build", "lint", "format:check", "test"]

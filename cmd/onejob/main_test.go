@@ -16,6 +16,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -84,6 +85,9 @@ func TestUsage(t *testing.T) {
 		"--help":                            {exitOK, "Usage:"},
 		"run -h":                            {exitOK, "Usage:"},
 		"check --help":                      {exitOK, "Usage:"},
+		"version":                           {exitOK, " " + runtime.GOOS + "/" + runtime.GOARCH + " "},
+		"--version":                         {exitOK, " " + runtime.GOOS + "/" + runtime.GOARCH + " "},
+		"version now":                       {exitUsage, `unexpected argument "now"`},
 		"":                                  {exitUsage, "the command is missing"},
 		"start":                             {exitUsage, `unknown command "start"`},
 		"run":                               {exitUsage, "--config is missing"},

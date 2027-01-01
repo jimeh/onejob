@@ -1,0 +1,32 @@
+version: 2
+
+project_name: onejob
+
+builds:
+  - main: ./cmd/onejob
+    # In a folder, as "mise run build" makes it, so that the commands in
+    # docs/setup.md work in an unpacked archive and in a Git checkout.
+    binary: bin/onejob
+    env: [CGO_ENABLED=0]
+    goos: [linux, darwin]
+    goarch: [amd64, arm64]
+    # Go itself records the version, from the tag.
+    flags: [-trimpath, -buildvcs=true]
+    ldflags: [-s -w]
+    mod_timestamp: "{{ .CommitTimestamp }}"
+
+archives:
+  - wrap_in_directory: true
+    # The settings can change, so these must be those of the version.
+    files:
+      - LICENSE
+      - README.md
+      - docs/examples/*
+      - docs/onejob.schema.json
+
+checksum:
+  name_template: checksums.txt
+
+# release-please writes it.
+changelog:
+  disable: true
