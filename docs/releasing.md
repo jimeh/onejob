@@ -19,6 +19,11 @@ workflow `semantic-pr` checks. Before 1.0.0, `feat:` and breaking changes, such
 as `feat!:`, raise the middle number, and `fix:`, `perf:` and `revert:` the last
 one. Other types, such as `docs:` and `ci:`, make no release.
 
+release-please also reads the descriptions, which become part of the commit.
+Before you merge a pull request of somebody else, look for lines that start with
+`BREAKING CHANGE:` or `Release-As:`, and for paragraphs that start like a title,
+such as `feat: ...`. They change the version or the changelog too.
+
 Each pull request also builds the programs and tries them on the same systems,
 with the same workflow. To build them on your own computer, run
 `mise run release:snapshot`, which writes them to `dist/` and publishes nothing.
@@ -48,7 +53,10 @@ The tag exists before the programs are built, and nothing may move it, because
   next run makes a second draft. Then start the workflow by hand if it did not
   run.
 
-Never change a published release. Make a new version instead.
+A published release is immutable. GitHub refuses to change its files or its tag,
+and nobody can use the tag again, even after the release is deleted. If it has a
+mistake, release a new version. A draft is not immutable, so all repairs above
+work.
 
 ## Settings of the repository
 
@@ -62,13 +70,10 @@ These settings are needed:
   secret of the whole repository would be open to workflows on every branch. If
   the environment is missing, GitHub creates it without that limit, so add the
   limit before the secret.
-- **Squash merging uses the title of the pull request** for the commit, and no
-  description. By default, GitHub takes the title of the commit if there is only
-  one, which `semantic-pr` does not check. release-please also reads the
-  description of a commit, where a line such as `BREAKING CHANGE: ...` changes
-  the version.
-- **The ruleset of `main`** only allows squash merging, and requires the check
-  `semantic-pr`. Otherwise a commit whose title nobody checked can change the
-  version, or be missing from the changelog.
+- **Only squash merging is allowed**, and it uses the title and the description
+  of the pull request for the commit. By default, GitHub takes the title of the
+  commit if there is only one, which `semantic-pr` does not check.
+- **The ruleset of `main`** requires the check `semantic-pr`. Otherwise a commit
+  whose title is wrong can be missing from the changelog.
 - **Immutable releases** are turned on, so that nobody can change the files or
   the tag of a published release.
