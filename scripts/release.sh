@@ -22,7 +22,14 @@ check_tag_name() {
   [[ $1 =~ $version_tag ]] || fail "The tag has to be like v1.2.3."
 }
 
+# Fails unless checksums.txt is right and has every archive in this folder. The
+# attestations are for the files in it.
 check_sums() {
+  local listed found
+  listed=$(awk '{ print $2 }' checksums.txt | sort)
+  found=$(printf '%s\n' onejob_*.tar.gz | sort)
+  [[ $listed == "$found" && $(wc -l <<<"$found") -eq 4 ]] ||
+    fail "checksums.txt does not have exactly the four archives: $listed"
   if [[ $(uname -s) == Darwin ]]; then
     shasum -a 256 --check --strict checksums.txt
   else
@@ -36,7 +43,11 @@ version_at() { git show "$1:.github/.release-please-manifest.json" | jq -er '.".
 # this version. The tag alone does not prove that, because others can make tags.
 find_commit() {
   local tag=$1 commit after before
-  commit=$(git rev-parse --verify --quiet "refs/tags/$tag") || fail "There is no tag $tag."
+  # The checkout has main as it was when the workflow started, and release-please
+  # can make a version of a newer commit.
+  git fetch --quiet origin +refs/heads/main:refs/remotes/origin/main "+refs/tags/$tag:refs/tags/$tag" ||
+    fail "The tag $tag cannot be read."
+  commit=$(git rev-parse --verify "refs/tags/$tag")
   [[ $(git cat-file -t "$commit") == commit ]] ||
     fail "The tag $tag is annotated, so release-please did not make it."
   git merge-base --is-ancestor "$commit" refs/remotes/origin/main ||
@@ -90,7 +101,8 @@ publish() {
 
   found=$(gh api "repos/$repo/git/ref/tags/$tag" --jq .object.sha)
   [[ $found == "$commit" ]] || fail "The tag $tag is now at $found and not at $commit."
-  drafts=$(gh api --paginate "repos/$repo/releases?per_page=100" \
+  # Only the newest ones, so that this does not grow with every release.
+  drafts=$(gh api "repos/$repo/releases?per_page=100" \
     --jq '.[] | select(.draft) | "\(.tag_name) \(.id)"')
   id=$(awk -v tag="$tag" '$1 == tag { print $2 }' <<<"$drafts")
   [[ $id =~ ^[0-9]+$ ]] || fail "There is not exactly one draft of the release $tag: ${id:-none}"

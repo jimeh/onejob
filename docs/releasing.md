@@ -16,8 +16,8 @@ release:
 
 The version comes from the titles of the merged pull requests, which the
 workflow `semantic-pr` checks. Before 1.0.0, `feat:` and breaking changes, such
-as `feat!:`, raise the middle number, and `fix:` and `perf:` the last one. Other
-types, such as `docs:` and `ci:`, make no release.
+as `feat!:`, raise the middle number, and `fix:`, `perf:` and `revert:` the last
+one. Other types, such as `docs:` and `ci:`, make no release.
 
 Each pull request also builds the programs and tries them on the same systems,
 with the same workflow. To build them on your own computer, run
@@ -28,9 +28,10 @@ with the same workflow. To build them on your own computer, run
 The tag exists before the programs are built, and nothing may move it, because
 `go install` already uses it. Find the job that failed:
 
-- **`build`, `test` or `publish`:** run the failed jobs again. If a script or a
-  workflow has a mistake, repair it on `main` and start the workflow by hand. It
-  is safe to repeat:
+- **`build`, `test` or `publish`:** run the failed jobs again within seven days,
+  which is how long GitHub keeps the files of the build. After that, or once you
+  repaired a mistake in a script or a workflow on `main`, start the workflow by
+  hand. It is safe to repeat:
 
   ```sh
   gh workflow run release.yml -f tag=vX.Y.Z
@@ -38,6 +39,8 @@ The tag exists before the programs are built, and nothing may move it, because
 
   The build uses `.goreleaser.yaml` and the code of the tag. If the mistake is
   there, delete the draft but not the tag, and release the next version.
+  Attestations name the commit of the workflow, which is newer than the tag
+  then.
 
 - **`release-please`, without a draft:** run that job again.
 - **`release-please`, with a draft:** the merged pull request may still have the
@@ -59,6 +62,8 @@ The workflows need these settings:
   secret of the whole repository would be open to workflows on every branch. If
   the environment is missing, GitHub creates it without that limit, so add the
   limit before the secret.
-- **Squash merging uses the title of the pull request** for the commit. By
-  default, GitHub takes the title of the commit if there is only one, which
-  `semantic-pr` does not check.
+- **Squash merging uses the title of the pull request** for the commit, and no
+  description. By default, GitHub takes the title of the commit if there is only
+  one, which `semantic-pr` does not check. release-please also reads the
+  description of a commit, where a line such as `BREAKING CHANGE: ...` changes
+  the version.
