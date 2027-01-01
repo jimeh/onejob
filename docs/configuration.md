@@ -106,7 +106,8 @@ and why you must not replace it while there are machines.
 The firewall of each machine only lets `allowed_sources` in. They are the
 addresses that the machines see, so after any address translation. onejob
 reaches machines at Krystal over IPv4, so there must be an IPv4 prefix, such as
-`203.0.113.10/32`. The security group at Krystal must allow the same address.
+`203.0.113.10/32`. The security group that onejob creates at Krystal lets the
+same addresses in. If you set `group`, your security group must do that.
 
 onejob opens `port` in the firewall of the machine, but does not make the SSH
 server listen on it. Only change it if your disk template does that.
@@ -151,7 +152,7 @@ time, and what they can cost. Machines count until they are deleted.
 | --------------------- | -------- | --------------------------------------------------------------- |
 | `token_file`, `token` | required | A token for the API                                             |
 | `organization`        | required | The ID of the organization                                      |
-| `group`               | required | The ID of the virtual machine group                             |
+| `group`               | none     | The ID of a virtual machine group of your own                   |
 | `data_center`         | required | The permalink of the data center, such as `uk-lon-01`           |
 | `network`             | required | The permalink of its public network, such as `uk-lon-01-public` |
 | `variants`            | none     | The kinds of machines, each with a name of your choice          |
@@ -159,13 +160,18 @@ time, and what they can cost. Machines count until they are deleted.
 Each variant needs a `package`, which is the permalink of a size, and a
 `disk_template`, which is the permalink of an Ubuntu 24.04 template.
 
-[Setup](setup.md#krystal-cloud) says which scopes the token needs, how to create
-the group for now, and how to find the IDs and permalinks.
+[Setup](setup.md#krystal-cloud) says which scopes the token needs and how to
+find the IDs and permalinks.
+
+Without `group`, onejob creates a virtual machine group and a security group
+itself. With it, onejob uses that group and never changes it. Read
+[Groups at Krystal](setup.md#groups-at-krystal) before you add, change or remove
+it while there are machines.
 
 ### Several compute configs
 
-There can be several, also in the same organization. Each needs a virtual
-machine group of its own. Two of them must never use the same group.
+There can be several, also in the same organization. Two of them must never have
+the same `group`.
 
 To remove one, first remove it from all runner sets and wait until its machines
 are gone. Otherwise they stay and cost money, because nothing deletes them. See

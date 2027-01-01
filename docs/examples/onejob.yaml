@@ -18,7 +18,6 @@ compute:
     krystal:
       token_file: krystal_token
       organization: org_example
-      group: vmgrp_example
       data_center: uk-lon-01
       network: uk-lon-01-public
       variants:

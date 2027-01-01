@@ -146,7 +146,7 @@ func TestExamples(t *testing.T) {
 			Key: "canary-ssh_key", AllowedSources: []netip.Prefix{netip.MustParsePrefix("203.0.113.10/32")}, Port: 22,
 		},
 		Krystal: map[string]krystal.Config{"london": {
-			Name: "london", Token: "canary-krystal_token", Organization: "org_example", Group: "vmgrp_example",
+			Name: "london", Token: "canary-krystal_token", Organization: "org_example",
 			DataCenter: "uk-lon-01", Network: "uk-lon-01-public",
 			Variants: map[string]krystal.Variant{
 				"small": {Package: "example-small", DiskTemplate: "templates/ubuntu-24-04-cloud"},
@@ -198,6 +198,14 @@ func TestValid(t *testing.T) {
 			"jobs = {}\n" + minimalTOML[:strings.Index(minimalTOML, "[jobs")],
 			func(c Config) bool { return len(c.GitHub) == 0 && len(c.Pool.Compute) == 1 },
 		},
+		"no group": {
+			replace(t, minimalYAML, "      group: vmgrp_example\n => "),
+			replace(t, minimalTOML, "group = \"vmgrp_example\"\n => "),
+			func(c Config) bool { return c.Krystal["london"].Group == "" },
+		},
+		"a group": {minimalYAML, minimalTOML, func(c Config) bool {
+			return c.Krystal["london"].Group == "vmgrp_example"
+		}},
 		"discover": {
 			replace(t, minimalYAML, "repositories: [octo/alpha] => discover: true\n"+
 				"      discover_public: true\n      discover_interval: 2m"),

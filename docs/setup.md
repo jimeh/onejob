@@ -71,26 +71,21 @@ the workflow in it may then run on your machines.
 Use an organization that has nothing else in it. A token for the API cannot be
 limited to a group of machines, so it can delete everything in its organization.
 
-onejob does not create the two groups below yet, so for now you create them
-yourself:
-
-1. Create a **virtual machine group** for each compute config, and put nothing
-   else into it. onejob deletes the machines that it created there.
-2. Create a **security group** and associate it with the virtual machine group.
-   It must allow all outgoing traffic, but not all incoming traffic. It needs
-   one rule for incoming traffic, which allows TCP port 22 from the public IPv4
-   address of onejob. If onejob runs on a machine at Krystal, the rule can name
-   that machine instead of an address. onejob creates no machines if there is no
-   security group, but it does not check the rules.
-
-Then create an **API token** with these scopes:
+Create an **API token** with these scopes:
 
 - `virtual_machines`
-- `security_groups:read`
+- `virtual_machine_groups`
+- `security_groups`
 - `trash_objects:read`
 - `trash_objects:purge`
 - `disks:read`
 - `tasks:read`
+
+These two are optional. With them, onejob checks the packages and disk templates
+in the config when it starts:
+
+- `virtual_machine_packages:read`
+- `disk_templates:read`
 
 If one is missing, the log of onejob names it. Run this command, paste the token
 and press Enter. The terminal does not show it:
@@ -108,13 +103,13 @@ unset token
 
 ### IDs and permalinks
 
-The config needs the ID of the organization and of the virtual machine group,
-and the permalinks of a data center, its public network, a package and a disk
-template. A package is a size of machine. A permalink is a readable name, such
-as `uk-lon-01`. The API lists all of them. This works best with a second token
-that has the scopes `organizations:read`, `virtual_machine_groups:read`,
-`virtual_machine_packages:read` and `disk_templates:read`, and that you delete
-afterwards. Run this command, paste that token and press Enter:
+The config needs the ID of the organization, and the permalinks of a data
+center, its public network, a package and a disk template. A package is a size
+of machine. A permalink is a readable name, such as `uk-lon-01`. The API lists
+all of them. This works best with a second token that has the scopes
+`organizations:read`, `virtual_machine_packages:read` and `disk_templates:read`,
+and that you delete afterwards. Run this command, paste that token and press
+Enter:
 
 ```sh
 read -rs lookup_token
@@ -138,7 +133,6 @@ krystal data_centers
 krystal "virtual_machine_packages?per_page=100"
 krystal "organizations/organization/available_networks?organization[id]=$organization"
 krystal "organizations/organization/disk_templates?organization[id]=$organization&include_universal=true&per_page=100"
-krystal "organizations/organization/virtual_machine_groups?organization[id]=$organization"
 ```
 
 Each answer is JSON on one long line. If `jq` is installed, add `| jq` to a
@@ -153,6 +147,59 @@ unset lookup_token
 The disk template must be Ubuntu 24.04. onejob is only tested with
 `templates/ubuntu-24-04-cloud`.
 
+### Groups at Krystal
+
+There is nothing to do here for a new setup. onejob creates a virtual machine
+group and a security group for each compute config, and repairs them if someone
+changes them. The security group only lets `allowed_sources` in, over SSH. Both
+have the same name, which starts with `onejob-`, and the log shows it after the
+start. [Groups](design.md#groups) explains how this works.
+
+- Do not rename them, because onejob would create new ones.
+- Do not add rules to the security group, because onejob removes them.
+- If several installations of onejob share an organization, give their compute
+  configs different names.
+- onejob never deletes the groups. After you have
+  [removed a compute config](design.md#removing-a-compute-config), you can
+  delete both at Krystal, once the virtual machine group is empty. Deleting a
+  security group opens its machines to the internet within seconds.
+
+**Your own groups.** To use rules of your own, or a token that cannot change
+security groups, create the two groups yourself:
+
+1. Create a virtual machine group for the compute config, and put nothing else
+   into it. Neither another compute config nor another installation may use it.
+2. Create a security group and associate it with the virtual machine group. It
+   must allow all outgoing traffic, but not all incoming traffic. It needs one
+   rule for incoming traffic, which allows TCP port 22 from the public IPv4
+   address of onejob. If onejob runs on a machine at Krystal, the rule can name
+   that machine instead of an address. onejob creates no machines if there is no
+   security group, but it does not check the rules.
+3. Set `group` in the config to the ID of the virtual machine group. This
+   command finds it, as [above](#ids-and-permalinks) but with a token that has
+   the scope `virtual_machine_groups:read`:
+
+   ```sh
+   krystal "organizations/organization/virtual_machine_groups?organization[id]=$organization"
+   ```
+
+The token then needs `security_groups:read` in place of `security_groups` and
+`virtual_machine_groups`. With the optional scope `virtual_machine_groups:read`,
+onejob can tell a wrong ID from a missing security group.
+
+**From an older version.** Older versions always needed a `group`. Such a config
+and its token still work, and nothing changes. To let onejob create the groups
+instead:
+
+1. Run the new version with `group` until the machines that the older version
+   made are gone. That takes at most as long as `max_lifetime`, which is 12
+   hours by default. Without `group`, onejob does not recognize them.
+2. Give the token the scopes above, remove `group`, and start onejob again.
+3. Delete the old groups once the virtual machine group is empty.
+
+To go back to an older version, first set `group` to the ID of the group that
+onejob created. The log has it after the start, as `virtual_machine_group`.
+
 ## SSH key
 
 onejob reaches its machines with one SSH key, which you create once:
@@ -163,7 +210,8 @@ ssh-keygen -t ed25519 -N '' -f ~/.config/onejob/ssh_key
 
 Keep a copy of this file in a safe place, and never replace it while there are
 machines. onejob also needs it to recognize them, so with another key it can
-reach none of the machines that exist. See [Lost SSH key](#lost-ssh-key).
+neither reach nor delete the machines that exist. See
+[Lost SSH key](#lost-ssh-key).
 
 ## Config
 
@@ -181,7 +229,7 @@ Then change these settings:
 - `allowed_sources` is the public IPv4 address of onejob as the machines see it,
   followed by `/32`. On a machine at Krystal, `ip -4 -br addr` shows it. Behind
   a router that translates addresses, it is the public address of the router.
-- `organization`, `group` and each `package` are what you found
+- `organization` and each `package` are what you found
   [above](#ids-and-permalinks). Also compare `data_center` and `network`.
 - `client_id`, `installation_id` and `repositories` are those of your GitHub
   App.
@@ -209,12 +257,12 @@ bin/onejob run --config ~/.config/onejob/onejob.yaml
 The log goes to stderr. After a few seconds, it should say `listening for jobs`
 for each repository and runner set, and have no lines with `WARN` or `ERROR`.
 
-onejob has then reached GitHub and Krystal. But it does not use the virtual
-machine group, the network, the package and the disk template before it creates
-a machine, which with a `min` of 0 is when the first job waits. Watch the log
-during that job. If one of them is wrong, it says `cannot create machine` with a
-reason. If the reason is that the virtual machine group has no security group,
-the ID of the group can also be wrong.
+onejob has then reached GitHub and Krystal, and created its groups there. If a
+setting for Krystal is wrong, an error names it and its value. onejob goes on
+after such an error, so correct the setting and start it again. Without the two
+optional scopes, a wrong package or disk template only shows when onejob creates
+a machine, which with a `min` of 0 is when the first job waits. The log then
+says `cannot create machine` with a reason.
 
 The names of the runner sets are what workflows use in `runs-on`. To try it, put
 this into the file `.github/workflows/onejob.yml` in one of the repositories:
@@ -254,7 +302,7 @@ User=$USER
 ExecStart=$PWD/bin/onejob run --config $HOME/.config/onejob/onejob.yaml
 Restart=on-failure
 RestartSec=10
-TimeoutStopSec=2min
+TimeoutStopSec=3min
 
 [Install]
 WantedBy=multi-user.target
@@ -272,11 +320,11 @@ onejob stops after SIGTERM or SIGINT (Ctrl-C), and then exits with 0. Jobs that
 run go on, and the next start takes their machines over. Machines that exist
 cost money while onejob is stopped, because nothing deletes them.
 
-It first waits for its calls in progress. Creating a machine can take 90
-seconds, so let a supervisor wait for at least 2 minutes before it ends the
-process by force, such as with `TimeoutStopSec=2min` in systemd or
-`stop_grace_period: 2m` in Docker Compose. Otherwise a machine may stay behind
-that onejob does not know yet.
+It first waits for its calls in progress. Creating a machine can take 2 minutes,
+so let a supervisor wait for at least 3 minutes before it ends the process by
+force, such as with `TimeoutStopSec=3min` in systemd or `stop_grace_period: 3m`
+in Docker Compose. Otherwise a machine may stay behind that onejob does not know
+yet.
 
 If onejob exits with 1, it failed or the config is wrong. A supervisor should
 start it again, because one reason is a part that ended unexpectedly. The exit
@@ -292,8 +340,8 @@ connect, check that
 
 - `allowed_sources` has the public IPv4 address of onejob as the machines see
   it,
-- the security group allows port 22 from the same address, or from the machine
-  of onejob, and
+- your security group allows port 22 from the same address, or from the machine
+  of onejob, if you set `group`, and
 - `port` in the config is the port on which the machines listen for SSH. The
   default is right unless your disk template changes it.
 
@@ -319,8 +367,12 @@ Restore the file from your copy. If there is none:
 1. Stop onejob.
 2. Wait until all jobs have ended, and delete the machines in the virtual
    machine group at Krystal, also from the trash.
-3. Create a new key, and start onejob.
+3. Create a new key, and start onejob. It creates new groups, unless the config
+   has a `group`. Delete the old ones then.
 
-If you skip the second step, onejob cannot reach the old machines. Those whose
-job has ended are still deleted, because they power off. The others count
-towards `max` and cost money until they are 12 hours old.
+If you skip the second step, nothing deletes the old machines, and they cost
+money until you do. onejob only logs a warning with their names. To let onejob
+delete them, set `group` to the ID of their virtual machine group until they are
+gone. onejob cannot reach them, but it deletes those whose job has ended,
+because they power off. The others count towards `max` until they are 12 hours
+old.

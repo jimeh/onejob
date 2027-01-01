@@ -2,6 +2,7 @@
 package daemon
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -11,6 +12,7 @@ import (
 	"sync"
 
 	"github.com/jimeh/onejob/internal/access/ssh"
+	"github.com/jimeh/onejob/internal/compute"
 	"github.com/jimeh/onejob/internal/compute/vm"
 	"github.com/jimeh/onejob/internal/compute/vm/krystal"
 	"github.com/jimeh/onejob/internal/config"
@@ -24,6 +26,8 @@ type Daemon struct {
 	pool    *pool.Pool
 	jobs    map[string]pool.Jobs
 	keyFile string
+	// tasks run next to the pool. They end when they are done or ctx is canceled.
+	tasks []func(ctx context.Context)
 }
 
 // New checks what the parts say about the config. It sends no request and changes
@@ -34,11 +38,21 @@ func New(cfg config.Config, log *slog.Logger) (*Daemon, error) {
 	if err != nil {
 		problems = append(problems, err)
 	}
+	var publicKey []byte // stays empty if there is a problem, and is then not used
+	if access != nil {
+		publicKey = access.PublicKey()
+	}
 
 	// The config stays as it is.
+	var tasks []func(context.Context)
 	services, providers := maps.Clone(cfg.Pool.Compute), maps.Clone(cfg.Pool.Jobs)
 	for _, name := range slices.Sorted(maps.Keys(cfg.Krystal)) {
-		driver, err := krystal.New(cfg.Krystal[name])
+		settings := cfg.Krystal[name]
+		settings.Installation = compute.InstallationTag(publicKey)
+		settings.AllowedSources = cfg.SSH.AllowedSources
+		settings.Port = cmp.Or(cfg.SSH.Port, ssh.DefaultPort)
+		settings.Logger = log.With("compute", name)
+		driver, err := krystal.New(settings)
 		if err != nil {
 			problems = append(problems, fmt.Errorf("compute config %q: %w", name, err))
 			continue
@@ -46,6 +60,7 @@ func New(cfg config.Config, log *slog.Logger) (*Daemon, error) {
 		service := services[name]
 		service.Provider = vm.New(driver, access)
 		services[name] = service
+		tasks = append(tasks, driver.Prepare)
 	}
 	for _, name := range slices.Sorted(maps.Keys(cfg.GitHub)) {
 		settings := cfg.GitHub[name]
@@ -63,15 +78,15 @@ func New(cfg config.Config, log *slog.Logger) (*Daemon, error) {
 		return nil, errors.Join(problems...)
 	}
 	cfg.Pool.Compute, cfg.Pool.Jobs, cfg.Pool.Logger = services, providers, log
-	return newDaemon(cfg.Pool, cfg.KeyFile)
+	return newDaemon(cfg.Pool, cfg.KeyFile, tasks)
 }
 
-func newDaemon(cfg pool.Config, keyFile string) (*Daemon, error) {
+func newDaemon(cfg pool.Config, keyFile string, tasks []func(context.Context)) (*Daemon, error) {
 	p, err := pool.New(cfg)
 	if err != nil {
 		return nil, err
 	}
-	return &Daemon{log: cfg.Logger, pool: p, jobs: cfg.Jobs, keyFile: keyFile}, nil
+	return &Daemon{log: cfg.Logger, pool: p, jobs: cfg.Jobs, keyFile: keyFile, tasks: tasks}, nil
 }
 
 var errEnded = errors.New("a jobs provider ended although it should run")
@@ -90,6 +105,9 @@ func (d *Daemon) Run(ctx context.Context) error {
 	d.log.Info("onejob has started")
 	var parts sync.WaitGroup
 	parts.Go(func() { d.pool.Run(ctx) })
+	for _, task := range d.tasks {
+		parts.Go(func() { task(ctx) })
+	}
 	for name, j := range d.jobs {
 		parts.Go(func() {
 			err := j.Provider.Run(ctx, d.pool.For(name))

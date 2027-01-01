@@ -19,6 +19,14 @@ func TestTags(t *testing.T) {
 	}
 }
 
+// The groups at a service have this tag in their name, and the machines as a mark.
+func TestInstallationTag(t *testing.T) {
+	key := make([]byte, 32)
+	if got, want := InstallationTag(key), "mzuhvlpymk6xo3ep"; got != want {
+		t.Errorf("InstallationTag = %q, want %q", got, want)
+	}
+}
+
 func TestNewName(t *testing.T) {
 	config, set := ConfigTag("config"), SetTag("jobs", "set")
 	name := NewName(config, set)

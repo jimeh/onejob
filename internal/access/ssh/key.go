@@ -25,6 +25,12 @@ func (p *Provider) hostKey(name string) (ed25519.PrivateKey, error) {
 	return ed25519.NewKeyFromSeed(seed), nil
 }
 
+// PublicKey returns the public key of onejob, which identifies the installation.
+func (p *Provider) PublicKey() ed25519.PublicKey {
+	public, _ := p.key.Public().(ed25519.PublicKey) // It always is one.
+	return public
+}
+
 // parseKey reads the key of onejob. The causes are not part of the errors, because
 // they could quote what is in its place.
 func parseKey(text string) (ed25519.PrivateKey, error) {

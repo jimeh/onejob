@@ -6,8 +6,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"maps"
 	"net/http"
+	"net/netip"
 	"slices"
 	"strings"
 	"sync"
@@ -31,17 +33,35 @@ const (
 	groupID    = "vmg_test"
 )
 
+var (
+	installation      = compute.InstallationTag([]byte("ours"))
+	otherInstallation = compute.InstallationTag([]byte("theirs"))
+)
+
 func testConfig() Config {
 	return Config{
-		Name:         configName,
-		Token:        tokenCanary,
-		Organization: "org_test",
-		Group:        groupID,
-		DataCenter:   "test-01",
-		Network:      "test-01-public",
-		Variants:     map[string]Variant{"small": {Package: "pkg-small", DiskTemplate: "ubuntu"}},
+		Name:           configName,
+		Token:          tokenCanary,
+		Organization:   "org_test",
+		Installation:   installation,
+		Group:          groupID,
+		AllowedSources: []netip.Prefix{netip.MustParsePrefix("203.0.113.10/32")},
+		Port:           22,
+		DataCenter:     "test-01",
+		Network:        "test-01-public",
+		Variants:       map[string]Variant{"small": {Package: "pkg-small", DiskTemplate: "ubuntu"}},
 	}
 }
+
+// automatic returns the config of a driver that makes its groups.
+func automatic() Config {
+	cfg := testConfig()
+	cfg.Group = ""
+	return cfg
+}
+
+// wantedRule is what the config asks for, as text has it.
+const wantedRule = "inbound TCP allow 22 [203.0.113.10/32]"
 
 func newName() string {
 	return compute.NewName(compute.ConfigTag(configName), compute.SetTag("ci", "set"))
@@ -100,6 +120,25 @@ func (v *fakeVM) hasDisk() bool {
 	return v.exists() && (v.gone.IsZero() || time.Now().Before(v.gone.Add(-diskGoneFirst)))
 }
 
+type fakeGroup struct {
+	id, name string
+	created  time.Time
+}
+
+// fakeSecurityGroup is a security group. Its rules are by ID.
+type fakeSecurityGroup struct {
+	id, name          string
+	inbound, outbound bool
+	associations      []string
+	rules             map[string]securityGroupRule
+	changed           time.Time
+}
+
+// text returns a rule as text.
+func (r securityGroupRule) text() string {
+	return fmt.Sprintf("%s %s %s %s %s", r.Direction, r.Protocol, r.Action, r.Ports, r.Targets)
+}
+
 type fakeTask struct {
 	ends   time.Time
 	result string
@@ -133,9 +172,17 @@ type cloud struct {
 	// from 1, and a function that has the usual effect.
 	intercept map[string]func(n int, next exchange, req *http.Request) (*http.Response, error)
 
+	// log has what the drivers logged.
+	log logs
+	// rule is the only one that a security group of a driver may have when it builds a
+	// machine.
+	rule string
+
 	mu             sync.Mutex
 	vms            []*fakeVM
-	securityGroups []any
+	groups         []*fakeGroup
+	securityGroups []*fakeSecurityGroup
+	ids            int // that were given to groups and rules
 	otherTrash     []any
 	tasks          map[string]*fakeTask
 	requests       []request
@@ -144,23 +191,47 @@ type cloud struct {
 	refused        int // requests beyond the limit
 }
 
+// newCloud returns a cloud with a virtual machine group and a security group that someone
+// made, and a driver that has the group in its config.
 func newCloud(t *testing.T) (*cloud, *Driver) {
 	t.Helper()
-	c := &cloud{
-		t:        t,
-		pageSize: 100,
-		intercept: make(map[string]func(int, exchange, *http.Request) (
-			*http.Response, error)),
-		securityGroups: []any{map[string]any{"id": "sg_test", "associations": []string{groupID}}},
-		tasks:          make(map[string]*fakeTask),
-	}
+	c := emptyCloud(t)
+	c.groups = []*fakeGroup{{id: groupID, name: "made by hand"}}
+	c.securityGroups = []*fakeSecurityGroup{{
+		id: "sg_test", name: "made by hand", outbound: true, associations: []string{groupID},
+	}}
 	return c, c.driver()
 }
 
-// driver returns another driver, as after a restart.
+// newAutomatic returns a cloud without groups and a driver that makes its own.
+func newAutomatic(t *testing.T) (*cloud, *Driver) {
+	t.Helper()
+	c := emptyCloud(t)
+	return c, c.driverWith(automatic())
+}
+
+func emptyCloud(t *testing.T) *cloud {
+	t.Helper()
+	return &cloud{
+		t:        t,
+		rule:     wantedRule,
+		pageSize: 100,
+		intercept: make(map[string]func(int, exchange, *http.Request) (
+			*http.Response, error)),
+		tasks: make(map[string]*fakeTask),
+	}
+}
+
+// driver returns another driver with the usual config, as after a restart.
 func (c *cloud) driver() *Driver {
 	c.t.Helper()
-	d, err := newDriver(testConfig(), c)
+	return c.driverWith(testConfig())
+}
+
+func (c *cloud) driverWith(cfg Config) *Driver {
+	c.t.Helper()
+	cfg.Logger = slog.New(slog.NewTextHandler(&c.log, nil))
+	d, err := newDriver(cfg, connection{c, cfg})
 	if err != nil {
 		c.t.Fatal(err)
 	}
@@ -169,7 +240,9 @@ func (c *cloud) driver() *Driver {
 
 // annotations returns those of a machine that was created with the name.
 func annotations(name string) map[string]string {
-	return map[string]string{"onejob": compute.ConfigTag(configName), "onejob-name": name}
+	return map[string]string{
+		"onejob": compute.ConfigTag(configName), "onejob-name": name, "onejob-installation": installation,
+	}
 }
 
 // add adds a machine of that age, which was created with that host name.
@@ -210,6 +283,29 @@ func (c *cloud) times(op string, start time.Time) []int {
 	return times
 }
 
+// wantLogged checks how many lines of the log have that text.
+func (c *cloud) wantLogged(text string, want int) {
+	c.t.Helper()
+	got := 0
+	for line := range strings.Lines(c.log.String()) {
+		if strings.Contains(line, text) {
+			got++
+		}
+	}
+	if got != want {
+		c.t.Errorf("the log has %q in %d lines, want %d:\n%s", text, got, want, &c.log)
+	}
+}
+
+// writes returns how many requests changed a group.
+func (c *cloud) writes() int {
+	n := 0
+	for op := range groupWrites {
+		n += c.count(op)
+	}
+	return n
+}
+
 // wantEmpty checks that nothing remains that costs money.
 func (c *cloud) wantEmpty() {
 	c.t.Helper()
@@ -236,10 +332,35 @@ var operations = map[string]string{
 	"GET tasks/task":                                                   "task",
 	"GET organizations/organization/disks":                             "disks",
 	"GET organizations/organization/security_groups":                   "security groups",
+	"GET organizations/organization/virtual_machine_groups":            "groups",
+	"GET virtual_machine_groups/virtual_machine_group":                 "group",
+	"GET security_groups/security_group/rules":                         "rules",
+	"GET data_centers/data_center":                                     "data center",
+	"GET organizations/organization/available_networks":                "networks",
+	"GET virtual_machine_packages":                                     "packages",
+	"GET organizations/organization/disk_templates":                    "disk templates",
+	"POST organizations/organization/virtual_machine_groups":           "create group",
+	"POST organizations/organization/security_groups":                  "create security group",
+	"PATCH security_groups/security_group":                             "update security group",
+	"POST security_groups/security_group/rules":                        "create rule",
+	"PATCH security_groups/rules/security_group_rule":                  "update rule",
+	"DELETE security_groups/rules/security_group_rule":                 "delete rule",
+}
+
+// groupWrites are the operations that change a group.
+var groupWrites = map[string]bool{
+	"create group": true, "create security group": true, "update security group": true,
+	"create rule": true, "update rule": true, "delete rule": true,
+}
+
+// connection is how one driver reaches the cloud.
+type connection struct {
+	*cloud
+	cfg Config // of the driver
 }
 
 // RoundTrip implements http.RoundTripper.
-func (c *cloud) RoundTrip(req *http.Request) (*http.Response, error) {
+func (c connection) RoundTrip(req *http.Request) (*http.Response, error) {
 	if err := req.Context().Err(); err != nil {
 		return nil, err
 	}
@@ -291,7 +412,7 @@ func (c *cloud) exceeded() bool {
 }
 
 // serve has the usual effect of an operation and returns its answer.
-func (c *cloud) serve(op string, req *http.Request, body []byte) *http.Response {
+func (c connection) serve(op string, req *http.Request, body []byte) *http.Response {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	resp := c.operate(op, req, body)
@@ -301,7 +422,10 @@ func (c *cloud) serve(op string, req *http.Request, body []byte) *http.Response 
 	return resp
 }
 
-func (c *cloud) operate(op string, req *http.Request, body []byte) *http.Response {
+func (c connection) operate(op string, req *http.Request, body []byte) *http.Response {
+	if groupWrites[op] {
+		return c.write(op, body)
+	}
 	query := req.URL.Query()
 	switch op {
 	case "create":
@@ -362,9 +486,199 @@ func (c *cloud) operate(op string, req *http.Request, body []byte) *http.Respons
 		}
 		return c.page(op, req, "disk", found)
 	case "security groups":
-		return c.page(op, req, "security_groups", c.securityGroups)
+		found := []any{}
+		for _, g := range c.securityGroups {
+			found = append(found, map[string]any{
+				"id": g.id, "name": g.name, "allow_all_inbound": g.inbound,
+				"allow_all_outbound": g.outbound, "associations": append([]string{}, g.associations...),
+			})
+		}
+		return c.page(op, req, "security_groups", found)
+	case "groups":
+		found := []any{}
+		for _, g := range c.groups {
+			found = append(found, map[string]any{"id": g.id, "name": g.name, "created_at": g.created.Unix()})
+		}
+		return answer(200, map[string]any{"virtual_machine_groups": found})
+	case "group":
+		if id := query.Get("virtual_machine_group[id]"); !c.hasGroup(id) {
+			return refusal(404, "virtual_machine_group_not_found", nil)
+		}
+		return answer(200, map[string]any{})
+	case "rules":
+		found := []any{}
+		if g := c.securityGroup(query.Get("security_group[id]")); g != nil {
+			for _, id := range slices.Sorted(maps.Keys(g.rules)) {
+				r := g.rules[id]
+				r.ID = id
+				found = append(found, r)
+			}
+		}
+		return c.page(op, req, "security_group_rules", found)
+	case "data center":
+		if query.Get("data_center[permalink]") != "test-01" {
+			return refusal(404, "data_center_not_found", nil)
+		}
+		return answer(200, map[string]any{})
+	case "networks":
+		network := func(permalink any, dataCenter string) any {
+			return map[string]any{"permalink": permalink, "data_center": map[string]any{"permalink": dataCenter}}
+		}
+		return answer(200, map[string]any{"networks": []any{
+			network(nil, "test-01"), network("test-02-public", "test-02"), network("test-01-public", "test-01"),
+		}})
+	case "packages":
+		return c.page(op, req, "virtual_machine_packages", []any{
+			map[string]any{"permalink": nil}, map[string]any{"permalink": "pkg-small"},
+		})
+	case "disk templates":
+		if query.Get("include_universal") != "true" {
+			c.t.Error("the list of disk templates does not include the universal ones")
+		}
+		return c.page(op, req, "disk_templates", []any{map[string]any{"permalink": "ubuntu"}})
 	}
 	panic("unknown operation " + op)
+}
+
+func (c *cloud) hasGroup(id string) bool {
+	return slices.ContainsFunc(c.groups, func(g *fakeGroup) bool { return g.id == id })
+}
+
+func (c *cloud) securityGroup(id string) *fakeSecurityGroup {
+	for _, g := range c.securityGroups {
+		if g.id == id {
+			return g
+		}
+	}
+	return nil
+}
+
+// deleteGroup deletes a virtual machine group like someone else would.
+func (c *cloud) deleteGroup(id string) {
+	c.groups = slices.DeleteFunc(c.groups, func(g *fakeGroup) bool { return g.id == id })
+	for _, g := range c.securityGroups {
+		g.associations = slices.DeleteFunc(g.associations, func(a string) bool { return a == id })
+	}
+	for _, v := range c.vms {
+		if v.group == id {
+			v.group = ""
+		}
+	}
+}
+
+// write changes a group. It fails the test if that is not one of the driver.
+func (c connection) write(op string, body []byte) *http.Response {
+	var req struct {
+		Organization  object
+		SecurityGroup object          `json:"security_group"`
+		Rule          object          `json:"security_group_rule"`
+		Properties    json.RawMessage `json:"properties"`
+	}
+	var properties struct {
+		Name         string
+		Segregate    *bool
+		Inbound      *bool `json:"allow_all_inbound"`
+		Outbound     *bool `json:"allow_all_outbound"`
+		Associations []string
+		securityGroupRule
+	}
+	if err := json.Unmarshal(body, &req); err != nil {
+		c.t.Errorf("%s: %v", op, err)
+	}
+	if req.Properties != nil {
+		if err := json.Unmarshal(req.Properties, &properties); err != nil {
+			c.t.Errorf("%s: %v", op, err)
+		}
+	}
+	ours := "onejob-" + compute.ConfigTag(c.cfg.Name) + "-" + c.cfg.Installation
+	if c.cfg.Group != "" {
+		c.t.Errorf("%s, although the config has a group", op)
+	}
+	c.ids++
+
+	if strings.HasPrefix(op, "create ") && op != "create rule" &&
+		(req.Organization.ID != "org_test" || properties.Name != ours) {
+		c.t.Errorf("%s: %s", op, body)
+	}
+	if op == "create group" {
+		if properties.Segregate == nil || *properties.Segregate {
+			c.t.Errorf("%s: %s, want it not to be segregated", op, body)
+		}
+		g := &fakeGroup{id: fmt.Sprintf("vmg_%d", c.ids), name: properties.Name, created: time.Now()}
+		c.groups = append(c.groups, g)
+		return answer(200, map[string]any{"virtual_machine_group": map[string]any{"id": g.id}})
+	}
+
+	var g *fakeSecurityGroup
+	switch op {
+	case "create security group":
+		if slices.ContainsFunc(c.securityGroups, func(g *fakeSecurityGroup) bool { return g.name == properties.Name }) {
+			return refusal(422, "validation_error", map[string]any{"errors": []string{"Name has already been taken"}})
+		}
+		g = &fakeSecurityGroup{id: fmt.Sprintf("sg_%d", c.ids), name: properties.Name}
+	case "update security group", "create rule":
+		g = c.securityGroup(req.SecurityGroup.ID)
+	default:
+		for _, candidate := range c.securityGroups {
+			if _, ok := candidate.rules[req.Rule.ID]; ok {
+				g = candidate
+			}
+		}
+		if g == nil {
+			return refusal(404, "security_group_rule_not_found", nil)
+		}
+	}
+	if g == nil || g.name != ours {
+		c.t.Errorf("%s: %s, which is not about a group of the driver", op, body)
+		return refusal(404, "security_group_not_found", nil)
+	}
+
+	switch op {
+	case "create security group", "update security group":
+		if slices.ContainsFunc(properties.Associations, func(id string) bool { return !c.hasGroup(id) }) {
+			return refusal(422, "validation_error", map[string]any{"errors": []string{"Resource must exist"}})
+		}
+		if op == "create security group" {
+			c.securityGroups = append(c.securityGroups, g)
+			g.rules = make(map[string]securityGroupRule)
+		}
+		g.inbound, g.outbound, g.associations = *properties.Inbound, *properties.Outbound, properties.Associations
+	case "create rule":
+		g.rules[fmt.Sprintf("rule_%d", c.ids)] = properties.securityGroupRule
+	case "update rule":
+		g.rules[req.Rule.ID] = properties.securityGroupRule
+	case "delete rule":
+		delete(g.rules, req.Rule.ID)
+	}
+	g.changed = time.Now()
+	return answer(200, map[string]any{"security_group": map[string]any{"id": g.id}})
+}
+
+// checkProtected fails the test if a new machine in the group could be reached by more
+// than the config allows.
+func (c connection) checkProtected(group string) {
+	i := slices.IndexFunc(c.securityGroups, func(g *fakeSecurityGroup) bool {
+		return !g.inbound && slices.Contains(g.associations, group)
+	})
+	if i < 0 || !c.hasGroup(group) {
+		c.t.Errorf("a machine is created in the group %q, which has no security group", group)
+		return
+	}
+	if c.cfg.Group != "" {
+		return
+	}
+	g := c.securityGroups[i]
+	if age := time.Since(g.changed); age < settleTime {
+		c.t.Errorf("a machine is created %s after a change of its security group", age)
+	}
+	var rules []string
+	for _, r := range g.rules {
+		rules = append(rules, r.text())
+	}
+	if !slices.Equal(rules, []string{c.rule}) || !g.outbound {
+		c.t.Errorf("a machine is created with the rules %q and outgoing traffic = %v, want only %q",
+			rules, g.outbound, c.rule)
+	}
 }
 
 func (c *cloud) details(v *fakeVM) map[string]any {
@@ -413,7 +727,7 @@ func (c *cloud) find(id string) (*fakeVM, *http.Response) {
 	return nil, refusal(404, "virtual_machine_not_found", nil)
 }
 
-func (c *cloud) create(body []byte) *http.Response {
+func (c connection) create(body []byte) *http.Response {
 	var req struct {
 		Organization struct{ ID string }
 		XML          string
@@ -433,9 +747,12 @@ func (c *cloud) create(body []byte) *http.Response {
 	for _, a := range req.Annotations {
 		got[a.Key] = a.Value
 	}
-	if want := annotations(spec.Name); len(req.Annotations) != 2 || !maps.Equal(got, want) {
+	want := annotations(spec.Name)
+	want["onejob-installation"] = c.cfg.Installation
+	if len(req.Annotations) != len(want) || !maps.Equal(got, want) {
 		c.t.Errorf("create: annotations = %v, want %v", req.Annotations, want)
 	}
+	c.checkProtected(spec.Group.ID)
 	c.specs = append(c.specs, *spec)
 	v := &fakeVM{
 		id: fmt.Sprintf("vm_%d", len(c.vms)+1), hostname: spec.Hostname, group: spec.Group.ID,
@@ -522,7 +839,7 @@ func (c *cloud) purge(body []byte) *http.Response {
 
 func (c *cloud) page(op string, req *http.Request, key string, items []any) *http.Response {
 	query := req.URL.Query()
-	if query.Get("organization[id]") != "org_test" || query.Get("per_page") != "100" {
+	if op != "rules" && query.Get("organization[id]") != "org_test" || query.Get("per_page") != "100" {
 		c.t.Errorf("list of %s has the query %v", key, query)
 	}
 	var page int
@@ -535,6 +852,24 @@ func (c *cloud) page(op string, req *http.Request, key string, items []any) *htt
 		pagination["total_pages"], pagination["total"] = nil, nil
 	}
 	return answer(200, map[string]any{key: append([]any{}, part...), "pagination": pagination})
+}
+
+// logs is a log that several goroutines can write to.
+type logs struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (l *logs) Write(p []byte) (int, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.buf.Write(p)
+}
+
+func (l *logs) String() string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.buf.String()
 }
 
 func answer(status int, body any) *http.Response {
@@ -582,4 +917,10 @@ func first(count, status int, body string) func(int, exchange, *http.Request) (*
 func loseAnswer(_ int, next exchange, _ *http.Request) (*http.Response, error) {
 	_, _ = next()
 	return nil, io.ErrUnexpectedEOF
+}
+
+// hang never answers.
+func hang(_ int, _ exchange, req *http.Request) (*http.Response, error) {
+	<-req.Context().Done()
+	return nil, req.Context().Err()
 }

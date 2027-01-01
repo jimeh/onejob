@@ -16,7 +16,7 @@ import (
 )
 
 const (
-	createTimeout = 90 * time.Second
+	createTimeout = prepareTimeout + settleTime + appearTime
 	// appearTime is how long a machine may need until it is in the list. It took up
 	// to 51 seconds. A machine that is requested later would only be deleted.
 	appearTime = 60 * time.Second
@@ -29,13 +29,25 @@ func (d *Driver) CreateTimeout() time.Duration { return createTimeout }
 // is before it boots.
 func (d *Driver) Create(ctx context.Context, req vm.CreateRequest) (vm.Machine, error) {
 	spec, err := d.spec(req)
+	if err != nil {
+		return vm.Machine{}, notCreated(err)
+	}
+	// What comes before the machine must leave it enough time to appear.
+	inTime := ctx
+	if deadline, ok := ctx.Deadline(); ok {
+		var cancel context.CancelFunc
+		inTime, cancel = context.WithDeadline(ctx, deadline.Add(-appearTime))
+		defer cancel()
+	}
+	group, err := d.prepare(inTime)
 	if err == nil {
-		err = d.checkSecurityGroup(ctx)
+		err = d.settle(inTime)
 	}
 	if err != nil {
 		return vm.Machine{}, notCreated(err)
 	}
-	id, err := d.requestBuild(ctx, req.Name, spec)
+	spec.Group = &buildspec.Group{ID: group}
+	id, err := d.requestBuild(ctx, inTime, req.Name, spec)
 	if err != nil {
 		return vm.Machine{}, err
 	}
@@ -47,24 +59,23 @@ func notCreated(err error) error {
 	return fmt.Errorf("%w: %w", err, compute.ErrNotCreated)
 }
 
-// spec returns the XML document that describes the machine.
-func (d *Driver) spec(req vm.CreateRequest) (string, error) {
+// spec describes the machine, without its group.
+func (d *Driver) spec(req vm.CreateRequest) (*buildspec.VirtualMachineSpec, error) {
 	variant, ok := d.cfg.Variants[req.Variant]
 	switch {
 	case !ok:
-		return "", fmt.Errorf("krystal: unknown variant %q", req.Variant)
+		return nil, fmt.Errorf("krystal: unknown variant %q", req.Variant)
 	case !compute.IsName(d.cfg.Name, req.Name):
-		return "", fmt.Errorf("krystal: %q is not a name for a machine of this compute config", req.Name)
+		return nil, fmt.Errorf("krystal: %q is not a name for a machine of this compute config", req.Name)
 	case strings.TrimSpace(req.UserData) == "":
 		// The document would not have any, and nobody could reach the machine.
-		return "", errors.New("krystal: the user data is blank")
+		return nil, errors.New("krystal: the user data is blank")
 	}
-	spec := buildspec.VirtualMachineSpec{
+	return &buildspec.VirtualMachineSpec{
 		DataCenter:   &buildspec.DataCenter{Permalink: d.cfg.DataCenter},
 		Resources:    &buildspec.Resources{Package: &buildspec.Package{Permalink: variant.Package}},
 		DiskTemplate: &buildspec.DiskTemplate{Permalink: variant.DiskTemplate},
 		CloudInit:    &buildspec.CloudInit{UserData: req.UserData},
-		Group:        &buildspec.Group{ID: d.cfg.Group},
 		Name:         req.Name,
 		// Krystal keeps the host name unique and also shows it for a machine in the
 		// trash, unlike the annotations.
@@ -76,42 +87,18 @@ func (d *Driver) spec(req vm.CreateRequest) (string, error) {
 				{Type: buildspec.NewIPAddressAllocation, Version: buildspec.IPv6},
 			},
 		}},
-	}
+	}, nil
+}
+
+// requestBuild requests a machine and returns the ID of its build. It sends no request
+// after inTime has ended. One whose answer was lost is not repeated, because that could
+// create two machines.
+func (d *Driver) requestBuild(
+	ctx, inTime context.Context, name string, spec *buildspec.VirtualMachineSpec,
+) (string, error) {
 	document, err := spec.XML()
 	if err != nil {
-		return "", errors.New("krystal: cannot encode the build spec")
-	}
-	return string(document), nil
-}
-
-// checkSecurityGroup returns an error if the virtual machine group has no security
-// group, because its machines would be open to the internet until they have loaded
-// a firewall of their own.
-func (d *Driver) checkSecurityGroup(ctx context.Context) error {
-	type securityGroup struct {
-		Associations []string `json:"associations"`
-	}
-	groups, err := list[securityGroup](ctx, d,
-		"list security groups", "security_groups", "security_groups", nil)
-	if err != nil {
-		return err
-	}
-	if !slices.ContainsFunc(groups, func(g securityGroup) bool {
-		return slices.Contains(g.Associations, d.cfg.Group)
-	}) {
-		return errors.New("krystal: the virtual machine group has no security group")
-	}
-	return nil
-}
-
-// requestBuild requests a machine and returns the ID of its build. A request whose
-// answer was lost is not repeated, because that could create two machines.
-func (d *Driver) requestBuild(ctx context.Context, name, spec string) (string, error) {
-	inTime := ctx
-	if deadline, ok := ctx.Deadline(); ok {
-		var cancel context.CancelFunc
-		inTime, cancel = context.WithDeadline(ctx, deadline.Add(-appearTime))
-		defer cancel()
+		return "", notCreated(errors.New("krystal: cannot encode the build spec"))
 	}
 	if err := inTime.Err(); err != nil {
 		return "", notCreated(fmt.Errorf("krystal: no time left to create a machine: %w", err))
@@ -121,14 +108,16 @@ func (d *Driver) requestBuild(ctx context.Context, name, spec string) (string, e
 		Organization object       `json:"organization"`
 		XML          string       `json:"xml"`
 		Annotations  []annotation `json:"annotations"`
-	}{object{d.cfg.Organization}, spec, []annotation{
-		{annotationConfig, compute.ConfigTag(d.cfg.Name)}, {annotationName, name},
+	}{object{d.cfg.Organization}, string(document), []annotation{
+		{annotationConfig, compute.ConfigTag(d.cfg.Name)},
+		{annotationName, name},
+		{annotationInstallation, d.cfg.Installation},
 	}}
 	var answer struct {
 		Build object `json:"virtual_machine_build"`
 	}
 	const operation = "create machine"
-	_, err := d.callUntil(ctx, inTime, operation, change(http.MethodPost,
+	_, err = d.callUntil(ctx, inTime, operation, change(http.MethodPost,
 		pathOrganization+"virtual_machines/build_from_spec", body), &answer)
 	switch {
 	case err != nil && refused(err, name):

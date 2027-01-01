@@ -60,12 +60,14 @@ yet is reported as pending.
 ## Daemon
 
 `onejob run` reads the config, puts the parts together, takes the lock that is
-described below, and then runs the pool and all jobs providers. Nothing contacts
-a service before the whole config is valid. `onejob check` does the same up to
-the lock. It works offline and changes nothing, so it can run next to the
-daemon. It does not ask the services, because a request cannot show that a token
-may create and purge machines, and the log of `run` shows missing scopes and
-refused requests within seconds.
+described below, and then runs the pool and all jobs providers. Next to them, it
+[prepares and checks](#checks-at-the-start) each compute config at Krystal. A
+problem there is logged and stops nothing. Nothing contacts a service before the
+whole config is valid. `onejob check` does the same up to the lock. It works
+offline and changes nothing, so it can run next to the daemon. It does not ask
+the services, because a request cannot show that a token may create and purge
+machines, and the log of `run` shows wrong settings, missing scopes and refused
+requests within seconds.
 
 **One process.** While it runs, onejob holds a lock (`flock`) on the file that
 has the SSH key, which is the config file if the key is in there. That key
@@ -171,8 +173,8 @@ idle machines. Machines that are not needed are deleted, those that still boot
 first.
 
 The pool keeps idle and booting machines for as many jobs of a queue as waited
-at any time in the last minute, even if fewer seem to wait now. They may be
-needed after all:
+at any time in the last minute, without those that got a machine since, even if
+fewer seem to wait now. They may be needed after all:
 
 - A job ended. The demand falls some seconds before the machine powers off.
   Until then, that machine seems to cover a job that still waits, and the one
@@ -442,9 +444,10 @@ How a provider can answer depends on the CI system:
   forgotten if the list began at least 2 minutes after the machine was created.
   While a runner is being started, its machine is never forgotten.
 - **Never delete what onejob did not create.** Compute providers only list
-  machines of their own compute config, such as those in a dedicated group. Two
-  compute configs must never cover the same machines, because each of them would
-  count and delete those of the other.
+  machines of their own compute config, such as those with a mark that only this
+  installation sets. Two compute configs must never cover the same machines,
+  because each of them would count and delete those of the other. The same is
+  true for two installations.
 - **Keep credentials off the machines.** They never get the API token of the
   compute service or the key of the GitHub App, only a runner credential that is
   valid for one job.
@@ -514,7 +517,8 @@ same as removing it. To do this safely:
    is 10 minutes by default.
 3. If an earlier process was killed while it created a machine, look at the
    compute service. That machine may still appear later.
-4. Remove the config.
+4. Remove the config. What it made for itself at the service stays, such as the
+   [groups at Krystal](#groups).
 
 A variant can be removed as soon as no runner set uses it, because the pool does
 not need it for machines that exist.
@@ -575,7 +579,8 @@ data of its own machine. It finds the host key of that machine and the public
 key of onejob there, which do not help to reach or impersonate another machine.
 Users of the API of the compute service can read them too, but they can already
 delete or replace the machine. If the key is lost, no existing machine can be
-reached. Each one stays until it stops or reaches the maximum lifetime.
+reached, and the compute provider may not recognize them anymore, such as
+[the one for Krystal](#ownership).
 
 **Setup.** The setup script runs once, as root, and the machine records its exit
 status. The machine is not ready before that status is 0. If the script fails,
@@ -1039,15 +1044,12 @@ Uses the client and the build spec of
 The provider implements the driver for virtual machines. The package and the
 disk template of a machine belong to the variant. Both are permalinks.
 
-- Each compute config has a dedicated virtual machine group. A machine belongs
-  to the config if it is in that group and `compute.IsName` accepts the name in
-  its annotation `onejob-name`. The machine that runs onejob has no such
-  annotation, so it is safe even if someone puts it into the group.
+- Each compute config has a virtual machine group and a security group. The
+  provider makes both, unless the config names a [group](#groups).
 - API tokens cannot be limited to a group, so onejob should have its own Krystal
   organization. The provider also reads the trash and the disks of the whole
   organization.
-- The token needs the scopes `virtual_machines`, `security_groups:read`,
-  `trash_objects:read`, `trash_objects:purge`, `disks:read` and `tasks:read`.
+- [Setup](setup.md#krystal-cloud) lists the scopes that the token needs.
 - User data can have at most 102,400 characters. The setup script is part of it,
   and takes a third more space there. Everyone who can read the machine through
   the API can read it.
@@ -1059,11 +1061,12 @@ disk template of a machine belong to the variant. Both are permalinks.
 
 ### Name of a machine
 
-The provider creates each machine with two annotations. `onejob` holds the tag
+The provider creates each machine with three annotations. `onejob` holds the tag
 of the compute config, and `onejob-name` the complete requested name, which is
-the name of the machine in all results. Annotations are only visible and
-changeable through the API, so a job cannot change them. Later versions must
-keep both.
+the name of the machine in all results. `onejob-installation` holds the
+**installation tag**, which is made from the public SSH key of onejob and has 16
+characters. Annotations are only visible and changeable through the API, so a
+job cannot change them. Later versions must keep all three.
 
 The host name and the display name at Krystal are the same as the requested name
 at first. If someone changes the host name, the annotations stay as they are,
@@ -1071,6 +1074,116 @@ and the provider still recognizes the machine. It only uses the host name for a
 machine in the trash that it does not know, as described under
 [Listing machines](#listing-machines). Krystal keeps the host name unique, but
 not the annotation, so the provider tells machines apart by their IDs.
+
+### Ownership
+
+A machine belongs to the compute config if `compute.IsName` accepts the name in
+its annotation `onejob-name`, and if one of these is true:
+
+- Its annotation `onejob-installation` has the tag of this installation. It does
+  not matter in which group the machine is.
+- The config has a `group`, and the machine is in it.
+
+The machine that runs onejob has no such name, so it is safe even if someone
+puts it into the group.
+
+The first rule keeps two installations apart that have a compute config of the
+same name in one organization. It also finds the machines again if someone adds,
+removes or changes `group`, or deletes the group at Krystal while machines are
+in it. The second rule finds machines that an older version made, which have no
+installation tag, and those from before the SSH key changed. Two installations
+must therefore never use the same `group`.
+
+Without a `group`, `List` leaves out the machines that have a name of this
+compute config but not our tag, and logs a warning with their names. It repeats
+the warning after an hour, for each other tag. They belong to another
+installation, or are from before the key or `group` changed, and onejob never
+deletes them. Two installations in one organization should use different names
+for their compute configs, because each one asks for the details of the machines
+of the other.
+
+To take a machine away from onejob, remove its annotation `onejob-name` and
+change its host name. Moving it to another group is not enough. The host name
+matters because it is all that is left in the trash, as described under
+[Listing machines](#listing-machines). The installation does not show there. If
+two installations have a compute config of the same name, one of them can
+therefore complete a deletion that the other one began. This is accepted,
+because such a machine was deleted already.
+
+### Groups
+
+Without a `group` in the config, the provider has a virtual machine group and a
+security group of its own. Both have the name
+`onejob-<config tag>-<installation tag>`, by which it finds them again. The name
+must stay compatible. There is no record of them anywhere else, so do not rename
+them.
+
+The provider prepares them when onejob starts and before it creates a machine:
+
+1. It looks for the virtual machine group, and creates it if there is none.
+   Krystal allows several with the same name. The provider then uses the oldest
+   one. `segregate` is off, because it may limit where machines can be built.
+   Krystal does not document what it does.
+2. It does the same for the security group, whose name is unique at Krystal. The
+   group is associated with the virtual machine group, blocks all incoming
+   traffic that no rule allows, and allows all outgoing traffic. If someone
+   changed that, the provider changes it back. Other associations stay.
+3. It makes sure that the security group has exactly one rule, which allows SSH
+   from `allowed_sources`. If that setting or `port` changes, the next start
+   changes the rule. All other rules are deleted.
+
+A list that cannot be read is an error, and never looks like a missing group. No
+change is repeated if its answer was lost, because the next attempt looks at
+everything again. An attempt can therefore end at every point, also with the
+process. What it leaves behind is safe, because a security group without a rule
+lets nothing in.
+
+A change takes up to half a minute to be in force. The provider creates no
+machine until 30 seconds after it sent the last one. It does not know about a
+change of an earlier process. This is accepted, because a machine has no traffic
+for about 50 seconds after its request.
+
+Only one attempt runs at a time, and it takes at most 30 seconds. Calls that
+wait for it get its result. A success counts for 10 seconds, so that machines
+that are created together do not each need the requests. If someone deletes the
+security group or its association between this check and the boot of a machine,
+only the [firewall on the machine](#access-over-ssh) protects it.
+
+The provider never deletes its groups. [Setup](setup.md#groups-at-krystal) says
+how to do it.
+
+**With a `group`,** the provider changes neither that group nor its security
+group, and does not need the scopes for it. It only checks that the group has a
+security group, and returns an error if not. It does not check the rules, which
+are up to the operator.
+
+### Checks at the start
+
+A wrong setting would otherwise only show when the first job needs a machine.
+When onejob starts, the provider therefore prepares the groups and also checks
+that
+
+- the data center exists,
+- the organization exists and has the network, in this data center,
+- `group` exists, if it is set, and
+- each package and disk template exists.
+
+Each check ends by itself, in one of these ways:
+
+- The setting is wrong: the log has an error with its name and value. No machine
+  can be created with it.
+- The token lacks a scope that only the check needs: the log says so as
+  information. This can happen for `group`, packages and disk templates.
+- Krystal refused the request for another reason, with a status from 400 to 499
+  and a code: the log has one error, even if several checks get the same one.
+- Anything else is not certain, such as a timeout, a rate limit or a server
+  error. The log has a warning, and the check is repeated after 10 seconds. The
+  delay doubles up to 5 minutes.
+
+No result stops onejob or keeps it from creating machines. Machines that run
+need the daemon, and other compute configs may work. Krystal refuses a machine
+with a wrong setting at once, so the pool uses the next target. Listing and
+deleting machines depends on none of this.
 
 ### Limit of requests
 
@@ -1085,10 +1198,13 @@ to look again at a machine that is being created.
 A list needs one request for each machine and two more, and a third one if the
 trash has a machine that the provider does not know. With a list every 10
 seconds, 20 machines need 132 requests per minute. That leaves some room for
-creating and deleting them. A deletion needs 6 requests per minute while the
-machine boots, and 12 while it stops. Deleting 20 machines that boot at the same
-time therefore exceeds the limit, and works only because of the delays. Compute
-configs that share the limit also share these numbers.
+creating and deleting them. Looking at the groups before a creation needs 3
+requests, or 1 with a `group`. That is at most 18 per minute for a compute
+config, because a success counts for 10 seconds. The checks at the start need up
+to 5 more, once. A deletion needs 6 requests per minute while the machine boots,
+and 12 while it stops. Deleting 20 machines that boot at the same time therefore
+exceeds the limit, and works only because of the delays. Compute configs that
+share the limit also share these numbers.
 
 ### Creating a machine
 
@@ -1107,11 +1223,12 @@ error only counts if its reasons can be read and none of them contains the
 requested name. If the host name is in use, there may be a machine from an
 earlier request.
 
-`CreateTimeout` returns 90 seconds, because the machine took up to 51 seconds to
-appear in tests. The provider does not request a machine if less than 60 seconds
-are left, because `Create` could end before it appears. The pool gives up on all
-other calls after 1 minute. That is enough for `Delete`, because the pool
-repeats it.
+`CreateTimeout` returns 2 minutes: 30 seconds to prepare the [groups](#groups),
+30 seconds until a change of them is in force, and 60 seconds for the machine to
+appear, which took up to 51 seconds in tests. The provider does not request a
+machine if less than 60 seconds are left, because `Create` could end before it
+appears. The pool gives up on all other calls after 1 minute. That is enough for
+`Delete`, because the pool repeats it.
 
 Machines start from a standard Ubuntu template, and the setup script does the
 rest. A new machine is ready for a runner after about 3 minutes. The setup
@@ -1164,11 +1281,12 @@ forgets the machine. After a restart, only the state and the age count.
 
 ### Listing machines
 
-The list of the organization has neither the state nor the group of a machine,
-so each machine needs one more request. To avoid requests for other machines,
-the API filters the list by the annotation `onejob`. That annotation does not
-prove anything by itself. The answer to the second request has the group and
-`onejob-name`, which decide. A machine that is gone by then is left out.
+The list of the organization has neither the state nor the annotations of a
+machine, so each machine needs one more request. To avoid requests for other
+machines, the API filters the list by the annotation `onejob`. That annotation
+does not prove anything by itself. The answer to the second request has what
+decides about the [ownership](#ownership). A machine that is gone by then is
+left out.
 
 `List` then adds the machines in the trash as stopped, so that a deletion that
 was interrupted by a restart is completed. It reads the trash last, so that a
@@ -1258,22 +1376,13 @@ after 3 days.
 ### Network
 
 onejob reaches the machines on their public IPv4 addresses. Each machine also
-gets a public IPv6 address, because jobs may need one. A security group on the
-virtual machine group protects both. It has one rule for incoming traffic, which
-allows SSH from the machine that runs onejob, and it allows all outgoing
-traffic. If onejob runs on a Krystal machine, the rule names that machine
-instead of an address.
-
-The group covers a new machine from its first boot, applies to IPv4 and IPv6,
-and blocks other runner machines too. IPv6 ping is not blocked. Changes to a
-group take up to about half a minute to apply.
+gets a public IPv6 address, because jobs may need one. The
+[security group](#groups) protects both. It covers a new machine from its first
+boot and blocks other runner machines too. IPv6 ping is not blocked.
 
 The firewall that each machine loads during boot is a second layer. It does not
 protect the machine before it is loaded, and without a security group everything
-from the internet would reach the machine until then. The provider therefore
-checks before each creation that the virtual machine group has a security group,
-and returns an error if not. It does not check the rules, which are up to the
-operator.
+from the internet would reach the machine until then.
 
 ## Adding a provider
 

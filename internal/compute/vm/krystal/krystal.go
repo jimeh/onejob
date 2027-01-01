@@ -4,6 +4,7 @@ package krystal
 import (
 	"errors"
 	"fmt"
+	"log/slog"
 	"maps"
 	"net/http"
 	"net/netip"
@@ -42,9 +43,17 @@ type Config struct {
 	Token string
 	// Organization is the ID of the organization.
 	Organization string
-	// Group is the ID of the virtual machine group, which must not contain
-	// anything else. It needs a security group.
+	// Installation is the tag of the onejob installation, see
+	// compute.InstallationTag. The driver recognizes its machines and groups by it.
+	Installation string
+	// Group is the ID of a virtual machine group, which must not contain anything
+	// else. It needs a security group, and the driver changes neither of them. If it
+	// is empty, the driver makes both groups itself.
 	Group string
+	// AllowedSources and Port are who may connect to the machines over SSH. The driver
+	// only needs them for its own security group.
+	AllowedSources []netip.Prefix
+	Port           uint16
 	// DataCenter is a permalink, such as uk-lon-01.
 	DataCenter string
 	// Network is the permalink of the public network, such as uk-lon-01-public.
@@ -52,6 +61,8 @@ type Config struct {
 	// Variants holds the kinds of machines by name. There may be none, because a
 	// config that is being emptied still lists and deletes its machines.
 	Variants map[string]Variant
+	// Logger is optional.
+	Logger *slog.Logger
 }
 
 // Variant is a kind of machine.
@@ -67,7 +78,17 @@ type Driver struct {
 	cfg    Config
 	client *katapult.Client
 
+	// preparing has a value while an attempt to prepare the groups runs, which guards
+	// prepared. Waiting for it can be canceled, unlike for a mutex.
+	preparing chan struct{}
+	prepared  prepared
+
 	mu sync.Mutex
+	// changed is when the last change of the security group was sent.
+	changed time.Time
+	// warned has when List last warned about the machines of another installation, by
+	// its tag.
+	warned map[string]time.Time
 	// notes are by the ID of the machine.
 	notes map[string]note
 	// builds are those that this process requested. Each is there by the requested
@@ -87,6 +108,9 @@ func newDriver(cfg Config, transport http.RoundTripper) (*Driver, error) {
 		return nil, fmt.Errorf("krystal: %w", err)
 	}
 	cfg.Variants = maps.Clone(cfg.Variants)
+	if cfg.Logger == nil {
+		cfg.Logger = slog.New(slog.DiscardHandler)
+	}
 	client, err := katapult.New(
 		katapult.WithAPIKey(cfg.Token),
 		katapult.WithUserAgent("onejob"),
@@ -103,7 +127,7 @@ func newDriver(cfg Config, transport http.RoundTripper) (*Driver, error) {
 		return nil, fmt.Errorf("krystal: %w", err)
 	}
 	return &Driver{
-		cfg: cfg, client: client,
+		cfg: cfg, client: client, preparing: make(chan struct{}, 1), warned: make(map[string]time.Time),
 		notes: make(map[string]note), builds: make(map[string]notedBuild),
 	}, nil
 }
@@ -113,7 +137,7 @@ func (c Config) validate() error {
 		{"name", c.Name},
 		{"token", c.Token},
 		{"organization", c.Organization},
-		{"group", c.Group},
+		{"installation", c.Installation},
 		{"data center", c.DataCenter},
 		{"network", c.Network},
 	} {
@@ -123,6 +147,9 @@ func (c Config) validate() error {
 	}
 	if strings.ContainsFunc(c.Token, unicode.IsSpace) {
 		return errors.New("the token contains white space")
+	}
+	if c.Group == "" && (len(c.AllowedSources) == 0 || c.Port == 0) {
+		return errors.New("the security group needs allowed sources and a port")
 	}
 	for name, variant := range c.Variants {
 		switch {
@@ -137,12 +164,17 @@ func (c Config) validate() error {
 	return nil
 }
 
-// owns reports whether a machine that was created with the name belongs to the
-// compute config. The group alone does not prove it, because someone can put
-// another machine there.
-func (d *Driver) owns(v virtualMachine, name string) bool {
+// owns reports whether a machine belongs to the compute config, given the name and the
+// installation in its annotations. Another installation can have a compute config with
+// the same name, so the name alone does not prove it. Neither does the group, because
+// someone can put another machine there.
+//
+// A group in the config counts for machines without our tag too: those of an older
+// version and those from before the SSH key changed.
+func (d *Driver) owns(v virtualMachine, name, installation string) bool {
 	group := v.Group.value
-	return group != nil && group.ID == d.cfg.Group && compute.IsName(d.cfg.Name, name)
+	inGroup := d.cfg.Group != "" && group != nil && group.ID == d.cfg.Group
+	return compute.IsName(d.cfg.Name, name) && (installation == d.cfg.Installation || inGroup)
 }
 
 // convert returns what Krystal said about a machine. The request began at the

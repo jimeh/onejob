@@ -63,9 +63,14 @@ func TestNew(t *testing.T) {
 		"token":            {func(c *Config) { c.Token = "" }, "token"},
 		"token with space": {func(c *Config) { c.Token += "\n" }, "token"},
 		"organization":     {func(c *Config) { c.Organization = "" }, "organization"},
-		"group":            {func(c *Config) { c.Group = "" }, "group"},
-		"data center":      {func(c *Config) { c.DataCenter = "" }, "data center"},
-		"network":          {func(c *Config) { c.Network = "" }, "network"},
+		"installation":     {func(c *Config) { c.Installation = "" }, "installation"},
+		"no group":         {func(c *Config) { c.Group = "" }, ""},
+		"no group and no sources": {
+			func(c *Config) { c.Group, c.AllowedSources = "", nil }, "allowed sources",
+		},
+		"no group and no port": {func(c *Config) { c.Group, c.Port = "", 0 }, "port"},
+		"data center":          {func(c *Config) { c.DataCenter = "" }, "data center"},
+		"network":              {func(c *Config) { c.Network = "" }, "network"},
 		"name of a variant": {func(c *Config) {
 			c.Variants = map[string]Variant{"": {"pkg", "disk"}}
 		}, "name of a variant"},
@@ -311,6 +316,16 @@ func TestErrorsHaveNoSecrets(t *testing.T) {
 			"create", 400,
 			`{"error":{"code":"invalid_spec_xml","detail":{"errors":"Could not find suitable package"}}}`,
 			"400 invalid_spec_xml: Could not find suitable package",
+		},
+		"wrong network": {
+			"create", 400,
+			`{"error":{"code":"invalid_spec_xml","detail":{"errors":"Could not find network where permalink matches 'x'"}}}`,
+			"400 invalid_spec_xml: Could not find network where permalink matches 'x'",
+		},
+		"network of another data center": {
+			"create", 422,
+			`{"error":{"code":"validation_error","detail":{"errors":["Network is not available in data center for network interface at index 0"]}}}`,
+			"422 validation_error: Network is not available in data center for network interface at index 0",
 		},
 		"invalid user data": {
 			"create", 422,

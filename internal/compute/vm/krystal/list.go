@@ -23,8 +23,12 @@ func (d *Driver) List(ctx context.Context) ([]vm.Machine, error) {
 		return nil, err
 	}
 	machines := make(map[string]vm.Machine, len(ids))
+	strangers := make(map[string][]string) // names by installation
 	for _, id := range ids {
 		m, err := d.machine(ctx, id)
+		if s, ok := errors.AsType[*strangerError](err); ok {
+			strangers[s.installation] = append(strangers[s.installation], s.name)
+		}
 		switch {
 		case isGone(err), isTrashed(err), errors.Is(err, errNotOurs):
 			continue
@@ -33,6 +37,8 @@ func (d *Driver) List(ctx context.Context) ([]vm.Machine, error) {
 		}
 		machines[id] = m.Machine
 	}
+
+	d.warnAbout(strangers)
 
 	// The trash comes last, so that a machine that moves there meanwhile is found.
 	trashed, err := d.trashed(ctx)
@@ -43,6 +49,28 @@ func (d *Driver) List(ctx context.Context) ([]vm.Machine, error) {
 	// Every machine in the result was recognized since the beginning.
 	d.forget(began)
 	return slices.Collect(maps.Values(machines)), nil
+}
+
+// warnAbout logs the machines that have a name of this compute config but belong to
+// another installation, once an hour for each. With a group in the config, the group says
+// which machines are ours, so others are nothing special.
+func (d *Driver) warnAbout(strangers map[string][]string) {
+	if d.cfg.Group != "" {
+		return
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	now := time.Now()
+	maps.DeleteFunc(d.warned, func(_ string, at time.Time) bool { return now.Sub(at) >= time.Hour })
+	for installation, names := range strangers {
+		if _, ok := d.warned[installation]; ok {
+			continue
+		}
+		d.warned[installation] = now
+		d.cfg.Logger.Warn("onejob does not delete these machines: they belong to another installation "+
+			"with a compute config of this name, or are from before the SSH key or the group in the config changed",
+			"installation", installation, "count", len(names), "machines", names)
+	}
 }
 
 // trashed returns the machines in the trash by ID, so that their deletion can be
