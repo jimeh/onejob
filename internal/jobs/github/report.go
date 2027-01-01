@@ -2,6 +2,7 @@ package github
 
 import (
 	"context"
+	"errors"
 	"time"
 
 	"github.com/jimeh/onejob/internal/jobs"
@@ -10,6 +11,9 @@ import (
 // observation is what the worker of a queue saw last. It is only for Report. See
 // jobs.QueueReport for the fields.
 type observation struct {
+	// asked is when the worker began its first attempt. It is zero while none of this queue
+	// has asked GitHub, so that its silence until then does not count.
+	asked     time.Time
 	connected bool
 	answered  time.Time
 	failing   time.Time
@@ -25,6 +29,8 @@ func (p *Provider) Report() jobs.Report {
 	defer p.mu.Unlock()
 	now := time.Now()
 	var r jobs.Report
+	// first is when a worker first asked, and last is the last answer to one.
+	var first, last time.Time
 	for _, s := range p.serving {
 		for set := range p.images {
 			report := jobs.QueueReport{Queue: jobs.Queue{RunnerSet: set, Name: s.name}}
@@ -34,27 +40,32 @@ func (p *Provider) Report() jobs.Report {
 				if q.seen.next.After(now) {
 					report.NextAttempt = q.seen.next
 				}
+				if asked := q.seen.asked; !asked.IsZero() {
+					if first.IsZero() || asked.Before(first) {
+						first = asked
+					}
+					if at := q.seen.answered; !at.Before(asked) && at.After(last) {
+						last = at
+					}
+				}
 			}
 			r.Queues = append(r.Queues, report)
 		}
 	}
+	silent := first
+	if last.After(first) {
+		silent = last
+	}
 	switch {
 	case len(r.Queues) == 0:
 		r.Unreachable = p.listFailing
-	case !p.answered.IsZero() && now.Sub(p.answered) > pollTimeout:
-		r.Unreachable = p.answered
+	case !first.IsZero() && now.Sub(silent) > pollTimeout:
+		r.Unreachable = silent
 	}
 	if !p.listFailing.IsZero() {
 		r.Problems = append(r.Problems, "cannot get the repositories from GitHub: "+p.listFailure)
 	}
 	return r
-}
-
-// expectAnswer begins the time without an answer again. It needs the lock.
-func (p *Provider) expectAnswer() {
-	if !p.answered.IsZero() {
-		p.answered = time.Now()
-	}
 }
 
 // noteListFailure does nothing if ctx is canceled, because the list can be about another
@@ -77,14 +88,20 @@ func (w *worker) observe(update func(*observation)) {
 	update(&w.seen)
 }
 
+// noteAttempt notes that the worker asks GitHub now.
+func (w *worker) noteAttempt() {
+	w.observe(func(o *observation) {
+		if o.asked.IsZero() {
+			o.asked = time.Now()
+		}
+	})
+}
+
 // noteAnswer notes that GitHub opened a session or answered a poll.
 func (w *worker) noteAnswer() {
 	w.answered = time.Now()
 	w.observe(func(o *observation) {
-		*o = observation{connected: true, answered: w.answered}
-		if w.app == w.provider.app { // A queue of the last App says nothing about this one.
-			w.provider.answered = w.answered
-		}
+		*o = observation{asked: o.asked, connected: true, answered: w.answered}
 	})
 }
 
@@ -97,6 +114,9 @@ func (w *worker) noteFailure(ctx context.Context, err error) {
 			return
 		}
 		o.failure = err.Error()
+		if e, ok := errors.AsType[*callError](err); ok {
+			o.failure = e.text // The wait differs for each queue, and next has it.
+		}
 		if o.failing.IsZero() {
 			o.failing = time.Now()
 		}

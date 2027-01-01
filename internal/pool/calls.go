@@ -341,6 +341,7 @@ func (p *Pool) delete(ctx context.Context, m *machine) {
 		if err != nil {
 			if errors.Is(err, compute.ErrDeleting) && time.Since(m.deletingSince) < deletionTime {
 				m.log.Info("machine is not deleted yet", "error", err)
+				m.noteSuccess() // An earlier error is over.
 			} else {
 				m.log.Error("cannot delete machine", "error", err)
 				m.failure, m.failingSince = err.Error(), m.deletingSince

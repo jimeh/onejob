@@ -143,7 +143,8 @@ func (d *Daemon) Run(
 			health.update()
 		}
 	}
-	d.shown.update(func(f *facts) { f.stopping = time.Now() })
+	stopping, unreachable := time.Now(), d.unreachable()
+	d.shown.update(func(f *facts) { f.stopping, f.unreachable = stopping, unreachable })
 	d.log.Info("stopping: jobs that run go on, and onejob waits for its calls in progress")
 	running.Wait()
 	d.log.Info("onejob has stopped")

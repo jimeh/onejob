@@ -67,7 +67,7 @@ func (s *snapshot) findProblems(label func(jobs, name status.Text) string) []sta
 	}
 	for _, name := range sortedNames(s.reports) {
 		r := s.reports[name]
-		if !r.Unreachable.IsZero() && s.daemon.stopping.IsZero() { // See active.
+		if !r.Unreachable.IsZero() {
 			add(codeUnreachable, "jobs provider %q has no answer since %s", name, s.ago(r.Unreachable))
 		}
 		for _, problem := range r.Problems {

@@ -226,6 +226,10 @@ lock of its own and returns a copy at once, and no two locks are held together.
 The same state answers everyone for a second, and there is only one collection
 at a time. The number of those who ask therefore does not matter to the pool.
 
+The number of running jobs of a queue is the number of its machines that have a
+runner. This is correct after a restart too, before the jobs provider has
+reported the demand of the queue.
+
 The reasons why jobs wait come from the same code that decides where machines
 are created, so they cannot tell another story. The jobs and compute providers
 can say more about themselves, as described under
@@ -266,6 +270,8 @@ socket.
   seconds. Its machines need it more than anyone needs the status.
 - `/tmp` must be the same one for both. With `PrivateTmp=` in systemd or in a
   container, run the command in the same namespace.
+- Another user of the computer can make the directory first. onejob then does
+  not use it and logs an error. This only keeps the status from working.
 
 The command gets JSON over HTTP, waits for at most 5 seconds and refuses an
 answer of another format. `--json` shows that JSON. Its field `format` is 1.
@@ -303,10 +309,12 @@ lasts for 5 minutes:
   again when it is used again. Pausing it while its service is down therefore
   ends the alert.
 - A jobs provider gets no answer at all from its CI system. One queue that works
-  is enough.
+  is enough. The time begins with the first request for the queues that it
+  serves now. A wait before that, such as during a slow start, does not count.
 
-Once onejob stops, it asks no service anymore. Only the time before that counts
-then, here and in the status.
+Once onejob stops, it asks no service anymore. What was so when the stop began
+stays as it is then, here and in the status. An outage from before the stop is
+therefore still shown, and the silence after it is none.
 
 Do not let a supervisor restart onejob because of `/readyz`. A restart does not
 repair a service. A pool that is full, a config that was refused and a machine
@@ -1326,7 +1334,8 @@ Errors of the library can contain credentials: the URL of the message queue, or
 parts of an answer that could not be decoded. The provider replaces every error
 by one of its own. It says what failed and has the HTTP status, the network
 error or the time that a rate limit lasts, but no URL and no text from GitHub.
-If GitHub refuses a request, the error also says to check where the App is
+The status leaves out that time, because it has the time of the next attempt. If
+GitHub refuses a request, the error also says to check where the App is
 installed, its permissions and the name in the configuration.
 
 ### Capacity and waiting jobs
@@ -1611,7 +1620,9 @@ because the network is then in another data center.
 
 What a check found is in the [status](#status-and-health), with the time of the
 check if it is not repeated, until Krystal accepts a request for a machine that
-proves it wrong.
+proves it wrong. This also applies to a check that began before that and ends
+after it. Why the groups are not ready is there in the same way, always with the
+time, because a refusal is not repeated before a job needs the next machine.
 
 No result stops onejob or keeps it from creating machines. Machines that run
 need the daemon, and other compute configs may work. Krystal refuses a machine
@@ -1897,13 +1908,16 @@ can say that it only needs more time.
 
 Both kinds of provider can tell more for the [status](#status-and-health), with
 an optional interface. Its method returns at once, without a request, and its
-texts have no secret and nothing from a machine:
+texts have no secret and nothing from a machine. This also applies to the errors
+of all other methods except for the check of a machine, because the status shows
+them:
 
 - `jobs.Reporter` says which queues are connected, since when and why others
-  fail, and since when the CI system has not answered at all. For a provider
-  that polls, connected means that the last poll worked. Without it, the status
-  has no numbers of queues, and `/readyz` does not notice that the provider has
-  no connection.
+  fail, and since when the CI system has not answered at all. Time in which the
+  provider has not asked yet does not count. For a provider that polls,
+  connected means that the last poll worked. Without it, the status has no
+  numbers of queues, and `/readyz` does not notice that the provider has no
+  connection.
 - `compute.Reporter` has problems that no call of the pool shows, such as a
   wrong setting that a check found.
 

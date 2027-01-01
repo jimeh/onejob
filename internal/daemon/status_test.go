@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -12,6 +14,8 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/jimeh/onejob/internal/compute"
+	"github.com/jimeh/onejob/internal/config"
 	"github.com/jimeh/onejob/internal/jobs"
 	"github.com/jimeh/onejob/internal/pool"
 	"github.com/jimeh/onejob/internal/status"
@@ -60,8 +64,8 @@ func usual() *snapshot {
 				{Jobs: "personal", Name: "linux-large"},
 			},
 			Queues: []pool.QueueStatus{
-				{Jobs: "personal", Set: "linux", Name: "octo/alpha", Waiting: 1, Running: 1},
-				{Jobs: "personal", Set: "linux", Name: "octo/beta", Running: 1},
+				{Jobs: "personal", Set: "linux", Name: "octo/alpha", Waiting: 1},
+				{Jobs: "personal", Set: "linux", Name: "octo/beta"},
 			},
 			Machines: []pool.MachineStatus{
 				{
@@ -480,15 +484,12 @@ func TestListHangs(t *testing.T) {
 	}
 }
 
-// Nobody lists machines or asks for jobs anymore once onejob stops, which is no outage.
+// Nobody lists machines anymore once onejob stops, which is no outage.
 func TestLongStop(t *testing.T) {
 	s := usual()
 	s.daemon.stopping = before(20 * time.Minute)
 	c := &s.pool.Services[0]
 	c.ListedAt, c.NeededSince = before(21*time.Minute), before(time.Hour)
-	report := s.reports["personal"]
-	report.Unreachable = before(21 * time.Minute)
-	s.reports["personal"] = report
 	if got := s.status(""); !s.ready() || got.Compute[0].State != status.StateOK || len(got.Problems) > 0 {
 		t.Errorf("ready = %v, state %s, problems %v, want none", s.ready(), got.Compute[0].State, got.Problems)
 	}
@@ -496,6 +497,144 @@ func TestLongStop(t *testing.T) {
 	c.ListedAt = before(25 * time.Minute)
 	if s.ready() || s.status("").Compute[0].State != status.StateFailing {
 		t.Error("an outage that lasted for 5 minutes before the stop is gone")
+	}
+}
+
+// Only what was so when the stop began counts, and the status and the health check agree.
+func TestStopKeepsOutage(t *testing.T) {
+	for name, tt := range map[string]struct {
+		before bool // whether the outage begins before the stop
+	}{
+		"before the stop": {true}, "because of the stop": {false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ci := &reporter{fakeJobs: fakeJobs{run: oneJob}}
+				release := make(chan struct{})
+				c := &fakeCompute{create: func(context.Context) { <-release }} // keeps it from ending
+				d, err := newDaemon(&parts{config: config.Config{KeyFile: keyFile(t)}, pool: pool.Config{
+					Compute: map[string]pool.Compute{"one": {Provider: c, Max: 1}},
+					Jobs: map[string]pool.Jobs{"ci": {Provider: ci, RunnerSets: map[string]pool.RunnerSet{
+						"set": {Targets: []pool.Target{{Compute: "one", Variant: "small"}}},
+					}}},
+				}}, slog.New(slog.DiscardHandler))
+				if err != nil {
+					t.Fatal(err)
+				}
+				ctx, cancel := context.WithCancel(t.Context())
+				h := d.newHealth(ctx, time.Now())
+				result := make(chan error, 1)
+				go func() { result <- d.Run(ctx, nil, nil) }()
+				began := time.Now()
+				if tt.before {
+					ci.unreachable.Store(&began)
+				}
+				check := func(when string) {
+					t.Helper()
+					synctest.Wait()
+					wantHealth(t, h, when, true, !tt.before)
+					s, err := d.collector.get(t.Context())
+					if err != nil {
+						t.Fatal(err)
+					}
+					var got, want []status.Problem
+					if tt.before {
+						want = []status.Problem{{Code: codeUnreachable, Text: status.Text(
+							fmt.Sprintf("jobs provider \"ci\" has no answer since %s", s.ago(began)))}}
+					}
+					if got = s.status("").Problems; !slices.Equal(got, want) {
+						t.Errorf("%s: problems = %q, want %q", when, got, want)
+					}
+				}
+				time.Sleep(9 * time.Minute)
+				check("before the stop")
+
+				cancel()
+				synctest.Wait()
+				if tt.before {
+					ci.unreachable.Store(nil)
+				} else {
+					ci.unreachable.Store(new(time.Now()))
+				}
+				for range 4 {
+					time.Sleep(5 * time.Minute)
+					check("while it stops")
+				}
+				close(release)
+				if err := <-result; err != nil {
+					t.Error(err)
+				}
+			})
+		})
+	}
+}
+
+// foundCompute has one machine, which has a runner already.
+type foundCompute struct {
+	fakeCompute
+	machine compute.Machine
+	queue   string
+}
+
+func (f *foundCompute) List(context.Context) ([]compute.Machine, error) {
+	return []compute.Machine{f.machine}, nil
+}
+
+func (f *foundCompute) Check(context.Context, compute.Machine) (compute.Status, error) {
+	return compute.Status{Ready: true, Queue: f.queue}, nil
+}
+
+// slowJobs serves a queue, but has not asked for its demand yet. The runner has a job.
+type slowJobs struct{ fakeJobs }
+
+func (slowJobs) Report() jobs.Report {
+	return jobs.Report{Queues: []jobs.QueueReport{{Queue: jobs.Queue{RunnerSet: "set", Name: "a"}}}}
+}
+
+func (slowJobs) RemoveRunner(context.Context, jobs.Queue, string) (bool, error) { return false, nil }
+
+// After a restart, a machine has its runner before the demand of the queue is known.
+func TestRunningAfterRestart(t *testing.T) {
+	for queue, want := range map[string]int{"a": 1, "forged": 0} {
+		t.Run(queue, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				c := &foundCompute{queue: queue, machine: compute.Machine{
+					ID: "1", Name: compute.NewName(compute.ConfigTag("one"), compute.SetTag("ci", "set")),
+					State: compute.StateRunning, CreatedAt: time.Now(),
+				}}
+				d, err := newDaemon(&parts{config: config.Config{KeyFile: keyFile(t)}, pool: pool.Config{
+					Compute: map[string]pool.Compute{"one": {Provider: c, Max: 1}},
+					Jobs: map[string]pool.Jobs{"ci": {
+						Provider: slowJobs{fakeJobs{run: untilCanceled}},
+						RunnerSets: map[string]pool.RunnerSet{
+							"set": {Targets: []pool.Target{{Compute: "one", Variant: "small"}}},
+						},
+					}},
+				}}, slog.New(slog.DiscardHandler))
+				if err != nil {
+					t.Fatal(err)
+				}
+				ctx, cancel := context.WithCancel(t.Context())
+				result := make(chan error, 1)
+				go func() { result <- d.Run(ctx, nil, nil) }()
+				time.Sleep(time.Minute)
+				synctest.Wait()
+				s := d.collect().status("")
+				if len(s.RunnerSets) != 1 || s.RunnerSets[0].Running != 1 {
+					t.Errorf("runner sets = %+v, want one with a running job", s.RunnerSets)
+				}
+				if len(s.Queues) != 1 || s.Queues[0].Name != "a" || s.Queues[0].Running != want {
+					t.Errorf("queues = %+v, want only a with %d running", s.Queues, want)
+				}
+				if len(d.pool.Status().Queues) != 0 {
+					t.Error("the status made a queue in the pool")
+				}
+				cancel()
+				if err := <-result; err != nil {
+					t.Error(err)
+				}
+			})
+		})
 	}
 }
 

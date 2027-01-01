@@ -18,7 +18,10 @@ const maxNames = 3
 type finding struct {
 	cause string // the same for findings that the operator would solve together
 	text  string
-	// at is when it was found, if the check is not repeated.
+	// began is when the attempt began that found it. A request that Krystal accepted after
+	// that can disprove it, even if the attempt only ended later.
+	began time.Time
+	// at is when it was found, unless the check is soon repeated.
 	at time.Time
 	// variants are the only ones that it is about. There are none if it is about all
 	// machines.
@@ -33,22 +36,23 @@ func (d *Driver) Problems() []string {
 	defer d.mu.Unlock()
 	var problems []string
 	known := make(map[string]bool)
-	add := func(cause, text string) {
-		if !known[cause] {
-			problems = append(problems, text)
+	add := func(f finding) {
+		if known[f.cause] || d.disproved(f) {
+			return
 		}
-		known[cause] = true
+		known[f.cause] = true
+		text := f.text
+		if !f.at.IsZero() {
+			text += " (checked " + age.Text(time.Since(f.at)) + " ago)"
+		}
+		problems = append(problems, text)
 	}
 	if d.groups != nil {
-		add(causeOf(d.groups), "the groups are not ready: "+d.groups.Error())
+		add(*d.groups)
 	}
 	for _, c := range d.checks {
 		for _, f := range c.findings {
-			text := f.text
-			if !f.at.IsZero() {
-				text += " (checked " + age.Text(time.Since(f.at)) + " ago)"
-			}
-			add(f.cause, text)
+			add(f)
 		}
 	}
 	if n := len(d.strangers); n > 0 {
@@ -71,14 +75,30 @@ func causeOf(err error) string {
 	return err.Error()
 }
 
-// noteGroups keeps why the groups are not ready. The error is nil if they are.
-func (d *Driver) noteGroups(err error) {
+// disproved reports whether Krystal accepted a request for a machine since the attempt
+// began, and could not have done that if the finding were true. It needs the lock.
+func (d *Driver) disproved(f finding) bool {
+	if len(f.variants) == 0 {
+		return !f.began.After(d.accepted)
+	}
+	return slices.ContainsFunc(f.variants, func(variant string) bool {
+		return !f.began.After(d.acceptedFor[variant])
+	})
+}
+
+// noteGroups keeps why the groups are not ready. The error is nil if they are, and the
+// attempt to prepare them began at that time.
+func (d *Driver) noteGroups(began time.Time, err error) {
+	var found *finding
 	if err != nil {
 		err = d.explain(err)
+		found = &finding{
+			cause: causeOf(err), text: "the groups are not ready: " + err.Error(), began: began, at: time.Now(),
+		}
 	}
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	d.groups = err
+	d.groups = found
 }
 
 // noteFindings replaces what a check found before.
@@ -88,17 +108,13 @@ func (d *Driver) noteFindings(c *check, findings []finding) {
 	c.findings = findings
 }
 
-// noteAccepted forgets everything that cannot be true, because Krystal has accepted the
-// request for a machine of a variant.
+// noteAccepted notes that Krystal has accepted the request for a machine of a variant. See
+// disproved.
 func (d *Driver) noteAccepted(variant string) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	d.groups = nil
-	for _, c := range d.checks {
-		c.findings = slices.DeleteFunc(c.findings, func(f finding) bool {
-			return len(f.variants) == 0 || slices.Contains(f.variants, variant)
-		})
-	}
+	d.accepted = time.Now()
+	d.acceptedFor[variant] = d.accepted
 }
 
 // noteStrangers keeps the names of the machines that warnAbout is about.

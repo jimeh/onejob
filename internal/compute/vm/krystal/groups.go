@@ -40,7 +40,8 @@ const (
 type prepared struct {
 	group string // the ID of the virtual machine group
 	err   error
-	ended time.Time
+	// began is when the attempt had its turn.
+	began, ended time.Time
 	// changed means that the attempt changed the security group. Nobody has looked yet
 	// whether that had an effect.
 	changed bool
@@ -100,7 +101,7 @@ func (d *Driver) prepare(ctx context.Context) (prepared, error) {
 
 	limited, cancel := context.WithTimeout(ctx, prepareTimeout)
 	defer cancel()
-	p := prepared{group: d.cfg.Group}
+	p := prepared{group: d.cfg.Group, began: time.Now()}
 	_, before := d.lastChange()
 	if p.group != "" {
 		p.err = d.checkAssociation(limited)
@@ -118,7 +119,7 @@ func (d *Driver) prepare(ctx context.Context) (prepared, error) {
 	if p.err != nil && ctx.Err() != nil {
 		d.prepared = prepared{} // The failure says nothing about the groups.
 	} else {
-		d.noteGroups(p.err)
+		d.noteGroups(p.began, p.err)
 	}
 	return p, p.err
 }

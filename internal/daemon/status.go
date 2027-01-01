@@ -33,6 +33,9 @@ type shown struct {
 
 type facts struct {
 	started, stopping time.Time
+	// unreachable is what each jobs provider that can tell said about that when onejob began
+	// to stop. Nothing asks for jobs after that, so its silence then is no outage.
+	unreachable map[string]time.Time
 	// reloaded is when a config was last applied or found to be the same. refused is when
 	// the last one was not used, or zero if it was, and refusal says why.
 	reloaded, refused time.Time
@@ -80,7 +83,11 @@ func (d *Daemon) collect() *snapshot {
 	}
 	for name, j := range s.daemon.config.Jobs {
 		if r, ok := j.Provider.(jobs.Reporter); ok {
-			s.reports[name] = r.Report()
+			report := r.Report()
+			if !s.daemon.stopping.IsZero() {
+				report.Unreachable = s.daemon.unreachable[name]
+			}
+			s.reports[name] = report
 		}
 	}
 	for name, c := range s.daemon.config.Compute {
@@ -90,6 +97,18 @@ func (d *Daemon) collect() *snapshot {
 	}
 	s.at = time.Now()
 	return s
+}
+
+// unreachable returns since when each jobs provider in use gets no answer. Only the
+// goroutine of Run calls it.
+func (d *Daemon) unreachable() map[string]time.Time {
+	since := map[string]time.Time{}
+	for name, j := range d.parts.pool.Jobs {
+		if r, ok := j.Provider.(jobs.Reporter); ok {
+			since[name] = r.Report().Unreachable
+		}
+	}
+	return since
 }
 
 // collector lets any number of callers have the state without more work for the pool.
@@ -300,7 +319,14 @@ func (s *snapshot) queues() map[queueID]*status.Queue {
 	}
 	for _, q := range s.pool.Queues {
 		one := add(queueID{q.Jobs, q.Set, q.Name})
-		one.Waiting, one.Running = q.Waiting, q.Running
+		one.Waiting = q.Waiting
+	}
+	for _, m := range s.pool.Machines {
+		// The pool may not know the queue of a machine from before a restart. A name that only
+		// the machine has can be forged, and makes no row.
+		if q := queues[queueID{m.Jobs, m.Set, m.Queue}]; q != nil && m.State == pool.Running {
+			q.Running++
+		}
 	}
 	return queues
 }

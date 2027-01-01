@@ -84,6 +84,7 @@ func (d *Driver) Prepare(ctx context.Context) {
 	for delay := firstCheckDelay; ; delay = min(2*delay, maxCheckDelay) {
 		var again []*check
 		for _, c := range checks {
+			began := time.Now()
 			limited, cancel := context.WithTimeout(ctx, checkTimeout)
 			errs := c.run(limited)
 			cancel()
@@ -97,6 +98,7 @@ func (d *Driver) Prepare(ctx context.Context) {
 					again = append(again, c)
 				}
 				if found != nil && !c.groups {
+					found.began = began
 					findings = append(findings, *found)
 				}
 			}
@@ -186,7 +188,7 @@ func (d *Driver) reportGroups(ctx context.Context) error {
 		return err
 	case p.changed:
 		err := errors.New("krystal: a change of the security group had no effect")
-		d.noteGroups(err)
+		d.noteGroups(p.began, err)
 		return err
 	case d.cfg.Group == "":
 		d.cfg.Logger.Info("the virtual machine group and the security group are ready",

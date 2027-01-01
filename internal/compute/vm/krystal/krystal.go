@@ -82,11 +82,14 @@ type Driver struct {
 	// preparing.
 	prepared prepared
 	// These are for Problems, and mu guards them. groups is why the groups are not ready,
-	// or nil. checks are those of Prepare, for what they found. strangers are the names of
-	// machines of another installation in the last list.
-	groups    error
-	checks    []*check
-	strangers []string
+	// or nil. checks are those of Prepare, for what they found. accepted is when Krystal last
+	// accepted a request for a machine of this driver, and acceptedFor is the same for each
+	// variant. strangers are the names of machines of another installation in the last list.
+	groups      *finding
+	checks      []*check
+	accepted    time.Time
+	acceptedFor map[string]time.Time
+	strangers   []string
 	// memory is shared with the driver that this one succeeds, see Succeed.
 	*memory
 }
@@ -147,7 +150,7 @@ func newDriver(cfg Config, transport http.RoundTripper) (*Driver, error) {
 	if err != nil {
 		return nil, fmt.Errorf("krystal: %w", err)
 	}
-	d := &Driver{cfg: cfg, client: client, memory: &memory{
+	d := &Driver{cfg: cfg, client: client, acceptedFor: make(map[string]time.Time), memory: &memory{
 		preparing: make(chan struct{}, 1), requests: make(map[chan struct{}]*Driver),
 		warned: make(map[string]time.Time), notes: make(map[string]note), builds: make(map[string]notedBuild),
 	}}

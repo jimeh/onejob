@@ -148,7 +148,8 @@ func (p *Pool) updateService(s, n *service) {
 		for _, set := range p.sets {
 			for _, t := range set.targets {
 				if t.service == s {
-					t.failedAt, t.failures, t.failure, t.restUntil = time.Time{}, 0, "", time.Time{}
+					t.failedAt, t.failures, t.restUntil = time.Time{}, 0, time.Time{}
+					t.failure, t.failureAt = "", time.Time{}
 					set.failedAt = time.Time{}
 				}
 			}

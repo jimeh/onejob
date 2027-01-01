@@ -124,9 +124,11 @@ type target struct {
 	// failures is how often in a row the target failed after it was not avoided
 	// anymore. Only a runner that starts on it ends the row.
 	failures int
-	// failure is why it last failed. It means nothing once failedAt and restUntil do not
-	// count anymore.
-	failure string
+	// failure is why it last failed, and failureAt is when. They are only for the status,
+	// and mean nothing once the target neither rests nor is avoided. Unlike failedAt, they
+	// stay after a success, because the target can still rest then.
+	failure   string
+	failureAt time.Time
 	// restUntil is when the target can be used again after a failure that would
 	// otherwise repeat at once.
 	restUntil time.Time

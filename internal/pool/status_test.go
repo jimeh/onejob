@@ -110,6 +110,30 @@ func TestReasons(t *testing.T) {
 			pass(90 * time.Second)
 			p.wantReasons(t, "while it is tried again")
 		},
+		// A machine from before does not prove that another one can be created.
+		"target rests although another machine works": func(t *testing.T, w *world) {
+			w.cfg = single(0, 2)
+			p := w.start("a", 1)
+			pass(20 * time.Second)
+			w.setBefore("Create", refuse)
+			p.SetDemand("a", 2)
+			pass(40 * time.Second)
+			w.wantAt("after a minute", "one", "a")
+			p.wantReasons(t, "after a runner started", "ci/set: the target rests, one, small, "+
+				"no machine was created: fake failure, since 40s, for 1m20s")
+		},
+		"target rests because its machine is not deleted": func(t *testing.T, w *world) {
+			w.cfg = single(0, 3)
+			w.setBefore("Delete", fail)
+			p := w.start("a", 2)
+			pass(5 * time.Second)
+			w.mu.Lock()
+			w.vms[0].State = compute.StateStopped
+			w.mu.Unlock()
+			pass(3*time.Minute - 5*time.Second)
+			p.wantReasons(t, "after a runner started on the other one", "ci/set: the target rests, one, small, "+
+				"its machine was never ready: stopped, since 2m50s, for 7m0s")
+		},
 		"target is avoided": func(t *testing.T, w *world) {
 			w.cfg = fallback(1, 1, 0)
 			w.setBefore("Create", only(atService("one"), refuse))
@@ -194,7 +218,7 @@ func TestMachineStates(t *testing.T) {
 		want(Starting, "a", 0, 0, 0)
 		release["Start"]()
 		want(Running, "a", 0, 1, 0)
-		if got := p.Status().Queues; len(got) != 1 || got[0] != (QueueStatus{"ci", "set", "a", 0, 1}) {
+		if got := p.Status().Queues; len(got) != 1 || got[0] != (QueueStatus{"ci", "set", "a", 0}) {
 			t.Errorf("queues = %+v", got)
 		}
 		p.SetDemand("a", 0)
@@ -333,6 +357,30 @@ func TestDeletionTrouble(t *testing.T) {
 			}
 		})
 	}
+}
+
+// The deletion is on its way again after an error, so that one is over.
+func TestDeletionTroubleEnds(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		w := newWorld(t, single(0, 1))
+		w.setBefore("Delete", fail)
+		w.add("old", func(v *vm) { v.State = compute.StateStopped })
+		p := w.start()
+		began := time.Now()
+		pass(5 * time.Second)
+		if m := p.machine(t); m.Trouble != NotDeleted || m.Failure != "fake failure" {
+			t.Errorf("after an error: machine = %+v", m)
+		}
+		w.setBefore("Delete", func(context.Context, call) error { return compute.ErrDeleting })
+		pass(10 * time.Second)
+		if m := p.machine(t); m.State != Deleting || m.Trouble != NoTrouble || m.Failure != "" || !m.Since.IsZero() {
+			t.Errorf("once it only needs more time: machine = %+v", m)
+		}
+		pass(10 * time.Minute)
+		if m := p.machine(t); m.Trouble != NotDeleted || m.Failure != compute.ErrDeleting.Error() || !m.Since.Equal(began) {
+			t.Errorf("after 10 minutes: machine = %+v, want that it is not deleted since %v", m, began)
+		}
+	})
 }
 
 func TestServiceStatus(t *testing.T) {

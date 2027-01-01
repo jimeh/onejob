@@ -28,7 +28,7 @@ var (
 // the URL of the message queue, and what is left of an answer that could not be
 // decoded.
 type callError struct {
-	text string
+	text string // without the wait
 	// kind is one of the errors above, the error of the context, or nil.
 	kind error
 	// wait is how long GitHub wants to get no requests after errRateLimit. It is
@@ -39,7 +39,12 @@ type callError struct {
 	refused bool
 }
 
-func (e *callError) Error() string { return e.text }
+func (e *callError) Error() string {
+	if errors.Is(e.kind, errRateLimit) && e.wait > 0 {
+		return e.text + ", try again after " + e.wait.String()
+	}
+	return e.text
+}
 func (e *callError) Unwrap() error { return e.kind }
 
 // pause returns how long GitHub should get no more requests of the same kind, or 0
@@ -118,13 +123,9 @@ func newCallError(ctx context.Context, what string, err error) error {
 	refused := false
 	reason := "unexpected answer"
 	switch {
-	case errors.Is(kind, context.Canceled), errors.Is(kind, context.DeadlineExceeded):
+	case errors.Is(kind, context.Canceled), errors.Is(kind, context.DeadlineExceeded),
+		errors.Is(kind, errRateLimit):
 		reason = kind.Error()
-	case errors.Is(kind, errRateLimit):
-		reason = kind.Error()
-		if wait > 0 {
-			reason += ", try again after " + wait.String()
-		}
 	case status >= 300:
 		reason = "HTTP " + strconv.Itoa(status)
 		switch status {

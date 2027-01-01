@@ -34,6 +34,11 @@ var ErrDeleting = errors.New("the deletion needs more time")
 //
 // Methods must be safe for concurrent use. They must return soon after their
 // context is canceled, because the pool waits for them.
+//
+// Their errors are shown in the log and in the status, so they must contain no
+// credentials and no output of a machine or a job. Only an error of Check may have
+// output of a machine, because it is only in the log. It must not have credentials
+// either.
 type Provider interface {
 	// Create requests a new machine and returns without waiting for it to boot. It
 	// returns an error for a variant that it does not know.

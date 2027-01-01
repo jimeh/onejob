@@ -10,7 +10,8 @@ import (
 type Status struct {
 	Services []ServiceStatus
 	Sets     []SetStatus // only those in the config
-	// Queues are only those that have jobs or a machine, or failed recently.
+	// Queues are only those that have jobs or a machine, or failed recently. One whose
+	// demand was not reported since the start is missing, even if a machine has it.
 	Queues   []QueueStatus
 	Machines []MachineStatus
 	// Reasons are why jobs wait although no machine is on its way for them.
@@ -55,8 +56,9 @@ type SetStatus struct {
 
 // QueueStatus is the state of a queue.
 type QueueStatus struct {
-	Jobs, Set, Name  string
-	Waiting, Running int
+	Jobs, Set, Name string
+	// Waiting is how many jobs have no machine yet.
+	Waiting int
 }
 
 // MachineState is the state of a machine in a Status.
@@ -174,7 +176,7 @@ func (p *Pool) Status() Status {
 		mine := func(m *machine) bool { return m.set == q.set && m.queue == q.name }
 		s.Queues = append(s.Queues, QueueStatus{
 			Jobs: q.set.provider, Set: q.set.name, Name: q.name,
-			Waiting: n, Running: p.running(mine),
+			Waiting: n,
 		})
 		// While it is tried again, the machine covers the job.
 		if !q.failedAt.IsZero() && (n > 0 || p.count(mine, starting) > 0) {
@@ -314,9 +316,9 @@ func (p *Pool) reasons(s *set, now time.Time) []Reason {
 		case !t.service.failingSince.IsZero():
 			r.Cause, r.Since, r.Failure = TargetFailing, t.service.failingSince, t.service.failure
 		case p.resting(t, now):
-			r.Cause, r.Since, r.Until, r.Failure = TargetRests, t.failedAt, p.restsUntil(t), t.failure
+			r.Cause, r.Since, r.Until, r.Failure = TargetRests, t.failureAt, p.restsUntil(t), t.failure
 		case !slices.Contains(usable, t):
-			r.Cause, r.Since, r.Until, r.Failure = TargetAvoided, t.failedAt, p.avoidedUntil(t), t.failure
+			r.Cause, r.Since, r.Until, r.Failure = TargetAvoided, t.failureAt, p.avoidedUntil(t), t.failure
 		case p.count(at(t.service)) >= t.service.max:
 			r.Cause = TargetFull
 		default:

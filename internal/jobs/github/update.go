@@ -98,15 +98,11 @@ func (p *Provider) change(s settings, loaded bool) {
 		}
 		p.loaded = loaded
 	}
-	other := s.app != p.app
-	if other || !strings.EqualFold(s.discover, p.discover) {
+	if s.app != p.app || !strings.EqualFold(s.discover, p.discover) {
 		p.listFailing, p.listFailure = time.Time{}, "" // It was about something else.
 	}
 	p.settings = s
 	p.serve()
-	if other {
-		p.expectAnswer()
-	}
 	if p.interrupt != nil {
 		p.interrupt()
 	}

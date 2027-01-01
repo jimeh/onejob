@@ -59,9 +59,6 @@ func (p *Provider) Run(ctx context.Context, pool jobs.Pool) error {
 	if p.started.Swap(true) {
 		return errors.New("github: Run was called before")
 	}
-	p.mu.Lock()
-	p.answered = time.Now()
-	p.mu.Unlock()
 	w := &workers{provider: p, pool: pool, running: map[jobs.Queue]*running{}, pace: &pace{}}
 	var before settings
 	var d *discovery
@@ -127,6 +124,9 @@ func (w *workers) update(ctx context.Context) {
 	}
 	for _, r := range stopped {
 		<-r.done
+		// Nobody asks for this queue until another worker does. When onejob stops, the others
+		// keep what they saw.
+		r.observe(func(o *observation) { o.asked = time.Time{} })
 	}
 	if ctx.Err() != nil {
 		return // The demand stays as it is when onejob stops.
@@ -213,6 +213,7 @@ func (w *worker) run(ctx context.Context) {
 	defer w.check.Wait()
 	for ctx.Err() == nil {
 		w.keyChanged = w.app.keyChanged()
+		w.noteAttempt()
 		session, err := w.open(ctx)
 		conflict := errors.Is(err, errConflict)
 		if err == nil {

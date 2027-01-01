@@ -66,6 +66,109 @@ func TestReportSlowStart(t *testing.T) {
 	})
 }
 
+// The new workers are at the end of the line that the old ones made. Nothing asks GitHub
+// before their turn, so its silence until then says nothing.
+func TestReportSlowStartAgain(t *testing.T) {
+	names := func(prefix string) []string {
+		var names []string
+		for i := range 200 {
+			names = append(names, fmt.Sprintf("octo/%s-%d", prefix, i))
+		}
+		return names
+	}
+	for name, tt := range map[string]struct {
+		at, back time.Duration // of the change, and of the end of a break if there is one
+		change   func(cfg *Config)
+	}{
+		"another App":               {at: time.Second, change: func(cfg *Config) { cfg.ClientID = "other" }},
+		"other repositories":        {at: time.Second, change: func(cfg *Config) { cfg.Repositories = names("new") }},
+		"retired for a moment":      {at: time.Second, back: 2 * time.Second},
+		"retired for a long time":   {at: 20 * time.Minute, back: time.Hour},
+		"another App after a while": {at: time.Hour, change: func(cfg *Config) { cfg.ClientID = "other" }},
+	} {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				f := newFake(t)
+				cfg := f.config()
+				cfg.Repositories = names("old")
+				p := f.provider(cfg)
+				defer f.run(p)()
+				f.after(tt.at)
+				if tt.back > 0 {
+					p.Retire()
+					f.after(tt.back)
+				}
+				if tt.change != nil {
+					tt.change(&cfg)
+				}
+				p.Update(f.provider(cfg))
+				began := time.Since(f.began)
+				for at := time.Duration(0); at < 25*time.Minute; at += 10 * time.Second {
+					f.wantReachable(p, fmt.Sprintf("%v after the change", at), -1)
+					f.after(began + at)
+				}
+				for name, q := range reports(p) {
+					if !q.Connected {
+						t.Errorf("%s is not connected", name)
+					}
+				}
+			})
+		})
+	}
+}
+
+// Only time in which a worker has asked counts. The attempts of later workers do not move
+// it.
+func TestReportOutageWithManyQueues(t *testing.T) {
+	const queues = 60
+	for name, tt := range map[string]struct {
+		change bool          // whether there is another App after a second
+		first  time.Duration // when the first attempt is then
+	}{
+		"from the start":               {false, 0},
+		"another App during the start": {true, (queues - startBurst + 1) * startInterval},
+	} {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				f := newFake(t)
+				f.answer = func(string, *http.Request) (*http.Response, error) {
+					return response(http.StatusServiceUnavailable, ""), nil
+				}
+				cfg := f.config()
+				cfg.Repositories = nil
+				for i := range queues {
+					cfg.Repositories = append(cfg.Repositories, fmt.Sprintf("octo/repo-%d", i))
+				}
+				p := f.provider(cfg)
+				stop := f.run(p)
+				if tt.change {
+					f.after(time.Second)
+					cfg.ClientID = "other"
+					p.Update(f.provider(cfg))
+				}
+				f.after(tt.first + pollTimeout)
+				f.wantReachable(p, "not long enough", -1)
+				for _, at := range []time.Duration{time.Second, time.Minute, 5 * time.Minute} {
+					f.after(tt.first + pollTimeout + at)
+					f.wantReachable(p, fmt.Sprintf("%v later", at), tt.first)
+				}
+
+				// A break ends it, also for workers that wait for another attempt.
+				p.Retire()
+				f.after(30 * time.Minute)
+				p.Update(f.provider(cfg))
+				f.wantReachable(p, "back", -1)
+				f.after(40 * time.Minute)
+				f.wantReachable(p, "a while after that", 30*time.Minute)
+
+				// What was so before onejob stops is still so after it.
+				stop()
+				f.wantReachable(p, "stopped", 30*time.Minute)
+			})
+		})
+	}
+}
+
 func TestReportFailure(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		f := newFake(t)
@@ -217,6 +320,41 @@ func TestReportDiscovery(t *testing.T) {
 		f.update(p, f.listing("octo/alpha"))
 		if got := p.Report().Problems; len(got) != 0 {
 			t.Errorf("without discover: problems = %q", got)
+		}
+	})
+}
+
+// GitHub names another duration for each queue, which would make the same failure look like
+// many. NextAttempt has the time.
+func TestReportRateLimit(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := newFake(t)
+		f.install(1, "octo/alpha", 0)
+		f.install(2, "octo/beta", 0)
+		f.answer = func(request string, r *http.Request) (*http.Response, error) {
+			after := "600"
+			if strings.Contains(r.URL.Path, "id/2/") {
+				after = "601"
+			}
+			if request == "open session" {
+				return response(http.StatusTooManyRequests, "", "Retry-After", after), nil
+			}
+			return nil, nil
+		}
+		p := f.provider(f.listing("octo/alpha", "octo/beta"))
+		defer f.run(p)()
+		f.after(time.Second)
+		for name, seconds := range map[string]int{"octo/alpha": 600, "octo/beta": 601} {
+			q := reports(p)[name]
+			next := f.began.Add(time.Duration(seconds) * time.Second)
+			if q.Failure != "github: cannot open a session: rate limit" || !q.NextAttempt.Equal(next) {
+				t.Errorf("%s: %+v, want the same failure for both and an attempt at %v", name, q, next)
+			}
+		}
+		for _, text := range []string{"rate limit, try again after 10m0s", "rate limit, try again after 10m1s"} {
+			if !strings.Contains(f.log.String(), text) {
+				t.Errorf("the log has no %q:\n%s", text, &f.log)
+			}
 		}
 	})
 }

@@ -338,11 +338,14 @@ func TestHealthRequests(t *testing.T) {
 		t.Run(line, func(t *testing.T) {
 			answer := exchange(t, address, request)
 			head, body, _ := strings.Cut(answer, "\r\n\r\n")
-			if !strings.HasPrefix(head, "HTTP/1.1 "+want.code+"\r\n") || want.body != "" && body != want.body {
-				t.Errorf("answer = %q, want %s with %q", answer, want.code, want.body)
+			if !strings.HasPrefix(head, "HTTP/1.1 "+want.code+"\r\n") {
+				t.Errorf("answer = %q, want %s", answer, want.code)
 			}
 			if strings.HasPrefix(want.code, "431") {
-				return // Go writes this one.
+				return // Go writes the rest of this one.
+			}
+			if body != want.body {
+				t.Errorf("answer = %q, want the body %q", answer, want.body)
 			}
 			for _, header := range []string{
 				"Content-Type: text/plain; charset=utf-8", "Cache-Control: no-store",
@@ -360,40 +363,58 @@ func TestHealthRequests(t *testing.T) {
 }
 
 func TestConnectionLimits(t *testing.T) {
-	address := startHealth(t, fixed(true, true))
-	dial := func() net.Conn {
+	// fill opens as many connections as there can be. Each sends a part of a request. Then
+	// it checks that another one is closed.
+	fill := func(t *testing.T) (address string, began time.Time, all []net.Conn) {
 		t.Helper()
-		c, err := net.Dial("tcp", address)
-		if err != nil {
-			t.Fatal(err)
+		address = startHealth(t, fixed(true, true))
+		dial := func() net.Conn {
+			t.Helper()
+			c, err := net.Dial("tcp", address)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = c.Close() })
+			_ = c.SetDeadline(time.Now().Add(20 * time.Second))
+			return c
 		}
-		t.Cleanup(func() { _ = c.Close() })
-		_ = c.SetDeadline(time.Now().Add(20 * time.Second))
-		return c
-	}
-	// Each of them sends a part of a request, and then nothing.
-	began := time.Now()
-	var slow []net.Conn
-	for range maxConnections {
-		c := dial()
-		if _, err := io.WriteString(c, "GET /livez HTTP/1.1\r\n"); err != nil {
-			t.Fatal(err)
+		began = time.Now()
+		for range maxConnections {
+			c := dial()
+			if _, err := io.WriteString(c, "GET /livez HTTP/1.1\r\n"); err != nil {
+				t.Fatal(err)
+			}
+			all = append(all, c)
 		}
-		slow = append(slow, c)
-	}
-	extra := dial()
-	if _, err := bufio.NewReader(extra).ReadByte(); err == nil || time.Since(began) > 4*time.Second {
-		t.Errorf("one connection too many: error = %v after %v, want that it is closed at once", err, time.Since(began))
-	}
-	// They must not hold their places forever.
-	for _, c := range slow {
-		if _, err := io.Copy(io.Discard, c); err != nil {
-			t.Fatalf("a slow connection is still open after %v: %v", time.Since(began), err)
+		if _, err := bufio.NewReader(dial()).ReadByte(); err == nil || time.Since(began) > 4*time.Second {
+			t.Errorf("one connection too many: error = %v after %v, want that it is closed at once", err, time.Since(began))
 		}
+		return address, began, all
 	}
-	if answer := exchange(t, address, "GET /livez HTTP/1.1\r\nHost: a\r\n\r\n"); !strings.HasPrefix(answer, "HTTP/1.1 200") {
-		t.Errorf("after the slow ones: %q", answer)
-	}
+
+	t.Run("the others are served", func(t *testing.T) {
+		t.Parallel()
+		_, began, all := fill(t)
+		for i, c := range all {
+			_, _ = io.WriteString(c, "Host: a\r\n\r\n") // The answer shows whether that worked.
+			if answer, err := io.ReadAll(c); err != nil || !strings.HasPrefix(string(answer), "HTTP/1.1 200") {
+				t.Fatalf("connection %d: %q after %v, error = %v", i, answer, time.Since(began), err)
+			}
+		}
+	})
+
+	t.Run("slow ones do not hold their places forever", func(t *testing.T) {
+		t.Parallel()
+		address, began, all := fill(t)
+		for _, c := range all {
+			if _, err := io.Copy(io.Discard, c); err != nil {
+				t.Fatalf("a slow connection is still open after %v: %v", time.Since(began), err)
+			}
+		}
+		if answer := exchange(t, address, "GET /livez HTTP/1.1\r\nHost: a\r\n\r\n"); !strings.HasPrefix(answer, "HTTP/1.1 200") {
+			t.Errorf("after the slow ones: %q", answer)
+		}
+	})
 }
 
 // Go would also listen on IPv6, which nobody asked for.
@@ -428,6 +449,11 @@ func eventually(t *testing.T, what string, condition func() bool) {
 func TestHealthAddress(t *testing.T) {
 	d, l := newTestDaemon(t, &fakeCompute{}, keyFile(t), nil)
 	d.listenDelay = time.Millisecond
+	var attempts atomic.Int32
+	d.listenTCP = func(a netip.AddrPort) (net.Listener, error) { // before a server uses it
+		attempts.Add(1)
+		return listenTCP(a)
+	}
 	h := healthCheck{daemon: d, handler: fixed(true, true)}
 	defer h.stop()
 	use := func(address netip.AddrPort) {
@@ -459,14 +485,10 @@ func TestHealthAddress(t *testing.T) {
 	if got := problem(); !strings.Contains(got, "address already in use") {
 		t.Errorf("problem = %q", got)
 	}
-	var attempts atomic.Int32
-	d.listenTCP = func(a netip.AddrPort) (net.Listener, error) {
-		attempts.Add(1)
-		return listenTCP(a)
-	}
 	use(netip.AddrPort{})
+	before := attempts.Load() // The server has stopped.
 	use(address)
-	eventually(t, "another attempt", func() bool { return attempts.Load() > 2 })
+	eventually(t, "another attempt", func() bool { return attempts.Load() > before+2 })
 	if got := strings.Count(l.String(), "level=ERROR"); got != 2 { // once for each server
 		t.Errorf("%d errors, want 2:\n%s", got, l)
 	}

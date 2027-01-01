@@ -43,7 +43,8 @@ func (p *Pool) fail(s *set, t *target, now time.Time, why string) {
 	if !p.avoided(t, now) {
 		t.failures++
 	}
-	t.failedAt, t.failure = now, why
+	t.failedAt = now
+	t.failure, t.failureAt = why, now
 	s.failedAt = now
 	if good, _, _ := p.usable(s, now); len(good) > 0 {
 		return

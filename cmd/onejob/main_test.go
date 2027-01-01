@@ -14,6 +14,7 @@ import (
 	"io"
 	"io/fs"
 	"maps"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -497,6 +498,67 @@ func TestStatus(t *testing.T) {
 	close(p.release)
 	c.wantExit(exitOK)
 	wantNotRunning(t, path, "after the end")
+}
+
+// freeAddresses returns loopback addresses that nobody listens on.
+func freeAddresses(t *testing.T, n int) []string {
+	t.Helper()
+	var addresses []string
+	for range n {
+		l, err := net.Listen("tcp4", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = l.Close() }() // At the end, so that they differ.
+		addresses = append(addresses, l.Addr().String())
+	}
+	return addresses
+}
+
+func TestHealthCheck(t *testing.T) {
+	path := example(t, "onejob.yaml")
+	usual, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	listenOn := func(address string) {
+		t.Helper()
+		config := append([]byte("health:\n  address: "+address+"\n"), usual...)
+		if err := os.WriteFile(path, config, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	client := &http.Client{Timeout: 10 * time.Second, Transport: &http.Transport{DisableKeepAlives: true}}
+	get := func(address string) (string, error) {
+		answer, err := client.Get("http://" + address + "/livez")
+		if err != nil {
+			return "", err
+		}
+		defer func() { _ = answer.Body.Close() }()
+		body, err := io.ReadAll(answer.Body)
+		return answer.Status + " " + string(body), err
+	}
+	want := func(address, when string) {
+		t.Helper()
+		if got, err := get(address); err != nil || got != "200 OK ok\n" {
+			t.Fatalf("%s: answer = %q, error = %v", when, got, err)
+		}
+	}
+	addresses := freeAddresses(t, 2)
+	listenOn(addresses[0])
+	c := startChild(t, newProxy(t, false), "run", "--config", path)
+	c.waitFor("onejob has started")
+	want(addresses[0], "after the start")
+
+	listenOn(addresses[1])
+	c.signal(syscall.SIGHUP)
+	c.waitFor("address=" + addresses[1])
+	want(addresses[1], "after the reload")
+	if got, err := get(addresses[0]); err == nil {
+		t.Errorf("the old address still answers with %q", got)
+	}
+	c.signal(syscall.SIGTERM)
+	c.wantExit(exitOK)
 }
 
 func TestSecondProcess(t *testing.T) {

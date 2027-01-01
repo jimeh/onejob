@@ -20,7 +20,9 @@ type Queue struct {
 // Provider connects onejob to one CI system.
 //
 // Methods must be safe for concurrent use. They must return soon after their
-// context is canceled, because the pool waits for them.
+// context is canceled, because the pool waits for them. Their errors are shown in the
+// log and in the status, so they must contain no credentials and no output of a machine
+// or a job.
 type Provider interface {
 	// Run reports the demand of every queue to the pool until ctx is canceled.
 	Run(ctx context.Context, pool Pool) error
@@ -85,8 +87,9 @@ type Reporter interface {
 type Report struct {
 	// Queues are all queues that the provider serves now.
 	Queues []QueueReport
-	// Unreachable is since when the provider has got no useful answer from the CI system at
-	// all. It is zero if it has got one lately, or if it does not need any.
+	// Unreachable is since when the provider has asked the CI system and got no useful
+	// answer at all. It is zero if it has got one lately, or if it has not asked for what it
+	// serves now, such as while it waits to send its first request.
 	Unreachable time.Time
 	// Problems are others than those of queues, such as that the list of repositories
 	// cannot be read.
@@ -102,7 +105,8 @@ type QueueReport struct {
 	// Answered is when the CI system last answered, or zero if it never did.
 	Answered time.Time
 	// Failing is since when all attempts fail, and Failure is why the last one did. They are
-	// empty if it succeeded or if there was none yet.
+	// empty if it succeeded or if there was none yet. Queues that fail for the same reason
+	// should have the same Failure, because the status groups them by it.
 	Failing time.Time
 	Failure string
 	// NextAttempt is when the provider tries again, or for the first time. It is zero if it

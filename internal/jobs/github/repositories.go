@@ -89,7 +89,6 @@ func (p *Provider) find(queue string) *scope {
 // serve decides which scopes are served with the current settings. Those use the current
 // App, and the others keep the one that they had. It needs the lock.
 func (p *Provider) serve() {
-	before := len(p.serving)
 	p.serving = nil
 	for _, s := range p.scopes {
 		switch {
@@ -108,9 +107,6 @@ func (p *Provider) serve() {
 		if s.served {
 			p.serving = append(p.serving, s)
 		}
-	}
-	if before == 0 {
-		p.expectAnswer()
 	}
 }
 
