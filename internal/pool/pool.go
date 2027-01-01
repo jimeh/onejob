@@ -6,6 +6,7 @@ import (
 	"log/slog"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/jimeh/onejob/internal/compute"
@@ -21,6 +22,8 @@ type Pool struct {
 	log   *slog.Logger
 	wake  chan struct{}
 	calls sync.WaitGroup
+	// turned is when the last turn ended. Only Run sets it.
+	turned atomic.Pointer[time.Time]
 
 	// mu guards everything below. It is never held during a call to a provider,
 	// so SetDemand and Capacity always return at once. The only exception is
@@ -52,12 +55,17 @@ type service struct {
 	removed bool
 	// since is when the service was added, removed, or last able to get a machine.
 	since time.Time
+	// neededSince is since when a runner set can get machines there, because the config is
+	// used and not paused. It is zero if none can.
+	neededSince time.Time
 
-	listing bool // a List is in progress
-	listed  bool // a List has succeeded
+	listing  bool      // a List is in progress
+	listed   bool      // a List has succeeded
+	listedAt time.Time // when the last one ended that did
 	// failingSince is when the first List failed after the last one that
 	// succeeded. It is zero if the last one succeeded.
 	failingSince time.Time
+	failure      string // why the last List failed, if it did
 	// deleted holds the IDs of machines deleted since the last List began. That
 	// List may still show them.
 	deleted map[string]bool
@@ -91,6 +99,9 @@ func (s *service) answered() bool { return s.listed || !s.failingSince.IsZero() 
 // paused reports whether the service may not have any machine.
 func (s *service) paused() bool { return s.max == 0 }
 
+// needed reports whether a runner set can get machines there.
+func (s *service) needed() bool { return s.used && !s.paused() }
+
 // paused reports whether the runner set cannot get a machine, because all of its
 // services are paused.
 func (s *set) paused() bool {
@@ -113,6 +124,9 @@ type target struct {
 	// failures is how often in a row the target failed after it was not avoided
 	// anymore. Only a runner that starts on it ends the row.
 	failures int
+	// failure is why it last failed. It means nothing once failedAt and restUntil do not
+	// count anymore.
+	failure string
 	// restUntil is when the target can be used again after a failure that would
 	// otherwise repeat at once.
 	restUntil time.Time
@@ -128,6 +142,7 @@ type queue struct {
 	place int
 	// failedAt is when NewRunner last failed. It is zero if it succeeded since.
 	failedAt time.Time
+	failure  string // why it failed then
 	// retryAt is when NewRunner may be called again after it failed.
 	retryAt time.Time
 	// surplusSince is when the queue got more runners than jobs. It is zero if
@@ -173,6 +188,8 @@ func (p *Pool) Run(ctx context.Context) {
 	look := true
 	for ctx.Err() == nil {
 		p.turn(ctx, look)
+		now := time.Now()
+		p.turned.Store(&now)
 
 		select {
 		case <-ctx.Done():
@@ -182,6 +199,16 @@ func (p *Pool) Run(ctx context.Context) {
 			look = false
 		}
 	}
+}
+
+// LastTurn returns when the pool last looked at everything and decided what to do. It is
+// zero before the first time. While Run goes on, that happens at least once per interval,
+// because a turn never waits for a provider. LastTurn takes no lock.
+func (p *Pool) LastTurn() time.Time {
+	if at := p.turned.Load(); at != nil {
+		return *at
+	}
+	return time.Time{}
 }
 
 func (p *Pool) turn(ctx context.Context, look bool) {

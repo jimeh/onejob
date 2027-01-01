@@ -105,6 +105,15 @@ type Provider struct {
 	// scopes has all that were known since the start. The key of a repository that
 	// GitHub listed is repositoryKey, and that of others is the name of their queues.
 	scopes map[string]*scope
+	// serving has those that are served.
+	serving []*scope
+	// answered is when GitHub last opened a session or answered a poll for any queue of the
+	// current App, or when the provider began to wait for that. It is zero before Run.
+	answered time.Time
+	// listFailing is since when the list of repositories cannot be read, and listFailure is
+	// why. They are empty if the last attempt succeeded.
+	listFailing time.Time
+	listFailure string
 	// loaded is true once the scopes are known.
 	loaded bool
 	// apps and offered have the GitHub Apps, by client ID, and the runner sets that were
@@ -139,8 +148,10 @@ type queue struct {
 	log    *slog.Logger
 	// retryAt is when RemoveRunner may ask again after GitHub refused to answer or
 	// limited the rate. It is zero if GitHub did not. The lock of the provider guards
-	// it.
+	// it, and also seen.
 	retryAt time.Time
+	// seen is what the worker of the queue saw last.
+	seen observation
 }
 
 var _ jobs.Provider = (*Provider)(nil)

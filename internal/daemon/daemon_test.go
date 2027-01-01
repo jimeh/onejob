@@ -34,13 +34,17 @@ import (
 type fakeCompute struct {
 	compute.Provider
 	calls  atomic.Int32
-	create func(ctx context.Context) // if it is set
+	create func(ctx context.Context)                       // if it is set
+	list   atomic.Pointer[func(ctx context.Context) error] // if it is set
 }
 
 func (f *fakeCompute) CreateTimeout() time.Duration { return 0 }
 
-func (f *fakeCompute) List(context.Context) ([]compute.Machine, error) {
+func (f *fakeCompute) List(ctx context.Context) ([]compute.Machine, error) {
 	f.calls.Add(1)
+	if list := f.list.Load(); list != nil {
+		return nil, (*list)(ctx)
+	}
 	return nil, nil
 }
 

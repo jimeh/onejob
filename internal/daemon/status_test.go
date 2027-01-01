@@ -1,0 +1,554 @@
+package daemon
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"testing/synctest"
+	"time"
+
+	"github.com/jimeh/onejob/internal/jobs"
+	"github.com/jimeh/onejob/internal/pool"
+	"github.com/jimeh/onejob/internal/status"
+)
+
+// before returns a time before that of the snapshots here.
+func before(d time.Duration) time.Time { return testTime.Add(-d) }
+
+var testTime = time.Date(2026, 1, 2, 3, 4, 5, 6, time.FixedZone("somewhere", 3600))
+
+// connections returns the report for a number of queues, of which the first ones are
+// connected.
+func connections(connected int, queues ...jobs.Queue) []jobs.QueueReport {
+	var reports []jobs.QueueReport
+	for i, q := range queues {
+		r := jobs.QueueReport{Queue: q}
+		if i < connected {
+			r.Connected, r.Answered = true, before(20*time.Second)
+		}
+		reports = append(reports, r)
+	}
+	return reports
+}
+
+// repositories returns queues of a runner set.
+func repositories(set string, n int) []jobs.Queue {
+	queues := []jobs.Queue{{RunnerSet: set, Name: "octo/alpha"}, {RunnerSet: set, Name: "octo/beta"}}
+	for i := len(queues); i < n; i++ {
+		queues = append(queues, jobs.Queue{RunnerSet: set, Name: fmt.Sprintf("octo/repo-%d", i)})
+	}
+	return queues
+}
+
+// usual is a daemon with jobs and without problems.
+func usual() *snapshot {
+	return &snapshot{
+		at:     testTime,
+		daemon: facts{started: before(3*time.Hour + 12*time.Minute), reloaded: before(14 * time.Minute)},
+		pool: pool.Status{
+			Services: []pool.ServiceStatus{{
+				Name: "london", Machines: 3, Max: 4, Used: true,
+				ListedAt: before(3 * time.Second), NeededSince: before(3 * time.Hour),
+			}},
+			Sets: []pool.SetStatus{
+				{Jobs: "personal", Name: "linux", Waiting: 1, Running: 2, Max: 6},
+				{Jobs: "personal", Name: "linux-large"},
+			},
+			Queues: []pool.QueueStatus{
+				{Jobs: "personal", Set: "linux", Name: "octo/alpha", Waiting: 1, Running: 1},
+				{Jobs: "personal", Set: "linux", Name: "octo/beta", Running: 1},
+			},
+			Machines: []pool.MachineStatus{
+				{
+					Name: "onejob-3xamp1ea-3xamp1eb-aaaaaaaaaaa2", Compute: "london", Jobs: "personal", Set: "linux",
+					Queue: "octo/beta", State: pool.Running, CreatedAt: before(2 * time.Minute),
+				},
+				{
+					Name: "onejob-3xamp1ea-3xamp1eb-aaaaaaaaaaa3", Compute: "london", Jobs: "personal", Set: "linux",
+					State: pool.Booting, CreatedAt: before(40 * time.Second),
+				},
+				{
+					Name: "onejob-3xamp1ea-3xamp1eb-aaaaaaaaaaa1", Compute: "london", Jobs: "personal", Set: "linux",
+					Queue: "octo/alpha", Claimed: true, State: pool.Running, CreatedAt: before(6 * time.Minute),
+				},
+			},
+		},
+		reports: map[string]jobs.Report{"personal": {
+			Queues: append(connections(58, repositories("linux", 60)...), connections(60, repositories("linux-large", 60)...)...),
+		}},
+	}
+}
+
+func text(t *testing.T, s *snapshot) string {
+	t.Helper()
+	var b strings.Builder
+	if err := status.Write(&b, s.status("v1.2.3")); err != nil {
+		t.Fatal(err)
+	}
+	return b.String()
+}
+
+// Each text is complete, because people read it that way.
+func TestStatusText(t *testing.T) {
+	for _, tt := range []struct {
+		name   string
+		change func(s *snapshot)
+		want   string
+	}{
+		{"usual", func(*snapshot) {}, `
+onejob is running since 3h12m, config reloaded 14m ago
+
+COMPUTE  MACHINES  STATE
+london   3 of 4    ok
+
+RUNNER SET   WAITING  RUNNING  IDLE  QUEUES
+linux        1        2        0     58 of 60 connected
+linux-large  0        0        0     60 of 60 connected
+
+MACHINE                                RUNNER SET  QUEUE       STATE    AGE
+onejob-3xamp1ea-3xamp1eb-aaaaaaaaaaa1  linux       octo/alpha  running  6m
+onejob-3xamp1ea-3xamp1eb-aaaaaaaaaaa2  linux       octo/beta   running  2m
+onejob-3xamp1ea-3xamp1eb-aaaaaaaaaaa3  linux       -           booting  40s
+
+PROBLEMS
+  none
+`},
+		{"fresh start", func(s *snapshot) {
+			s.daemon = facts{started: before(5 * time.Second)}
+			s.pool = pool.Status{
+				Services: []pool.ServiceStatus{{Name: "london", Max: 4, Used: true, Since: before(5 * time.Second)}},
+				Sets:     []pool.SetStatus{{Jobs: "personal", Name: "linux", Waiting: 1}},
+				Reasons:  []pool.Reason{{Jobs: "personal", Set: "linux", Cause: pool.SetUnlisted, Compute: "london"}},
+			}
+			s.reports = map[string]jobs.Report{"personal": {Queues: connections(10, repositories("linux", 60)...)}}
+		}, `
+onejob is running since 5s
+
+COMPUTE  MACHINES  STATE
+london   0 of 4    waiting for the first list
+
+RUNNER SET  WAITING  RUNNING  IDLE  QUEUES
+linux       1        0        0     10 of 60 connected
+
+MACHINE  RUNNER SET  QUEUE  STATE  AGE
+  none
+
+PROBLEMS
+  jobs of linux wait: compute config "london" was not listed yet
+`},
+		{"refused and no jobs", func(s *snapshot) {
+			s.daemon.refused = before(2 * time.Minute)
+			s.daemon.refusal = []string{"compute.london.max: must be a whole number of at least 0", "jobs: is missing"}
+			s.pool = pool.Status{}
+		}, `
+onejob is running since 3h12m, config refused 2m ago
+
+COMPUTE  MACHINES  STATE
+  none
+
+RUNNER SET  WAITING  RUNNING  IDLE  QUEUES
+  none
+
+MACHINE  RUNNER SET  QUEUE  STATE  AGE
+  none
+
+PROBLEMS
+  the config was refused 2m ago, and the old one stays in use: compute.london.max: must be a whole number of at least 0
+  the config was refused 2m ago, and the old one stays in use: jobs: is missing
+`},
+		{"paused and removed", func(s *snapshot) {
+			s.pool.Services = []pool.ServiceStatus{
+				{Name: "paris", Used: true, ListedAt: before(0), RemovableAt: testTime.Add(4*time.Minute + 5*time.Second)},
+				{Name: "late", Used: true, ListedAt: before(0), RemovableAt: before(time.Second)},
+				{Name: "empty", Used: true, ListedAt: before(0), Removable: true},
+				{Name: "london", Machines: 2, Used: true, ListedAt: before(0)},
+				{Name: "other", Max: 3, ListedAt: before(0), Removable: true},
+				{Name: "rome", Machines: 1, Removed: true, ListedAt: before(time.Hour), FailingSince: before(59 * time.Minute), Failure: "no route"},
+			}
+			s.pool.Reasons = []pool.Reason{{Jobs: "personal", Set: "linux", Cause: pool.SetPaused}}
+		}, `
+onejob is running since 3h12m, config reloaded 14m ago
+
+COMPUTE  MACHINES  STATE
+empty    0 of 0    paused, can be removed
+late     0 of 0    paused, can be removed after the next list
+london   2 of 0    paused
+other    0 of 3    not used, can be removed
+paris    0 of 0    paused, can be removed in 4m
+rome     1         cannot be listed, removed
+
+RUNNER SET   WAITING  RUNNING  IDLE  QUEUES
+linux        1        2        0     58 of 60 connected
+linux-large  0        0        0     60 of 60 connected
+
+MACHINE                                RUNNER SET  QUEUE       STATE    AGE
+onejob-3xamp1ea-3xamp1eb-aaaaaaaaaaa1  linux       octo/alpha  running  6m
+onejob-3xamp1ea-3xamp1eb-aaaaaaaaaaa2  linux       octo/beta   running  2m
+onejob-3xamp1ea-3xamp1eb-aaaaaaaaaaa3  linux       -           booting  40s
+
+PROBLEMS
+  compute config "rome" cannot be listed since 59m: no route
+  jobs of linux wait: all compute configs of the runner set are paused
+  compute config "rome" was removed, but still has 1 machine that onejob does not find after a restart
+`},
+		{"machines with trouble", func(s *snapshot) {
+			s.pool.Machines = nil
+			for i, m := range []pool.MachineStatus{
+				{State: pool.Deleting, Trouble: pool.NotDeleted, Queue: "octo/alpha", Failure: "krystal: purge machine: 500", Since: before(time.Hour)},
+				{State: pool.Booting, Trouble: pool.NotReady, Failure: "cannot connect to port 22", Since: before(6 * time.Minute)},
+				{State: pool.Checking, Trouble: pool.NotChecked, Failure: "the machine cannot be checked", Since: before(6 * time.Minute)},
+				{State: pool.Uncertain, Trouble: pool.NotRemoved, Queue: "octo/gone", Claimed: true, Failure: "github: cannot look up the runner", Since: before(5 * time.Minute)},
+				{State: pool.Uncertain, Trouble: pool.NoSet, Queue: "octo/alpha", Claimed: true},
+				{State: pool.Unclear, Trouble: pool.NotCreated, Failure: "krystal: create machine: timeout", Since: before(time.Minute)},
+			} {
+				m.Name, m.Compute, m.CreatedAt = fmt.Sprintf("onejob-3xamp1ea-3xamp1eb-aaaaaaaaaaa%d", i), "london", before(53*time.Hour)
+				if m.Trouble != pool.NoSet {
+					m.Jobs, m.Set = "personal", "linux"
+				}
+				s.pool.Machines = append(s.pool.Machines, m)
+			}
+		}, `
+onejob is running since 3h12m, config reloaded 14m ago
+
+COMPUTE  MACHINES  STATE
+london   3 of 4    ok
+
+RUNNER SET   WAITING  RUNNING  IDLE  QUEUES
+linux        1        2        0     58 of 60 connected
+linux-large  0        0        0     60 of 60 connected
+
+MACHINE                                RUNNER SET  QUEUE       STATE      AGE
+onejob-3xamp1ea-3xamp1eb-aaaaaaaaaaa4  -           unknown     uncertain  2d5h
+onejob-3xamp1ea-3xamp1eb-aaaaaaaaaaa0  linux       octo/alpha  deleting   2d5h
+onejob-3xamp1ea-3xamp1eb-aaaaaaaaaaa1  linux       -           booting    2d5h
+onejob-3xamp1ea-3xamp1eb-aaaaaaaaaaa2  linux       unknown     checking   2d5h
+onejob-3xamp1ea-3xamp1eb-aaaaaaaaaaa3  linux       unknown     uncertain  2d5h
+onejob-3xamp1ea-3xamp1eb-aaaaaaaaaaa5  linux       -           unclear    2d5h
+
+PROBLEMS
+  machine onejob-3xamp1ea-3xamp1eb-aaaaaaaaaaa0 cannot be deleted since 1h: krystal: purge machine: 500
+  machine onejob-3xamp1ea-3xamp1eb-aaaaaaaaaaa1 is not ready since 6m: cannot connect to port 22
+  machine onejob-3xamp1ea-3xamp1eb-aaaaaaaaaaa2 cannot be checked since 6m, see the log
+  the runner of machine onejob-3xamp1ea-3xamp1eb-aaaaaaaaaaa3 cannot be removed since 5m: github: cannot look up the runner
+  machine onejob-3xamp1ea-3xamp1eb-aaaaaaaaaaa4 belongs to no runner set of the config, so it stays until it stops or is too old
+  it is not clear whether machine onejob-3xamp1ea-3xamp1eb-aaaaaaaaaaa5 exists, because its creation failed 1m ago: krystal: create machine: timeout
+`},
+		{"services that do not work", func(s *snapshot) {
+			s.health = "listen tcp4 127.0.0.1:9180: bind: address already in use"
+			s.pool.Services[0].FailingSince, s.pool.Services[0].Failure = before(6*time.Minute), "krystal: list machines: 503"
+			s.problems = map[string][]string{"london": {"the groups are not ready: krystal: no answer"}}
+			r := s.reports["personal"]
+			r.Unreachable, r.Problems = before(7*time.Minute), []string{"cannot get the repositories from GitHub: timeout"}
+			r.Queues = connections(1, repositories("linux", 6)...)
+			for i := range r.Queues[1:] {
+				q := &r.Queues[i+1]
+				q.Failing, q.Failure = before(time.Duration(i+1)*time.Minute), "github: cannot open a session: HTTP 503"
+			}
+			r.Queues[5].Failure = "github: cannot open a session: HTTP 404"
+			s.reports["personal"] = r
+			s.pool.Reasons = []pool.Reason{
+				{Jobs: "personal", Set: "linux", Cause: pool.TargetFailing, Compute: "london", Variant: "small", Since: before(6 * time.Minute)},
+				{Jobs: "personal", Set: "linux", Cause: pool.TargetFailing, Compute: "london", Variant: "large", Since: before(6 * time.Minute)},
+				{Jobs: "personal", Set: "linux", Cause: pool.TargetFull, Compute: "paris", Variant: "small"},
+				{
+					Jobs: "personal", Set: "linux", Cause: pool.TargetAvoided, Compute: "rome", Variant: "small",
+					Since: before(time.Minute), Until: testTime.Add(9 * time.Minute), Failure: "its machine was never ready: stopped",
+				},
+				{
+					Jobs: "personal", Set: "linux", Cause: pool.TargetRests, Compute: "rome", Variant: "large",
+					Since: before(time.Minute), Until: testTime.Add(time.Minute), Failure: "krystal: create machine: 422",
+				},
+				{
+					Jobs: "personal", Set: "linux", Cause: pool.QueueFailed, Queue: "octo/beta",
+					Since: before(4 * time.Second), Until: testTime.Add(6 * time.Second), Failure: "github: cannot register the runner: HTTP 403",
+				},
+				{Jobs: "personal", Set: "linux-large", Cause: pool.SetFull},
+				{Jobs: "personal", Set: "linux-large", Cause: pool.SetUnchecked},
+				{Jobs: "personal", Set: "linux-large", Cause: pool.TargetPaused, Compute: "oslo", Variant: "small"},
+			}
+		}, `
+onejob is running since 3h12m, config reloaded 14m ago
+
+COMPUTE  MACHINES  STATE
+london   3 of 4    cannot be listed
+
+RUNNER SET   WAITING  RUNNING  IDLE  QUEUES
+linux        1        2        0     1 of 6 connected
+linux-large  0        0        0     0 of 0 connected
+
+MACHINE                                RUNNER SET  QUEUE       STATE    AGE
+onejob-3xamp1ea-3xamp1eb-aaaaaaaaaaa1  linux       octo/alpha  running  6m
+onejob-3xamp1ea-3xamp1eb-aaaaaaaaaaa2  linux       octo/beta   running  2m
+onejob-3xamp1ea-3xamp1eb-aaaaaaaaaaa3  linux       -           booting  40s
+
+PROBLEMS
+  compute config "london" cannot be listed since 6m: krystal: list machines: 503
+  compute config "london": the groups are not ready: krystal: no answer
+  jobs provider "personal" has no answer since 7m
+  jobs provider "personal": cannot get the repositories from GitHub: timeout
+  octo/repo-5 (linux) cannot get jobs since 5m: github: cannot open a session: HTTP 404
+  octo/beta (linux), octo/repo-2 (linux), octo/repo-3 (linux) and 1 more cannot get jobs since 4m: github: cannot open a session: HTTP 503
+  jobs of linux wait: compute config "london" cannot be listed since 6m
+  jobs of linux wait: compute config "paris" is full
+  jobs of linux wait: target rome/small failed 1m ago, and is avoided for up to 9m while there is another one: its machine was never ready: stopped
+  jobs of linux wait: target rome/large failed 1m ago, and is not used for up to 1m: krystal: create machine: 422
+  jobs of linux wait: no runner could be prepared for octo/beta, and the next attempt is in 6s: github: cannot register the runner: HTTP 403
+  jobs of linux-large wait: the runner set has as many machines as its max allows
+  jobs of linux-large wait: a machine that was found was not checked yet
+  jobs of linux-large wait: compute config "oslo" is paused
+  the health check does not work: listen tcp4 127.0.0.1:9180: bind: address already in use
+`},
+		{"stopping, with two jobs providers", func(s *snapshot) {
+			s.daemon.stopping = before(12 * time.Second)
+			s.pool.Sets = append(s.pool.Sets, pool.SetStatus{Jobs: "work", Name: "linux", Waiting: 1})
+			s.pool.Reasons = []pool.Reason{{Jobs: "work", Set: "linux", Cause: pool.TargetFull, Compute: "london", Variant: "small"}}
+		}, `
+onejob is stopping since 12s and waits for calls in progress
+
+COMPUTE  MACHINES  STATE
+london   3 of 4    ok
+
+RUNNER SET            WAITING  RUNNING  IDLE  QUEUES
+personal/linux        1        2        0     58 of 60 connected
+personal/linux-large  0        0        0     60 of 60 connected
+work/linux            1        0        0     -
+
+MACHINE                                RUNNER SET      QUEUE       STATE    AGE
+onejob-3xamp1ea-3xamp1eb-aaaaaaaaaaa1  personal/linux  octo/alpha  running  6m
+onejob-3xamp1ea-3xamp1eb-aaaaaaaaaaa2  personal/linux  octo/beta   running  2m
+onejob-3xamp1ea-3xamp1eb-aaaaaaaaaaa3  personal/linux  -           booting  40s
+
+PROBLEMS
+  jobs of work/linux wait: compute config "london" is full
+`},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			s := usual()
+			tt.change(s)
+			if got := text(t, s); got != strings.TrimPrefix(tt.want, "\n") {
+				t.Errorf("text:\n%s\nwant:%s", got, tt.want)
+			}
+		})
+	}
+}
+
+func TestStatusJSON(t *testing.T) {
+	s := usual()
+	s.pool.Sets = s.pool.Sets[:1]
+	s.pool.Queues = s.pool.Queues[:1]
+	s.pool.Machines = s.pool.Machines[2:]
+	s.pool.Services[0].FailingSince, s.pool.Services[0].Failure = before(time.Minute), "no\nroute"
+	s.reports["personal"] = jobs.Report{Queues: []jobs.QueueReport{{
+		Queue: jobs.Queue{RunnerSet: "linux", Name: "octo/alpha"}, Failing: before(time.Second),
+		Failure: "github: no", NextAttempt: testTime.Add(time.Second),
+	}}}
+	data, err := json.MarshalIndent(s.status("v1.2.3"), "", "  ")
+	if err != nil {
+		t.Fatal(err)
+	}
+	const want = `{
+  "format": 1,
+  "onejob": "v1.2.3",
+  "time": "2026-01-02T02:04:05Z",
+  "started_at": "2026-01-01T22:52:05Z",
+  "reload": {
+    "last_success_at": "2026-01-02T01:50:05Z"
+  },
+  "compute": [
+    {
+      "name": "london",
+      "machines": 3,
+      "max": 4,
+      "state": "failing",
+      "listed_at": "2026-01-02T02:04:02Z",
+      "failing_since": "2026-01-02T02:03:05Z",
+      "error": "no\ufffdroute",
+      "paused": false,
+      "removed": false,
+      "used": true,
+      "removable": false
+    }
+  ],
+  "runner_sets": [
+    {
+      "jobs": "personal",
+      "name": "linux",
+      "waiting": 1,
+      "running": 2,
+      "idle": 0,
+      "min": 0,
+      "max": 6,
+      "queues": 1,
+      "connected_queues": 0
+    }
+  ],
+  "queues": [
+    {
+      "jobs": "personal",
+      "runner_set": "linux",
+      "name": "octo/alpha",
+      "waiting": 1,
+      "running": 1,
+      "connected": false,
+      "failing_since": "2026-01-02T02:04:04Z",
+      "error": "github: no",
+      "next_attempt_at": "2026-01-02T02:04:06Z"
+    }
+  ],
+  "machines": [
+    {
+      "name": "onejob-3xamp1ea-3xamp1eb-aaaaaaaaaaa1",
+      "compute": "london",
+      "jobs": "personal",
+      "runner_set": "linux",
+      "queue": "octo/alpha",
+      "state": "running",
+      "created_at": "2026-01-02T01:58:05Z"
+    }
+  ],
+  "problems": [
+    {
+      "code": "compute_not_listed",
+      "text": "compute config \"london\" cannot be listed since 1m: no\ufffdroute"
+    },
+    {
+      "code": "queues_failing",
+      "text": "octo/alpha (linux) cannot get jobs since 1s: github: no"
+    }
+  ]
+}`
+	if got := strings.ReplaceAll(string(data), "\uFFFD", `\ufffd`); got != want {
+		t.Errorf("JSON = %s", got)
+	}
+
+	// Nothing may be null.
+	if data, err = json.Marshal((&snapshot{}).status("")); err != nil || strings.Contains(string(data), "null") {
+		t.Errorf("JSON of nothing = %s, error = %v", data, err)
+	}
+}
+
+// A job with root access can put any text there.
+func TestForgedQueue(t *testing.T) {
+	for name, tt := range map[string]struct {
+		queue   string
+		claimed bool
+		want    string
+	}{
+		"a queue that is served":    {"octo/alpha", true, "octo/alpha"},
+		"one of another runner set": {"octo/repo-9", true, ""},
+		"any text":                  {"octo/\x1b[2Jalpha", true, ""},
+		"one that onejob chose":     {"octo/gone", false, "octo/gone"},
+		// The pool has it, but no provider does anymore.
+		"one that was served": {"octo/old", true, ""},
+	} {
+		t.Run(name, func(t *testing.T) {
+			s := usual()
+			s.reports["personal"] = jobs.Report{Queues: append(
+				connections(2, repositories("linux", 2)...), connections(60, repositories("linux-large", 60)...)...,
+			)}
+			s.pool.Queues = append(s.pool.Queues, pool.QueueStatus{Jobs: "personal", Set: "linux", Name: "octo/old"})
+			s.pool.Machines = s.pool.Machines[:1]
+			s.pool.Machines[0].Queue, s.pool.Machines[0].Claimed = tt.queue, tt.claimed
+			if got := s.status("").Machines[0].Queue; string(got) != tt.want {
+				t.Errorf("queue = %q, want %q", string(got), tt.want)
+			}
+		})
+	}
+}
+
+func TestListHangs(t *testing.T) {
+	s := usual()
+	c := &s.pool.Services[0]
+	for _, tt := range []struct {
+		since, listed time.Time
+		want          string
+	}{
+		{before(listLimit), time.Time{}, status.StateWaiting},
+		{before(listLimit + 1), time.Time{}, status.StateFailing},
+		{before(time.Hour), before(listLimit), status.StateOK},
+		{before(time.Hour), before(listLimit + 1), status.StateFailing},
+	} {
+		c.Since, c.ListedAt = tt.since, tt.listed
+		if got := s.status("").Compute[0]; got.State != tt.want || got.FailingSince.IsZero() != (tt.want != status.StateFailing) {
+			t.Errorf("since %v, listed at %v: %+v, want %s", tt.since, tt.listed, got, tt.want)
+		}
+	}
+}
+
+// Nobody lists machines or asks for jobs anymore once onejob stops, which is no outage.
+func TestLongStop(t *testing.T) {
+	s := usual()
+	s.daemon.stopping = before(20 * time.Minute)
+	c := &s.pool.Services[0]
+	c.ListedAt, c.NeededSince = before(21*time.Minute), before(time.Hour)
+	report := s.reports["personal"]
+	report.Unreachable = before(21 * time.Minute)
+	s.reports["personal"] = report
+	if got := s.status(""); !s.ready() || got.Compute[0].State != status.StateOK || len(got.Problems) > 0 {
+		t.Errorf("ready = %v, state %s, problems %v, want none", s.ready(), got.Compute[0].State, got.Problems)
+	}
+
+	c.ListedAt = before(25 * time.Minute)
+	if s.ready() || s.status("").Compute[0].State != status.StateFailing {
+		t.Error("an outage that lasted for 5 minutes before the stop is gone")
+	}
+}
+
+func TestCollector(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var count atomic.Int32
+		c := newCollector(func() *snapshot {
+			count.Add(1)
+			return &snapshot{at: time.Now()}
+		})
+		var callers sync.WaitGroup
+		for range 100 {
+			callers.Go(func() {
+				for range 30 {
+					if s, err := c.get(t.Context()); err != nil || time.Since(s.at) >= reuse {
+						t.Errorf("a state from %v, error = %v", s.at, err)
+					}
+					time.Sleep(100 * time.Millisecond)
+				}
+			})
+		}
+		callers.Wait()
+		if got := count.Load(); got != 3 {
+			t.Errorf("%d collections in 3 seconds, want 3", got)
+		}
+	})
+}
+
+// A part that hangs must not hold up those who ask, and there must not be more and more
+// collections that hang.
+func TestCollectorHangs(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var count atomic.Int32
+		release := make(chan struct{})
+		c := newCollector(func() *snapshot {
+			count.Add(1)
+			<-release
+			return &snapshot{at: time.Now()}
+		})
+		for range 3 {
+			ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+			if _, err := c.get(ctx); !errors.Is(err, context.DeadlineExceeded) {
+				t.Errorf("error = %v", err)
+			}
+			cancel()
+		}
+		if got := count.Load(); got != 1 {
+			t.Errorf("%d collections, want 1", got)
+		}
+		close(release)
+		synctest.Wait()
+		if _, err := c.get(t.Context()); err != nil {
+			t.Error(err)
+		}
+	})
+}

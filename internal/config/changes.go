@@ -50,6 +50,7 @@ func (cfg Config) settings() map[string]any {
 		"pool.ready_timeout":  cfg.Pool.ReadyTimeout,
 		"pool.max_idle":       cfg.Pool.MaxIdle,
 		"pool.max_lifetime":   cfg.Pool.MaxLifetime,
+		"health.address":      cfg.HealthAddress,
 	}
 	for name, c := range cfg.Krystal {
 		path := join("compute", name)

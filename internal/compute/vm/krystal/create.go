@@ -43,6 +43,7 @@ func (d *Driver) Create(ctx context.Context, req vm.CreateRequest) (vm.Machine, 
 	if err != nil {
 		return vm.Machine{}, err
 	}
+	d.noteAccepted(req.Variant)
 	d.noteBuild(req.Name, id)
 	return d.awaitMachine(ctx, id, req.Name)
 }

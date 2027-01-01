@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"crypto/rsa"
 	"crypto/x509"
+	"encoding/json"
 	"encoding/pem"
 	"errors"
 	"io"
@@ -14,6 +15,7 @@ import (
 	"net/netip"
 	"os"
 	"path"
+	"reflect"
 	"slices"
 	"strings"
 	"sync"
@@ -29,6 +31,7 @@ import (
 	"github.com/jimeh/onejob/internal/config"
 	"github.com/jimeh/onejob/internal/jobs/github"
 	"github.com/jimeh/onejob/internal/pool"
+	"github.com/jimeh/onejob/internal/status"
 )
 
 // TestMain keeps the GitHub providers from the internet: nothing listens on that port.
@@ -110,6 +113,10 @@ func startProcess(t *testing.T) *process {
 	t.Cleanup(func() {
 		if strings.Contains(p.logs.String(), canary) || strings.Contains(p.logs.String(), "PRIVATE KEY") {
 			t.Errorf("the log has a secret:\n%s", &p.logs)
+		}
+		state, err := json.Marshal(p.daemon.collect().status(""))
+		if err != nil || strings.Contains(string(state), canary) || strings.Contains(string(state), "PRIVATE KEY") {
+			t.Errorf("the status has a secret, or the error %v:\n%s", err, state)
 		}
 	})
 	return p
@@ -564,5 +571,61 @@ func TestReloadOrderOfSources(t *testing.T) {
 		if got, want := now.pool.Compute["london"].Variants, before.pool.Compute["london"].Variants; !maps.Equal(got, want) {
 			t.Errorf("new machines are like %q now, want %q", got, want)
 		}
+	})
+}
+
+func TestStatusOfReload(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		p := startProcess(t)
+		check := func(when string, want status.Reload) {
+			t.Helper()
+			if got := p.daemon.collect().status("").Reload; !reflect.DeepEqual(got, want) {
+				t.Errorf("%s: %+v, want %+v", when, got, want)
+			}
+		}
+		check("at the start", status.Reload{})
+
+		time.Sleep(time.Minute)
+		refused := wire(time.Now())
+		p.before = func() error { return errors.New("problem-1\nproblem-2") }
+		p.reload()
+		check("refused", status.Reload{RefusedAt: refused, Problems: []status.Text{"problem-1", "problem-2"}})
+
+		time.Sleep(time.Minute)
+		unchanged := wire(time.Now())
+		p.before = nil
+		p.reload()
+		check("the same as in use", status.Reload{LastSuccessAt: unchanged})
+
+		time.Sleep(time.Minute)
+		refused = wire(time.Now())
+		usual := p.config
+		p.clone().Pool.MaxIdle = 13 * time.Hour
+		p.reload()
+		check("refused by the pool", status.Reload{
+			LastSuccessAt: unchanged, RefusedAt: refused,
+			Problems: []status.Text{"pool: max idle (13h0m0s) must be shorter than max lifetime (12h0m0s)"},
+		})
+
+		time.Sleep(time.Minute)
+		applied := wire(time.Now())
+		p.config = usual
+		c := p.clone()
+		c.Krystal["paris"] = krystalConfig("paris")
+		c.Pool.Compute["paris"] = pool.Compute{}
+		p.reload()
+		check("applied", status.Reload{LastSuccessAt: applied})
+		got := p.daemon.collect().status("").Compute
+		if len(got) != 2 || got[1].Name != "paris" || !got[1].Paused {
+			t.Errorf("compute configs = %+v, want also the new one", got)
+		}
+
+		time.Sleep(time.Minute)
+		delete(p.clone().Krystal, "paris")
+		delete(p.config.Pool.Compute, "paris")
+		p.before = func() error { p.stop(); return nil }
+		p.reload()
+		p.end()
+		check("onejob stopped meanwhile", status.Reload{LastSuccessAt: applied})
 	})
 }

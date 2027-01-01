@@ -117,6 +117,8 @@ func (d *Driver) prepare(ctx context.Context) (prepared, error) {
 	d.prepared = p
 	if p.err != nil && ctx.Err() != nil {
 		d.prepared = prepared{} // The failure says nothing about the groups.
+	} else {
+		d.noteGroups(p.err)
 	}
 	return p, p.err
 }

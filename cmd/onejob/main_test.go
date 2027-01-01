@@ -8,8 +8,11 @@ import (
 	"crypto/rand"
 	"crypto/rsa"
 	"crypto/x509"
+	"encoding/json"
 	"encoding/pem"
+	"errors"
 	"io"
+	"io/fs"
 	"maps"
 	"net/http"
 	"net/http/httptest"
@@ -25,14 +28,31 @@ import (
 	"time"
 
 	gossh "golang.org/x/crypto/ssh"
+
+	"github.com/jimeh/onejob/internal/status"
 )
 
+// childVariable says how a child process behaves.
 const childVariable = "ONEJOB_TEST_CHILD"
+
+const (
+	asUsual = "as usual"
+	// holdsAtEnd is a child that logs holdsText once its command has ended, and only exits
+	// after its stdin was closed.
+	holdsAtEnd = "holds at the end"
+	holdsText  = "the command has ended"
+)
 
 // TestMain makes the test binary behave like onejob in a child process.
 func TestMain(m *testing.M) {
-	if os.Getenv(childVariable) != "" {
+	switch os.Getenv(childVariable) {
+	case asUsual:
 		main()
+	case holdsAtEnd:
+		code := execute(os.Args[1:], os.Stdout, os.Stderr)
+		_, _ = io.WriteString(os.Stderr, holdsText+"\n")
+		_, _ = io.Copy(io.Discard, os.Stdin)
+		os.Exit(code)
 	}
 	os.Exit(m.Run())
 }
@@ -72,7 +92,28 @@ func example(t *testing.T, name string) string {
 			t.Fatal(err)
 		}
 	}
-	return filepath.Join(dir, name)
+	path := filepath.Join(dir, name)
+	t.Cleanup(func() { wantNoSocket(t, path) })
+	return path
+}
+
+func socketDirectory(t *testing.T, config string) string {
+	t.Helper()
+	socket, err := status.SocketPath(config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return filepath.Dir(socket)
+}
+
+// wantNoSocket checks that nothing is left in /tmp, and removes it otherwise.
+func wantNoSocket(t *testing.T, config string) {
+	t.Helper()
+	dir := socketDirectory(t, config)
+	if _, err := os.Lstat(dir); !errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("%s is left, or the error %v", dir, err)
+		_ = os.RemoveAll(dir)
+	}
 }
 
 func TestUsage(t *testing.T) {
@@ -98,6 +139,13 @@ func TestUsage(t *testing.T) {
 		"check --config /nowhere/a.yaml":    {exitFailed, "onejob: /nowhere/a.yaml: the file does not exist"},
 		"run --config /nowhere/a.yaml":      {exitFailed, "onejob: /nowhere/a.yaml: the file does not exist"},
 		"run --config=/nowhere/onejob.toml": {exitFailed, "onejob: /nowhere/onejob.toml: the file does not exist"},
+		"status":                            {exitUsage, "--config is missing"},
+		"status --json":                     {exitUsage, "--config is missing"},
+		"status --config a.yaml b":          {exitUsage, `unexpected argument "b"`},
+		"check --config a.yaml --json":      {exitUsage, "json"},
+		"status --config /nowhere/a.yaml": {
+			exitFailed, "onejob: " + status.ErrNotRunning.Error() + "\nonejob: /nowhere/a.yaml: the file does not exist\n",
+		},
 	} {
 		t.Run(args, func(t *testing.T) {
 			var stdout, stderr bytes.Buffer
@@ -230,11 +278,17 @@ func newProxy(t *testing.T, held bool) *proxy {
 type child struct {
 	t      *testing.T
 	cmd    *exec.Cmd
+	stdin  io.Closer
 	stderr *os.File
 	log    *bufio.Reader
 }
 
 func startChild(t *testing.T, p *proxy, args ...string) *child {
+	t.Helper()
+	return startChildThat(t, asUsual, p, args...)
+}
+
+func startChildThat(t *testing.T, behaves string, p *proxy, args ...string) *child {
 	t.Helper()
 	stderr, end, err := os.Pipe()
 	if err != nil {
@@ -242,8 +296,12 @@ func startChild(t *testing.T, p *proxy, args ...string) *child {
 	}
 	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
 	cmd := exec.CommandContext(ctx, os.Args[0], args...)
-	cmd.Env = []string{childVariable + "=1", "HTTPS_PROXY=" + p.URL} // The child must reach nothing else.
+	cmd.Env = []string{childVariable + "=" + behaves, "HTTPS_PROXY=" + p.URL} // The child must reach nothing else.
 	cmd.Stderr = end
+	stdin, err := cmd.StdinPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
 	if err := cmd.Start(); err != nil {
 		t.Fatal(err)
 	}
@@ -255,7 +313,7 @@ func startChild(t *testing.T, p *proxy, args ...string) *child {
 	if err := end.Close(); err != nil {
 		t.Fatal(err)
 	}
-	return &child{t, cmd, stderr, bufio.NewReader(stderr)}
+	return &child{t, cmd, stdin, stderr, bufio.NewReader(stderr)}
 }
 
 // waitFor reads the log up to a line that has one of the texts, and returns that text.
@@ -343,6 +401,18 @@ func TestSignals(t *testing.T) {
 		c.wantExit(exitOK)
 	})
 
+	// A signal that comes so late must not change the exit status.
+	t.Run("after the command has ended", func(t *testing.T) {
+		t.Parallel()
+		c := startChildThat(t, holdsAtEnd, newProxy(t, false), "run", "--config", example(t, "onejob.yaml"))
+		c.waitFor("onejob has started")
+		c.signal(syscall.SIGTERM)
+		c.waitFor(holdsText)
+		c.signal(syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP)
+		_ = c.stdin.Close() // It fails if the child is gone, and then the exit status is wrong too.
+		c.wantExit(exitOK)
+	})
+
 	t.Run("nobody reads the log", func(t *testing.T) {
 		t.Parallel()
 		c := startChild(t, newProxy(t, false), "run", "--config", example(t, "onejob.yaml"))
@@ -353,6 +423,80 @@ func TestSignals(t *testing.T) {
 		c.signal(syscall.SIGTERM) // It logs that it is stopping.
 		c.wantExit(exitOK)
 	})
+}
+
+// ask runs the status command in this process.
+func ask(config string, more ...string) (code int, stdout, stderr string) {
+	var out, err bytes.Buffer
+	code = execute(append([]string{"status", "--config", config}, more...), &out, &err)
+	return code, out.String(), err.String()
+}
+
+func wantStatus(t *testing.T, config, when, want string) {
+	t.Helper()
+	if code, stdout, stderr := ask(config); code != exitOK || !strings.HasPrefix(stdout, want) || stderr != "" {
+		t.Errorf("%s: exit code %d, stdout = %q, stderr = %q, want %q", when, code, stdout, stderr, want)
+	}
+}
+
+func wantNotRunning(t *testing.T, config, when string) {
+	t.Helper()
+	want := "onejob: " + status.ErrNotRunning.Error() + "\n"
+	for _, flags := range [][]string{nil, {"--json"}} {
+		if code, stdout, stderr := ask(config, flags...); code != exitFailed || stdout != "" || stderr != want {
+			t.Errorf("%s: exit code %d, stdout = %q, stderr = %q, want %q", when, code, stdout, stderr, want)
+		}
+	}
+}
+
+func TestStatus(t *testing.T) {
+	path, other := example(t, "onejob.yaml"), example(t, "onejob.toml")
+	wantNotRunning(t, path, "before the start")
+	p := newProxy(t, true)
+	c := startChild(t, p, "run", "--config", path)
+	c.waitFor("onejob has started")
+	wantStatus(t, path, "right after the start", "onejob is running since ")
+	wantNotRunning(t, other, "the other config")
+
+	code, stdout, stderr := ask(path, "--json")
+	var s status.Status
+	if err := json.Unmarshal([]byte(stdout), &s); err != nil || code != exitOK || stderr != "" ||
+		s.Format != status.Format || len(s.Compute) == 0 || s.Compute[0].Name != "london" {
+		t.Errorf("exit code %d, error = %v, stdout = %s, stderr = %q", code, err, stdout, stderr)
+	}
+
+	// Another installation does not get in the way.
+	second := startChild(t, newProxy(t, false), "run", "--config", other)
+	second.waitFor("onejob has started")
+	wantStatus(t, other, "the other config", "onejob is running since ")
+	second.signal(syscall.SIGTERM)
+	second.wantExit(exitOK)
+	wantNotRunning(t, other, "after the other one has ended")
+
+	// This is when it is needed most.
+	if err := os.WriteFile(path, []byte("canary"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	c.signal(syscall.SIGHUP)
+	c.waitFor("the new config is not used")
+	time.Sleep(time.Second) // The daemon gives the same answer for that long, and it is another process.
+	if code, stdout, _ := ask(path); code != exitOK || !strings.Contains(stdout, ", config refused ") ||
+		strings.Contains(stdout, "canary") {
+		t.Errorf("with a config that is not valid: exit code %d, stdout = %q", code, stdout)
+	}
+	if err := os.Chmod(path, 0); err != nil {
+		t.Fatal(err)
+	}
+	wantStatus(t, path, "with a config that cannot be read", "onejob is running since ")
+
+	<-p.reached
+	c.signal(syscall.SIGTERM)
+	c.waitFor("stopping")
+	time.Sleep(time.Second) // See above.
+	wantStatus(t, path, "while a call is in progress", "onejob is stopping since ")
+	close(p.release)
+	c.wantExit(exitOK)
+	wantNotRunning(t, path, "after the end")
 }
 
 func TestSecondProcess(t *testing.T) {
@@ -370,12 +514,18 @@ func TestSecondProcess(t *testing.T) {
 	if code := execute([]string{"check", "--config", path}, io.Discard, io.Discard); code != exitOK {
 		t.Errorf("exit code %d of check meanwhile, want 0", code)
 	}
+	wantStatus(t, path, "after the second one", "onejob is running since ")
 
 	// The lock is free after every kind of end.
 	first.signal(syscall.SIGKILL)
 	_ = first.cmd.Wait()
+	if _, err := os.Lstat(socketDirectory(t, path)); err != nil {
+		t.Errorf("error = %v, want what the killed process has left", err)
+	}
+	wantNotRunning(t, path, "after the first one was killed")
 	third := startChild(t, newProxy(t, false), "run", "--config", path)
 	third.waitFor("onejob has started")
+	wantStatus(t, path, "with the third one", "onejob is running since ")
 	third.signal(syscall.SIGTERM)
 	third.wantExit(exitOK)
 }

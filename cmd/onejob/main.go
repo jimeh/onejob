@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net"
 	"os"
 	"os/signal"
 	"strings"
@@ -15,6 +16,7 @@ import (
 
 	"github.com/jimeh/onejob/internal/config"
 	"github.com/jimeh/onejob/internal/daemon"
+	"github.com/jimeh/onejob/internal/status"
 )
 
 const usage = `onejob runs each CI job on a fresh virtual machine.
@@ -24,6 +26,8 @@ Usage:
   onejob run --config FILE    Run the daemon until it gets SIGINT or SIGTERM.
                               SIGHUP makes it read the config again.
   onejob check --config FILE  Check the config file without any request.
+  onejob status --config FILE [--json]
+                              Show what the daemon does that runs with FILE.
   onejob version              Show the version.
   onejob help                 Show this help.
 
@@ -66,6 +70,9 @@ func parseArgs(args []string) (command, string, error) {
 	if len(args) == 0 {
 		return nil, "", errors.New("the command is missing")
 	}
+	flags := flag.NewFlagSet("onejob", flag.ContinueOnError)
+	flags.SetOutput(io.Discard)
+	path := flags.String("config", "", "")
 	var c command
 	switch args[0] {
 	case "help", "-h", "-help", "--help":
@@ -79,13 +86,13 @@ func parseArgs(args []string) (command, string, error) {
 		c = run
 	case "check":
 		c = check
+	case "status":
+		asJSON := flags.Bool("json", false, "")
+		c = func(path string, stdout, _ io.Writer) error { return showStatus(path, *asJSON, stdout) }
 	default:
 		return nil, "", fmt.Errorf("unknown command %q", args[0])
 	}
 
-	flags := flag.NewFlagSet("onejob", flag.ContinueOnError)
-	flags.SetOutput(io.Discard)
-	path := flags.String("config", "", "")
 	if err := flags.Parse(args[1:]); err != nil {
 		return nil, "", err
 	}
@@ -121,9 +128,9 @@ func run(path string, _, stderr io.Writer) error {
 	// can have changed after it was read.
 	reload := make(chan os.Signal, 1)
 	signal.Notify(reload, syscall.SIGHUP)
-	// Further signals have no effect, for the same reason.
-	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
-	defer stop()
+	// Further signals have no effect, for the same reason. The handler stays until the
+	// process ends, because without it a late signal would change the exit status.
+	ctx, _ := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 
 	log := slog.New(slog.NewTextHandler(stderr, nil))
 	cfg, warnings, err := config.Load(path)
@@ -136,6 +143,14 @@ func run(path string, _, stderr io.Writer) error {
 	d, err := daemon.New(cfg, log)
 	if err != nil {
 		return err
+	}
+	d.Version = version()
+	d.Listen = func() (net.Listener, error) {
+		socket, err := status.SocketPath(path)
+		if err != nil {
+			return nil, err
+		}
+		return status.Listen(socket)
 	}
 	return d.Run(ctx, reload, func() (config.Config, []string, error) { return config.Load(path) })
 }

@@ -91,6 +91,14 @@ type Provider interface {
 	Start(ctx context.Context, m Machine, queue string, r jobs.Runner) error
 }
 
+// Reporter is a Provider that knows problems that do not show in the results of its
+// calls, such as a wrong setting. It is optional, and only for people.
+type Reporter interface {
+	// Problems returns at once and sends no request. Its texts must not contain credentials
+	// or text from a machine.
+	Problems() []string
+}
+
 // CreateRequest describes a machine to create.
 type CreateRequest struct {
 	// Name is unique within the onejob installation. See NewName for its format.

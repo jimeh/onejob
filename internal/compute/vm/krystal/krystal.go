@@ -81,6 +81,12 @@ type Driver struct {
 	// prepared is the result of the last attempt of this driver. It is guarded by
 	// preparing.
 	prepared prepared
+	// These are for Problems, and mu guards them. groups is why the groups are not ready,
+	// or nil. checks are those of Prepare, for what they found. strangers are the names of
+	// machines of another installation in the last list.
+	groups    error
+	checks    []*check
+	strangers []string
 	// memory is shared with the driver that this one succeeds, see Succeed.
 	*memory
 }

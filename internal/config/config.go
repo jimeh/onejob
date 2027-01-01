@@ -29,6 +29,8 @@ type Config struct {
 	// GitHub has the settings of the jobs providers for GitHub, by name.
 	GitHub map[string]github.Config
 	Pool   pool.Config
+	// HealthAddress is where the health check is answered. It is not valid if it is off.
+	HealthAddress netip.AddrPort
 }
 
 // Load reads a config file. The warnings are about the modes of files, and also
@@ -66,6 +68,7 @@ func read(path string, tree any) (Config, *reader) {
 	r.visit("", tree, func(root table) {
 		root.table("ssh", required, cfg.readSSH)
 		root.table("pool", optional, cfg.readPool)
+		root.table("health", optional, cfg.readHealth)
 		root.entries("compute", required, cfg.readCompute)
 		root.entries("jobs", required, cfg.readJobs)
 		if t, ok := root.values["compute"].(map[string]any); ok && len(t) == 0 {
@@ -100,6 +103,20 @@ func (cfg *Config) readPool(t table) {
 	cfg.Pool.ReadyTimeout = t.duration("ready_timeout")
 	cfg.Pool.MaxIdle = t.duration("max_idle")
 	cfg.Pool.MaxLifetime = t.duration("max_lifetime")
+}
+
+func (cfg *Config) readHealth(t table) {
+	text := t.text("address", required)
+	if text == "" {
+		return // That is a problem already.
+	}
+	address, err := netip.ParseAddrPort(text)
+	if err != nil || address.Port() == 0 {
+		t.fail(t.at("address"), "must be an IP address with a port, such as 127.0.0.1:9180 or [::1]:9180")
+		return
+	}
+	// An IPv4 address that is written as IPv6 is the same one.
+	cfg.HealthAddress = netip.AddrPortFrom(address.Addr().Unmap(), address.Port())
 }
 
 func (cfg *Config) readCompute(name string, t table) {

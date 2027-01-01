@@ -55,9 +55,14 @@ type machine struct {
 	// since is when Create ended. It is zero if this process did not create the
 	// machine.
 	since time.Time
+	// began is when Create was called. It is zero if this process did not create the
+	// machine.
+	began time.Time
 
 	// queue is the queue of a machine that is starting or assigned.
 	queue string
+	// claimed is set if only the machine says so, where a job can have forged it.
+	claimed bool
 	// doubtful is set while it is not known whether the runner can still take a
 	// job, because Start or RemoveRunner failed, or because an earlier process
 	// started the runner.
@@ -80,7 +85,22 @@ type machine struct {
 	busy bool
 	// retryAt is when the next call may start after one that did not succeed.
 	retryAt time.Time
+	// failure is why the last call for the machine failed, and failingSince is since when
+	// its calls fail in a row. Both are empty if the last one succeeded. An error of Check
+	// can have output of the machine, so only the log has that.
+	failure      string
+	failingSince time.Time
 }
+
+// noteFailure notes that a call for the machine failed.
+func (m *machine) noteFailure(text string) {
+	m.failure = text
+	if m.failingSince.IsZero() {
+		m.failingSince = time.Now()
+	}
+}
+
+func (m *machine) noteSuccess() { m.failure, m.failingSince = "", time.Time{} }
 
 // due reports whether a call for the machine may start.
 func (m *machine) due(now time.Time) bool {
@@ -104,6 +124,7 @@ func (m *machine) discard(reason string) {
 	m.log.Info("deleting machine", "phase", m.phase, "queue", m.queue, "reason", reason)
 	m.phase = deleting
 	m.retryAt = time.Time{}
+	m.noteSuccess()
 }
 
 // newMachine adds a machine. The runner set is nil if it is not known.
@@ -162,6 +183,11 @@ func (p *Pool) count(match filter, phases ...phase) int {
 // without those that are being deleted.
 func (p *Pool) taken(match filter) int {
 	return p.count(match, starting, assigned, unknown)
+}
+
+// coming returns how many machines of a runner set can still be given to a job.
+func (p *Pool) coming(s *set, now time.Time) int {
+	return p.count(p.reliable(s, now), idle, booting, creating, lost)
 }
 
 // unused returns the machines that wait for a queue, in the order in which they

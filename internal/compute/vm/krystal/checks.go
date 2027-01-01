@@ -34,6 +34,14 @@ func (e *settingError) Error() string {
 	return fmt.Sprintf("krystal: %s, check %s = %q", e.problem, e.setting, e.value)
 }
 
+// variantsError is a settingError that is only about some variants.
+type variantsError struct {
+	*settingError
+	variants []string
+}
+
+func (e *variantsError) Unwrap() error { return e.settingError }
+
 // check is something that Prepare does until the outcome is certain.
 type check struct {
 	run func(context.Context) []error
@@ -42,6 +50,11 @@ type check struct {
 	// driver cannot work without the scope.
 	optional string
 	warning  string // the last one that was logged
+	// groups is set for the check of the groups. Every attempt to prepare them says what is
+	// wrong, so the check has no findings of its own.
+	groups bool
+	// findings are those of the last run. The lock of the driver guards them.
+	findings []finding
 }
 
 // Prepare makes the groups of the driver and checks the settings, so that the log shows
@@ -50,7 +63,7 @@ type check struct {
 // the groups too.
 func (d *Driver) Prepare(ctx context.Context) {
 	checks := []*check{
-		{run: single(d.reportGroups)},
+		{run: single(d.reportGroups), groups: true},
 		{run: single(d.checkDataCenter)},
 		{run: single(d.checkNetwork)},
 	}
@@ -63,6 +76,10 @@ func (d *Driver) Prepare(ctx context.Context) {
 			&check{run: d.checkDiskTemplates, optional: "variants.NAME.disk_template"})
 	}
 
+	d.mu.Lock()
+	d.checks = checks
+	d.mu.Unlock()
+
 	logged := make(map[string]bool)
 	for delay := firstCheckDelay; ; delay = min(2*delay, maxCheckDelay) {
 		var again []*check
@@ -70,14 +87,20 @@ func (d *Driver) Prepare(ctx context.Context) {
 			limited, cancel := context.WithTimeout(ctx, checkTimeout)
 			errs := c.run(limited)
 			cancel()
+			var findings []finding
 			for _, err := range errs {
 				if ctx.Err() != nil || d.superseded() != nil {
 					return
 				}
-				if !d.report(c, err, logged) {
+				found, certain := d.report(c, err, logged)
+				if !certain {
 					again = append(again, c)
 				}
+				if found != nil && !c.groups {
+					findings = append(findings, *found)
+				}
 			}
+			d.noteFindings(c, findings)
 		}
 		checks = again
 		if len(checks) == 0 || wait(ctx, delay) != nil {
@@ -95,41 +118,52 @@ func single(run func(context.Context) error) func(context.Context) []error {
 	}
 }
 
-// report logs why a check failed. It returns false if another attempt can have another
-// outcome. Each error is only logged once for all checks.
-func (d *Driver) report(c *check, err error, logged map[string]bool) bool {
+// explain returns an error that names the setting, if that is certainly wrong.
+func (d *Driver) explain(err error) error {
 	if isAnswer(err, http.StatusNotFound, "organization_not_found") {
-		err = &settingError{"organization", d.cfg.Organization, "there is no organization with this ID"}
+		return &settingError{"organization", d.cfg.Organization, "there is no organization with this ID"}
 	}
+	return err
+}
+
+// report logs why a check failed, and returns what it found unless that is no problem.
+// The outcome is not certain if another attempt can have another one. Each error is only
+// logged once for all checks.
+func (d *Driver) report(c *check, err error, logged map[string]bool) (found *finding, certain bool) {
+	err = d.explain(err)
+	cause := causeOf(err)
 	once := func(text string, args ...any) {
-		// The same refusal can be about several operations, such as with a wrong token.
-		key := err.Error()
-		if answer, ok := errors.AsType[*apiError](err); ok {
-			key = answer.Error()
-		}
-		if !logged[key] {
+		if !logged[cause] {
 			d.cfg.Logger.Error(text, args...)
 		}
-		logged[key] = true
+		logged[cause] = true
 	}
 	wrong, isWrong := errors.AsType[*settingError](err)
 	switch {
 	case isWrong:
 		once("a setting is wrong, and no machine can be created with it",
 			"setting", wrong.setting, "value", wrong.value, "problem", wrong.problem)
+		found = &finding{cause: cause, text: err.Error(), at: time.Now()}
+		if e, ok := errors.AsType[*variantsError](err); ok {
+			found.variants = e.variants
+		}
 	case !isPermanent(err):
 		if text := err.Error(); text != c.warning {
 			c.warning = text
 			d.cfg.Logger.Warn("cannot check the settings yet, and will try again", "error", err)
 		}
-		return false
+		// One for all checks is enough, because most fail together.
+		return &finding{
+			cause: "not certain", text: "cannot check all settings yet, and will try again: " + err.Error(),
+		}, false
 	case c.optional != "" && isMissingScope(err):
 		d.cfg.Logger.Info("a setting is not checked, because the token lacks a scope that only the check needs",
 			"setting", c.optional, "error", err)
 	default:
 		once("Krystal refused a request", "error", err)
+		found = &finding{cause: cause, text: "Krystal refused a request: " + err.Error(), at: time.Now()}
 	}
-	return true
+	return found, true
 }
 
 // isPermanent reports whether the same request would certainly fail again. An answer
@@ -151,7 +185,9 @@ func (d *Driver) reportGroups(ctx context.Context) error {
 	case err != nil:
 		return err
 	case p.changed:
-		return errors.New("krystal: a change of the security group had no effect")
+		err := errors.New("krystal: a change of the security group had no effect")
+		d.noteGroups(err)
+		return err
 	case d.cfg.Group == "":
 		d.cfg.Logger.Info("the virtual machine group and the security group are ready",
 			"name", d.groupName(), "virtual_machine_group", p.group)
@@ -232,17 +268,19 @@ func (d *Driver) checkDiskTemplates(ctx context.Context) []error {
 // not found.
 func (d *Driver) missing(found []permalink, setting string, of func(Variant) string) []error {
 	settings := make(map[string][]string) // by the permalink that they have
+	variants := make(map[string][]string) // in the same way
 	for _, name := range slices.Sorted(maps.Keys(d.cfg.Variants)) {
 		if value := of(d.cfg.Variants[name]); !slices.Contains(found, permalink{value}) {
 			settings[value] = append(settings[value], "variants."+name+"."+setting)
+			variants[value] = append(variants[value], name)
 		}
 	}
 	var errs []error
 	for _, value := range slices.Sorted(maps.Keys(settings)) {
-		errs = append(errs, &settingError{
+		errs = append(errs, &variantsError{&settingError{
 			strings.Join(settings[value], ", "), value,
 			"there is no " + strings.ReplaceAll(setting, "_", " ") + " with this permalink",
-		})
+		}, variants[value]})
 	}
 	return errs
 }

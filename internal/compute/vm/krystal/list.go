@@ -48,6 +48,7 @@ func (d *Driver) List(ctx context.Context) ([]vm.Machine, error) {
 	maps.Copy(machines, trashed)
 	// Every machine in the result was recognized since the beginning.
 	d.forget(began)
+	d.noteStrangers(strangers)
 	return slices.Collect(maps.Values(machines)), nil
 }
 

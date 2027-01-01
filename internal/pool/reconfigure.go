@@ -78,6 +78,9 @@ func (p *Pool) apply(cfg Config, services []*service, sets []*set) {
 	known := map[*service]*service{} // what the pool has or gets, by what read returned
 	for i, n := range services {
 		n.since = now
+		if n.needed() {
+			n.neededSince = now
+		}
 		if s := p.service(n.tag); s != nil {
 			p.updateService(s, n)
 			services[i] = s
@@ -90,7 +93,7 @@ func (p *Pool) apply(cfg Config, services []*service, sets []*set) {
 		}
 		services = append(services, s)
 		if !s.removed {
-			s.removed, s.used, s.since = true, false, now
+			s.removed, s.used, s.since, s.neededSince = true, false, now, time.Time{}
 			s.drained = s.drained && p.count(at(s)) == 0
 			if s.drained {
 				continue // The log said that it can be removed.
@@ -145,14 +148,17 @@ func (p *Pool) updateService(s, n *service) {
 		for _, set := range p.sets {
 			for _, t := range set.targets {
 				if t.service == s {
-					t.failedAt, t.failures, t.restUntil = time.Time{}, 0, time.Time{}
+					t.failedAt, t.failures, t.failure, t.restUntil = time.Time{}, 0, "", time.Time{}
 					set.failedAt = time.Time{}
 				}
 			}
 		}
 	}
-	if s.used && !s.paused() || n.used && !n.paused() || s.removed {
+	if s.needed() || n.needed() || s.removed {
 		s.since, s.drained = n.since, false
+	}
+	if !s.needed() || !n.needed() {
+		s.neededSince = n.neededSince
 	}
 	s.provider, s.max, s.createTimeout = n.provider, n.max, n.createTimeout
 	s.used, s.removed = n.used, false

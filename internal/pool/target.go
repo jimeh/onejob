@@ -18,11 +18,17 @@ func (p *Pool) recent(failedAt, now time.Time) bool {
 // one. The time doubles with each failure in a row. A machine that probably fails
 // counts as one to come, so a target that never works would otherwise keep jobs
 // from getting the next free place on one that works, again and again.
-func (p *Pool) avoided(t *target, now time.Time) bool {
-	return t.failures > 0 && now.Sub(t.failedAt) < p.cfg.ReadyTimeout<<min(t.failures-1, maxDoublings)
+func (p *Pool) avoided(t *target, now time.Time) bool { return now.Before(p.avoidedUntil(t)) }
+
+// avoidedUntil returns until when a target is avoided, or the zero Time if it never was.
+func (p *Pool) avoidedUntil(t *target) time.Time {
+	if t.failures == 0 {
+		return time.Time{}
+	}
+	return t.failedAt.Add(p.cfg.ReadyTimeout << min(t.failures-1, maxDoublings))
 }
 
-// fail records that a machine of a target did not work. Failures while the target
+// fail records that a machine of a target did not work, and why. Failures while the target
 // is avoided, such as those of machines that were created together, count as one.
 //
 // The attempt used up the turn of the queues that wait, unless there is a good
@@ -30,14 +36,14 @@ func (p *Pool) avoided(t *target, now time.Time) bool {
 // place in the line, and all others could never use the place that they share.
 //
 // A target that the set does not have anymore says nothing about those that it has.
-func (p *Pool) fail(s *set, t *target, now time.Time) {
+func (p *Pool) fail(s *set, t *target, now time.Time, why string) {
 	if !slices.Contains(s.targets, t) {
 		return
 	}
 	if !p.avoided(t, now) {
 		t.failures++
 	}
-	t.failedAt = now
+	t.failedAt, t.failure = now, why
 	s.failedAt = now
 	if good, _, _ := p.usable(s, now); len(good) > 0 {
 		return
@@ -59,9 +65,22 @@ func (p *Pool) down(s *service, now time.Time) bool {
 // unseen reports whether a runner set may have machines that no List has shown yet. A
 // service that cannot be listed only counts if the set has a maximum and still uses it.
 // Otherwise one that is gone for good would stop the set forever.
-func (s *set) unseen() bool {
-	return s.unanswered() || s.max > 0 &&
-		slices.ContainsFunc(s.services, func(service *service) bool { return !service.listed })
+func (s *set) unseen() bool { return len(s.unseenServices()) > 0 }
+
+// unseenServices returns the services that unseen is about.
+func (s *set) unseenServices() []*service {
+	var unseen []*service
+	for _, service := range s.services {
+		if !service.answered() || s.max > 0 && !service.listed {
+			unseen = append(unseen, service)
+		}
+	}
+	for _, service := range s.former {
+		if !service.answered() && !slices.Contains(unseen, service) {
+			unseen = append(unseen, service)
+		}
+	}
+	return unseen
 }
 
 // unanswered reports whether the first List of a service that may have machines of the
@@ -125,11 +144,25 @@ func (p *Pool) usable(s *set, now time.Time) (good, old, recent []*target) {
 // resting keeps a creation or a build that always fails from being repeated at
 // once. A machine that cannot be deleted for long does not hold up a job. Neither does
 // one that another provider created, because what has changed may be the fix.
-func (p *Pool) resting(t *target, now time.Time) bool {
-	return now.Before(t.restUntil) || slices.ContainsFunc(p.machines, func(m *machine) bool {
-		return m.target == t && m.failed && m.phase == deleting && m.creator == t.service.provider &&
-			now.Sub(m.since) < p.cfg.ReadyTimeout
-	})
+func (p *Pool) resting(t *target, now time.Time) bool { return now.Before(p.restsUntil(t)) }
+
+// restsUntil returns until when a target rests, unless its failed machine is deleted
+// earlier.
+func (p *Pool) restsUntil(t *target) time.Time {
+	until := t.restUntil
+	for _, m := range p.machines {
+		if m.target == t && m.failed && m.phase == deleting && m.creator == t.service.provider {
+			until = latest(until, m.since.Add(p.cfg.ReadyTimeout))
+		}
+	}
+	return until
+}
+
+func latest(a, b time.Time) time.Time {
+	if b.After(a) {
+		return b
+	}
+	return a
 }
 
 // succeeded forgets that the target of a machine failed, once a runner started on

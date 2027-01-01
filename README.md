@@ -21,6 +21,7 @@ machine for each CI job, and deletes it when the job is done.
 ```sh
 onejob check --config onejob.yaml  # Check the config, without any request.
 onejob run --config onejob.yaml    # Run the daemon.
+onejob status --config onejob.yaml # Show what the daemon does, and why jobs wait.
 onejob version                     # Show the version.
 ```
 

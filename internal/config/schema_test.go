@@ -154,7 +154,7 @@ func schemaConfigs(t *testing.T, dir string) map[string]any {
 	}
 	configs := map[string]any{}
 	for name, content := range map[string]string{
-		"example": string(example),
+		"example": string(example) + "health:\n  address: 127.0.0.1:9180\n",
 		"organization": replace(t, string(example),
 			"repositories: [octo/alpha, octo/beta] => organization: octo\n      runner_group: builders"),
 		"discover": inline,
@@ -222,7 +222,7 @@ var unknowable = regexp.MustCompile(`: the file does not exist;|: the compute co
 func TestSchemaAgrees(t *testing.T) {
 	probes := []any{
 		nil, true, false, 1.5, -1, 0, 1, math.MaxUint16, math.MaxUint16 + 1, math.MaxInt32, math.MaxInt32 + 1, math.MaxInt64,
-		"", "text", "two\nlines", "0s", "10", "10m", "1h1.5m.5s", "+1.µs2μs3ns4us5ms", "-1m", "203.0.113.10/32",
+		"", "text", "two\nlines", "127.0.0.1:9180", "[::1]:080", "127.0.0.1:0", ":9180", "localhost:9180", "0s", "10", "10m", "1h1.5m.5s", "+1.µs2μs3ns4us5ms", "-1m", "203.0.113.10/32",
 		[]any{},
 		map[string]any{},
 		map[string]any{"unknown": 1},

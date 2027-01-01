@@ -89,6 +89,8 @@ func (p *Provider) find(queue string) *scope {
 // serve decides which scopes are served with the current settings. Those use the current
 // App, and the others keep the one that they had. It needs the lock.
 func (p *Provider) serve() {
+	before := len(p.serving)
+	p.serving = nil
 	for _, s := range p.scopes {
 		switch {
 		case s.id != 0:
@@ -103,6 +105,12 @@ func (p *Provider) serve() {
 			s.app = p.app
 			s.queues = nil // Their clients have the old one.
 		}
+		if s.served {
+			p.serving = append(p.serving, s)
+		}
+	}
+	if before == 0 {
+		p.expectAnswer()
 	}
 }
 
@@ -191,10 +199,8 @@ func (p *Provider) queueOfRunner(id jobs.Queue) (*queue, error) {
 // the lock.
 func (p *Provider) served() map[string]string {
 	served := map[string]string{}
-	for _, s := range p.scopes {
-		if s.served {
-			served[s.name] = s.fullName
-		}
+	for _, s := range p.serving {
+		served[s.name] = s.fullName
 	}
 	return served
 }
@@ -204,10 +210,7 @@ func (p *Provider) servedQueues() map[jobs.Queue]*queue {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	queues := map[jobs.Queue]*queue{}
-	for _, s := range p.scopes {
-		if !s.served {
-			continue
-		}
+	for _, s := range p.serving {
 		for set := range p.images {
 			q, err := p.queue(s, set)
 			if err != nil {
@@ -267,6 +270,7 @@ func (d *discovery) run(ctx context.Context, update func()) {
 		delay := d.current.interval
 		if err != nil {
 			delay = failures.next(err)
+			d.noteListFailure(ctx, err)
 			d.log.Warn("cannot get the repositories from GitHub", "error", err, "delay", delay)
 		} else {
 			failures = 0
@@ -316,6 +320,7 @@ func (d *discovery) apply(ctx context.Context, l listing) bool {
 	}
 	d.serve()
 	d.loaded = true
+	d.listFailing, d.listFailure = time.Time{}, ""
 	after := d.served()
 	d.mu.Unlock()
 	d.report(l, before, after)
