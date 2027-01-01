@@ -82,6 +82,9 @@ try_program() {
   output=$(bin/onejob version)
   echo "$output"
   [[ $output == "onejob ${tag:+$tag }"* ]] || fail "That is not the version $tag."
+  # The last word is the version of Go, whose license is always one of them.
+  grep -qx "Go ${output##* }" THIRD_PARTY_LICENSES.txt ||
+    fail "THIRD_PARTY_LICENSES.txt is not for this program."
   # The examples must fit the program. They need keys, which can be any.
   cd docs/examples
   ssh-keygen -q -t ed25519 -N '' -f ssh_key

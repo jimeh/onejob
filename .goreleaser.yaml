@@ -2,6 +2,11 @@ version: 2
 
 project_name: onejob
 
+# Not in dist/, which has to be empty until the build.
+before:
+  hooks:
+    - go run ./scripts/licenses
+
 builds:
   - main: ./cmd/onejob
     # In a folder, as "mise run build" makes it, so that the commands in
@@ -17,12 +22,27 @@ builds:
 
 archives:
   - wrap_in_directory: true
-    # The settings can change, so these must be those of the version.
+    # Otherwise the archives would have the time of the checkout and the user that
+    # built them, and each build would make other ones.
+    builds_info: &info
+      owner: root
+      group: root
+      mtime: "{{ .CommitDate }}"
+      mode: 0755
     files:
-      - LICENSE
-      - README.md
-      - docs/examples/*
-      - docs/onejob.schema.json
+      - src: LICENSE
+        info: &file
+          <<: *info
+          mode: 0644
+      - src: THIRD_PARTY_LICENSES.txt
+        info: *file
+      - src: README.md
+        info: *file
+      # The settings can change, so these must be those of the version.
+      - src: docs/examples/*
+        info: *file
+      - src: docs/onejob.schema.json
+        info: *file
 
 checksum:
   name_template: checksums.txt

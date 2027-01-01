@@ -69,4 +69,5 @@ skipped, except in CI.
 
 ## License
 
-[MIT](LICENSE)
+[MIT](LICENSE). The archives of a release also have the licenses of the software
+that is compiled into the program, in `THIRD_PARTY_LICENSES.txt`.
