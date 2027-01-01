@@ -40,10 +40,18 @@ func (p *Pool) step(ctx context.Context, now time.Time) {
 	}
 }
 
-// expire gives up machines that are stopped or too old.
+// configChanged is why an outdated machine is deleted.
+const configChanged = "the config has changed"
+
+// expire gives up machines that are stopped or too old, and unused ones that are
+// outdated.
 func (p *Pool) expire(now time.Time) {
 	for _, m := range p.machines {
 		if m.busy || m.phase == lost || m.phase == deleting {
+			continue
+		}
+		if m.outdated() && (m.phase == booting || m.phase == idle) {
+			m.discard(configChanged)
 			continue
 		}
 		if reason := p.unusable(m, now); reason != "" {
@@ -88,14 +96,14 @@ func (p *Pool) unusable(m *machine, now time.Time) string {
 func (p *Pool) track(q *queue, now time.Time) {
 	covered := p.covered(q.set, q.name)
 
-	if q.demand <= covered {
+	if q.jobs() <= covered {
 		q.place = 0
 	} else if q.place == 0 {
 		p.places++
 		q.place = p.places
 	}
 
-	if q.demand >= covered {
+	if q.jobs() >= covered {
 		q.surplusSince = time.Time{}
 	} else if q.surplusSince.IsZero() {
 		q.surplusSince = now
@@ -126,7 +134,7 @@ func (p *Pool) track(q *queue, now time.Time) {
 func (p *Pool) retire(ctx context.Context, now time.Time) {
 	for _, m := range p.machines {
 		// Without a runner set there is nobody to ask, so the machine is left alone
-		// until it stops.
+		// until it stops or the set comes back.
 		if m.phase != assigned || m.set == nil || !m.due(now) {
 			continue
 		}
@@ -142,7 +150,7 @@ func (p *Pool) retire(ctx context.Context, now time.Time) {
 		if q.surplusSince.IsZero() || now.Sub(q.surplusSince) < p.cfg.RetireAfter {
 			continue
 		}
-		surplus := p.covered(q.set, q.name) - q.demand
+		surplus := p.covered(q.set, q.name) - q.jobs()
 		var candidates []*machine
 		for _, m := range p.machines {
 			if m.phase != assigned || m.set != q.set || m.queue != q.name {

@@ -128,6 +128,11 @@ func (d *Driver) sendBuild(
 	var answer struct {
 		Build object `json:"virtual_machine_build"`
 	}
+	end, err := d.beginRequest()
+	if err != nil {
+		return "", notCreated(err)
+	}
+	defer end()
 	const operation = "create machine"
 	_, err = d.send(ctx, operation, change(http.MethodPost,
 		pathOrganization+"virtual_machines/build_from_spec", body), &answer)

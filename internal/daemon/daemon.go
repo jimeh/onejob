@@ -2,115 +2,92 @@
 package daemon
 
 import (
-	"cmp"
 	"context"
 	"errors"
-	"fmt"
 	"log/slog"
 	"maps"
-	"slices"
+	"os"
 	"sync"
 
-	"github.com/jimeh/onejob/internal/access/ssh"
-	"github.com/jimeh/onejob/internal/compute"
-	"github.com/jimeh/onejob/internal/compute/vm"
-	"github.com/jimeh/onejob/internal/compute/vm/krystal"
 	"github.com/jimeh/onejob/internal/config"
-	"github.com/jimeh/onejob/internal/jobs/github"
+	"github.com/jimeh/onejob/internal/jobs"
 	"github.com/jimeh/onejob/internal/pool"
 )
 
 // Daemon is a pool with everything that it needs.
 type Daemon struct {
-	log     *slog.Logger
-	pool    *pool.Pool
-	jobs    map[string]pool.Jobs
-	keyFile string
-	// tasks run next to the pool. They end when they are done or ctx is canceled.
-	tasks []func(ctx context.Context)
+	log  *slog.Logger
+	pool *pool.Pool
+	// Only the goroutine of Run uses the rest.
+
+	// parts are those of the config in use.
+	parts *parts
+	// drivers and providers have the last part that there was of each name since the
+	// start, also if the config does not have it anymore. A provider stays for good, and a
+	// driver until another one takes over.
+	drivers   map[string]*computePart
+	providers map[string]*jobsPart
+	// key is the locked file with the SSH key, or nil if it could not be locked.
+	key *os.File
 }
 
 // New checks what the parts say about the config. It sends no request and changes
 // nothing.
 func New(cfg config.Config, log *slog.Logger) (*Daemon, error) {
-	var problems []error
-	access, err := ssh.New(cfg.SSH)
-	if err != nil {
-		problems = append(problems, err)
-	}
-	var publicKey []byte // stays empty if there is a problem, and is then not used
-	if access != nil {
-		publicKey = access.PublicKey()
-	}
-
-	// The config stays as it is.
-	var tasks []func(context.Context)
-	services, providers := maps.Clone(cfg.Pool.Compute), maps.Clone(cfg.Pool.Jobs)
-	for _, name := range slices.Sorted(maps.Keys(cfg.Krystal)) {
-		settings := cfg.Krystal[name]
-		settings.Installation = compute.InstallationTag(publicKey)
-		settings.AllowedSources = cfg.SSH.AllowedSources
-		settings.Port = cmp.Or(cfg.SSH.Port, ssh.DefaultPort)
-		settings.Logger = log.With("compute", name)
-		driver, err := krystal.New(settings)
-		if err != nil {
-			problems = append(problems, fmt.Errorf("compute config %q: %w", name, err))
-			continue
-		}
-		service := services[name]
-		service.Provider = vm.New(driver, access)
-		services[name] = service
-		tasks = append(tasks, driver.Prepare)
-	}
-	for _, name := range slices.Sorted(maps.Keys(cfg.GitHub)) {
-		settings := cfg.GitHub[name]
-		settings.Logger = log.With("jobs", name)
-		provider, err := github.New(settings)
-		if err != nil {
-			problems = append(problems, fmt.Errorf("jobs provider %q: %w", name, err))
-			continue
-		}
-		j := providers[name]
-		j.Provider = provider
-		providers[name] = j
-	}
-	if len(problems) > 0 {
-		return nil, errors.Join(problems...)
-	}
-	cfg.Pool.Compute, cfg.Pool.Jobs, cfg.Pool.Logger = services, providers, log
-	return newDaemon(cfg.Pool, cfg.KeyFile, tasks)
-}
-
-func newDaemon(cfg pool.Config, keyFile string, tasks []func(context.Context)) (*Daemon, error) {
-	p, err := pool.New(cfg)
+	p, err := build(cfg, log)
 	if err != nil {
 		return nil, err
 	}
-	return &Daemon{log: cfg.Logger, pool: p, jobs: cfg.Jobs, keyFile: keyFile, tasks: tasks}, nil
+	return newDaemon(p, log)
+}
+
+func newDaemon(p *parts, log *slog.Logger) (*Daemon, error) {
+	cfg := p.pool
+	cfg.Logger = log
+	made, err := pool.New(cfg)
+	if err != nil {
+		return nil, err
+	}
+	return &Daemon{
+		log: log, pool: made, parts: p, drivers: maps.Clone(p.compute), providers: maps.Clone(p.jobs),
+	}, nil
 }
 
 var errEnded = errors.New("a jobs provider ended although it should run")
 
 // Run serves jobs until ctx is canceled, and then returns once all calls in progress
 // have ended. Machines and their jobs go on. It must be called only once.
-func (d *Daemon) Run(ctx context.Context) error {
-	unlock, err := d.lock()
+//
+// For each signal, it applies what has changed in the config that load returns, next to
+// its warnings. If there is an error, the config in use stays. Nothing else reloads, so
+// there is never more than one reload at a time. If the channel has a buffer of one, all
+// signals during a reload lead to a single one after it.
+func (d *Daemon) Run(
+	ctx context.Context, signals <-chan os.Signal, load func() (config.Config, []string, error),
+) error {
+	key, err := d.lock(d.parts.config.KeyFile)
 	if err != nil {
 		return err
 	}
-	defer unlock()
+	d.key = key
+	defer func() { _ = d.key.Close() }()
 
 	ctx, cancel := context.WithCancelCause(ctx)
 	defer cancel(nil)
 	d.log.Info("onejob has started")
-	var parts sync.WaitGroup
-	parts.Go(func() { d.pool.Run(ctx) })
-	for _, task := range d.tasks {
-		parts.Go(func() { task(ctx) })
+	var running sync.WaitGroup
+	running.Go(func() { d.pool.Run(ctx) })
+	prepare := func(c *computePart) {
+		ctx, stop := context.WithCancel(ctx)
+		c.stop = stop
+		running.Go(func() {
+			defer stop()
+			c.driver.Prepare(ctx)
+		})
 	}
-	for name, j := range d.jobs {
-		parts.Go(func() {
-			err := j.Provider.Run(ctx, d.pool.For(name))
+	serve := func(name string, provider jobs.Provider) {
+		running.Go(func() {
+			err := provider.Run(ctx, d.pool.For(name))
 			if ctx.Err() == nil {
 				// Without it, its queues would get no machines anymore.
 				d.log.Error("the jobs provider ended although it should run", "jobs", name, "error", err)
@@ -118,10 +95,28 @@ func (d *Daemon) Run(ctx context.Context) error {
 			}
 		})
 	}
+	for _, c := range d.parts.compute {
+		prepare(c)
+	}
+	for name, j := range d.parts.pool.Jobs {
+		serve(name, j.Provider)
+	}
 
-	<-ctx.Done()
+	for ctx.Err() == nil {
+		select {
+		case <-ctx.Done():
+		case <-signals:
+			added := d.reload(ctx, load)
+			for _, c := range added.compute {
+				prepare(c)
+			}
+			for name, j := range added.jobs {
+				serve(name, j.provider)
+			}
+		}
+	}
 	d.log.Info("stopping: jobs that run go on, and onejob waits for its calls in progress")
-	parts.Wait()
+	running.Wait()
 	d.log.Info("onejob has stopped")
 	if errors.Is(context.Cause(ctx), errEnded) {
 		return errEnded

@@ -83,17 +83,18 @@ limits:
   whole directory is therefore not stopped either.
 - If the file cannot be locked for another reason, such as a file system without
   locks, onejob logs a warning and goes on.
-- A file that is replaced by renaming another one over it is a new file, which
-  is not locked. Many editors do that to a config, so a key file of its own is
-  better. If onejob can read its config again while it runs, it will have to
-  lock the new file before it uses it.
+- A file that is replaced by renaming another one over it is a new file. Many
+  editors do that to a config. onejob only locks the new file when it
+  [reads the config again](#reading-the-config-again), and until then a second
+  process can start. A key file of its own is therefore better.
 
 **Stopping.** After SIGINT or SIGTERM, nothing new is started. onejob ends once
 the calls in progress have ended, and jobs that run go on. The next process
 takes the machines over, as described under [Restart](#restart). Further signals
 change nothing, because ending at once could cut the creation of a machine or
-the start of a runner in half. SIGHUP is ignored. So is SIGPIPE, because onejob
-would otherwise end in the middle of a call when nobody reads its log anymore.
+the start of a runner in half. SIGPIPE is ignored, because onejob would
+otherwise end in the middle of a call when nobody reads its log anymore. SIGHUP
+does not stop onejob either, but makes it read its config again.
 
 If a jobs provider ends although it should run, its queues would get no machines
 without a word. onejob then logs an error, stops in the same way, and exits with
@@ -133,6 +134,72 @@ reads those. The two formats can therefore not differ in what they accept.
 
 The times of the pool that only tune how it works, such as the time between two
 lists, are not in the config file.
+
+### Reading the config again
+
+After SIGHUP, onejob reads the config and all files that it names again, and
+applies what has changed. What did not change goes on: sessions with the CI
+system stay open, idle machines stay, and jobs run on. This happens in the
+following order:
+
+1. onejob reads the config. The log has an error for each problem.
+2. The SSH key must be the same one. Its public key identifies the installation,
+   so with another key, onejob could not reach its machines and may not find
+   them. This is the only setting that needs a restart.
+3. onejob locks the file with the key, if that is another file now. If another
+   process has it, that is an error.
+4. The parts and the pool check their settings as at the start, without any
+   request.
+5. Everything is applied in one step, while the pool does nothing else. The
+   providers get their new settings in the same step. A machine is therefore
+   never created with parts of two configs, and a jobs provider cannot report
+   the demand of a queue whose runner set the pool does not know yet.
+6. New jobs providers start, and the groups and settings at Krystal are
+   [prepared and checked](#checks-at-the-start) where something changed.
+
+The first four steps change nothing. If one of them fails, the whole config is
+refused and the old one stays in use, because a part of a config could be
+something that nobody wanted. The fifth step cannot fail. Nothing waits for a
+service, so a service that is down delays neither this nor a stop. A wrong token
+or name therefore shows in the log afterwards, as after a start.
+
+The log then has the line `the new config is in use` with the settings that
+changed, but never with a value, or says that nothing changed. If the config is
+refused, each problem has an error that says so. Only one config is read at a
+time. Signals that arrive meanwhile lead to one more round after it, and none
+begins once onejob stops. onejob does not watch the files, because it cannot
+know when someone is done with changing them.
+
+**Runner sets and limits.** They apply at once. If a `max` is lower, machines
+that are not needed are deleted and jobs are left to finish. A lower
+`max_lifetime` applies to existing machines, and is the only change that can
+interrupt a job.
+
+**Machines that no queue got yet.** Each is replaced if a new machine of its
+runner set and variant would be different now: with another setup script, which
+has the image of the runner, or with other settings of the variant or the
+compute config. Until such a machine is gone, it counts towards every `max`, but
+not as one to come for a job. If its runner is being prepared while the config
+changes, the runner is not started. A start that was sent already goes on. A
+machine whose target was removed from the runner set is deleted too.
+
+**Failures.** A change can be the fix for what failed. The pool therefore
+forgets the [failures](#choosing-a-target) of the targets of a compute config
+whose provider was replaced, and those of a runner set whose setup script
+changed.
+
+**Compute configs.** If settings for Krystal, `allowed_sources` or `port`
+changed, a new provider [takes over](#taking-over-from-another-driver) the
+machines. Otherwise the one that runs stays. The place of the machines cannot
+change under the same name, because onejob would forget the machines in the old
+place or exceed `max`. At Krystal that is the organization and the `group`. Give
+the config another name instead: onejob then empties the old one while it uses
+the new one.
+
+**What is removed** is not forgotten, as described under
+[Restart](#what-is-not-configured-anymore). A new name whose tag is the same as
+that of something that was removed is refused, because their machines could not
+be told apart.
 
 ## Life of a machine
 
@@ -277,6 +344,9 @@ of failures of the target. The other targets of the runner set that are not
 avoided anymore then count as good again, so that the preferred target is used
 again after a while. If it still does not work, it is avoided for longer.
 
+A change of the config can end all this early, as described under
+[Reading the config again](#reading-the-config-again).
+
 A creation or a build that fails usually fails again. Such a target also rests
 for 2 minutes after the failure, and until the failed machine is deleted. If
 that machine cannot be deleted, the target can be used again 10 minutes after
@@ -374,15 +444,15 @@ How a provider can answer depends on the CI system:
 - **Never more than `max` machines,** in a compute config or a runner set. Only
   the pool creates and deletes machines, and it makes those decisions one at a
   time. Machines count until they are deleted, including those that are still
-  being built. After a restart with a lower `max` there can be more. Jobs that
-  run already are left to finish, and nothing is created until there is room.
-  There are two other exceptions. If onejob is killed while it creates a
-  machine, that machine may appear only after the next process has looked. Then
-  there can be one too many for a short time for each such call. It is deleted
-  once it was checked. Preventing this needs a database or a pause at every
-  start. And if a restart takes a target away from a runner set with a `max`, a
-  machine of the set that still runs there may be found late, and the set has
-  one too many until it is gone.
+  being built. After `max` was lowered there can be more. Jobs that run already
+  are left to finish, and nothing is created until there is room. There are two
+  other exceptions. If onejob is killed while it creates a machine, that machine
+  may appear only after the next process has looked. Then there can be one too
+  many for a short time for each such call. It is deleted once it was checked.
+  Preventing this needs a database or a pause at every start. And if a restart
+  takes a target away from a runner set with a `max`, a machine of the set that
+  still runs there may be found late, and the set has one too many until it is
+  gone.
 - **Never start more than `max` jobs,** in a compute config or a runner set.
   This follows from the limits on machines, because the pool only uses machines
   that it created below them. It also gives no machine to a queue while `max`
@@ -405,7 +475,8 @@ How a provider can answer depends on the CI system:
   idle and booting machines are replaced after a restart. It is small, because
   `min` is 0 by default.
 - **Never leak a machine.** At startup and every 10 seconds, the pool lists the
-  machines of every compute config. It deletes those that are stopped, and those
+  machines of every compute config, also of one that was removed while onejob
+  runs and may still have machines. It deletes those that are stopped, and those
   older than the maximum lifetime of 12 hours. A failed deletion is repeated
   until it succeeds. The log has an error for each failure. If the provider is
   certain that the deletion is on its way and only needs more time, the pool
@@ -493,30 +564,56 @@ machine with a job of the set is found later, the queue has one too many for a
 while, and the pool retires it. A runner set with a `max` waits until all of its
 services have answered.
 
-**What is not configured anymore.** If a repository is removed while onejob is
-down, its runners are treated like all others that are found. If the jobs
-provider does not know the queue or cannot reach it at the CI system, it returns
-an error. Then the machine stays until it powers off or reaches the maximum
-lifetime.
+### What is not configured anymore
 
-If a runner set or a jobs provider was removed or renamed, its machines belong
-to no runner set. One without a queue is deleted. Nobody can be asked about the
-runner of the others, so they are left alone until they power off or reach the
-maximum lifetime. They count towards the `max` of their compute config. A runner
-that still waits for a job holds its machine for that long, so it saves money to
-delete such machines at the compute service.
+It matters whether onejob runs when something is removed, because only the
+process that had it in its config knows about it. Renaming something is the same
+as removing it.
+
+**While onejob runs,** it goes on with what was removed until nothing is left of
+it:
+
+- A queue has a demand of 0. Jobs are left to finish, and the jobs provider can
+  still be asked about the runners that wait. It removes them after a minute, as
+  for [every queue with too many](#retiring-a-runner).
+- This also applies to all queues of a runner set or a jobs provider. Machines
+  that no queue got are deleted at once. If the runner set is back later, its
+  machines that still have a job count towards its `max`.
+- A compute config gets no new machines and is emptied. It is listed until it
+  has no machine left, and for at least `ready_timeout`, because a machine can
+  appear late. The log then says so. If it is back before that, it goes on with
+  the machines that are left.
+
+**While onejob is down,** the next process does not know what was removed. If it
+was a repository, its runners are treated like all others that are found. If the
+jobs provider does not know the queue or cannot reach it at the CI system, it
+returns an error. Then the machine stays until it powers off or reaches the
+maximum lifetime.
+
+If it was a runner set or a jobs provider, its machines belong to no runner set.
+One without a queue is deleted. Nobody can be asked about the runner of the
+others, so they are left alone until they power off or reach the maximum
+lifetime. They count towards the `max` of their compute config. A runner that
+still waits for a job holds its machine for that long, so it saves money to
+delete such machines at the compute service. If the runner set is back in the
+config, also while onejob runs, the machines belong to it again.
 
 ### Removing a compute config
 
-Nothing lists the machines of a compute config that is not configured anymore.
-They would run and cost money until someone notices. Renaming a config is the
-same as removing it. To do this safely:
+A running onejob empties a compute config that is removed from its config. But
+after a restart, nothing lists the machines of a config that is not there. They
+would run and cost money until someone notices. onejob logs a warning when such
+a config is removed, and another one if it stops before the config is empty.
+Then put the config back until the log says that it can be removed, or delete
+its machines at the compute service.
+
+To remove one so that a restart or a crash in between does no harm:
 
 1. Remove the config from all runner sets, but keep the config itself. The pool
    creates nothing there, and goes on deleting machines that are done.
 2. Wait until the log says that the config can be removed. This happens once no
-   machine is left, and not earlier than `ready_timeout` after the start, which
-   is 10 minutes by default.
+   machine is left, and not earlier than `ready_timeout` after the start or the
+   first step, which is 10 minutes by default.
 3. If an earlier process was killed while it created a machine, look at the
    compute service. That machine may still appear later.
 4. Remove the config. What it made for itself at the service stays, such as the
@@ -633,7 +730,8 @@ not over a `Match` block in a file that sorts before `00-onejob.conf`.
 **Claim.** A start that was sent before a restart can still be on its way.
 Checking a machine that has no queue therefore also claims it for the new
 process, so that the old start fails. Otherwise its job would be interrupted,
-because the pool deletes the machine. Each process has a random token. The check
+because the pool deletes the machine. Each process has a random token, and gets
+another one if the allowed sources or the port change while it runs. The check
 adds it to a list on the machine, and a start fails unless its token is the last
 one. A check whose token is in the list but not the last one fails too, so an
 old check that arrives late cannot take the machine back.
@@ -815,13 +913,15 @@ Whether GitHub removes runners from an archived repository is not known. If it
 refuses, the answer is an error like any other. Until the first list was read,
 every question gets an error. The pool asks again after 10 seconds.
 
-The [interface](../internal/jobs/jobs.go) wants an error for a queue that is not
-served, because a job can forge the name of the queue on its machine. Answering
-for repositories that are not served anymore is still safe, because only an ID
-that GitHub listed since onejob started counts. Everything else gets an error
-without a request. A forged ID can only lead to another repository of the
-installation, which has no runner of this name. The job then only loses its own
-machine, as with a repository that is served.
+The [interface](../internal/jobs/jobs.go) wants an error for a queue that was
+never served, because a job can forge the name of the queue on its machine.
+Answering for repositories that are not served anymore is still safe, because
+only an ID that GitHub listed since onejob started counts. Everything else gets
+an error without a request. A forged ID can only lead to another repository of
+the installation, which has no runner of this name. The job then only loses its
+own machine, as with a repository that is served. The same is true for the names
+of repositories and organizations that were in the configuration since onejob
+started, see [below](#when-the-settings-change).
 
 ### Runner groups and public repositories
 
@@ -907,12 +1007,15 @@ These are accepted:
   repository can wait until the machines of the old one are gone. Do not use
   such a name again while jobs run.
 - Another way to choose what to serve, another account for `Discover`, another
-  organization and another group change the names of the queues. The provider
-  returns an error for runners from before, so their machines stay until they
-  power off or reach the maximum lifetime, and count towards `max`. The pool
-  also creates one machine too many for each job that runs. Change them while no
-  machines are left. The same happens if a group or an organization gets another
-  name.
+  organization and another group change the names of the queues. If this changes
+  while onejob runs, the provider can still be asked about the runners from
+  before. After a restart it only knows the new names, and returns an error for
+  them. Their machines then stay until they power off or reach the maximum
+  lifetime, and count towards `max`. So do not restart onejob before they are
+  gone. The same happens if a group or an organization gets another name.
+- Between `Repositories` and `Discover`, a repository keeps its scale sets, but
+  its queues get other names. The demand of the new ones includes the jobs that
+  run, so the pool creates one machine too many for each of them.
 - The scale sets from before stay too. GitHub does not document which one gets a
   job if a repository and its organization both have one with the same name. A
   job that goes to the old one waits for a runner that does not come. Delete the
@@ -930,6 +1033,36 @@ These are accepted:
 - A repository that becomes public is still served until the next list, or for
   as long as GitHub does not answer. A runner that waits already can take a job
   until the pool has removed it.
+
+### When the settings change
+
+There is one provider for each name in the config, for as long as onejob runs.
+It [takes over](#reading-the-config-again) new settings without ending:
+
+- Queues that are served before and after the change keep their sessions. New
+  ones start at the [pace](#growth-and-limits-of-github) of all others, also if
+  the provider is still starting. A queue that is not served anymore gets a
+  demand of 0 once its session is closed.
+- Repositories and organizations stay known if they were in the configuration,
+  or in a list of GitHub, since onejob started. So do runner sets. The provider
+  can therefore [remove the runners](#removing-a-runner) of all of them, even if
+  they are configured in another way now or the jobs provider was removed. The
+  name of a queue comes from the machine, so it is only compared with those
+  names. Every other name gets an error without a request.
+- Another private key of the same App closes no session. Each queue keeps its
+  token until that expires, and the next request for one uses the new key.
+  Queues that wait after an error try again at the usual pace, and so does the
+  removal of runners, because the key may have been the problem.
+- Another client ID is another App, so all queues that are served need new
+  sessions, at the usual pace. They keep their demand until then, for at most 5
+  minutes, like a queue whose GitHub [cannot be reached](#sessions). What is not
+  served anymore is still asked about with the old App, because the new one may
+  not be installed there.
+- With `Discover`, the provider requests the list again at once, and ignores the
+  answer to a request from before. `DiscoverPublic` and `Repositories` already
+  apply to what the last list said, so a public repository is not served for
+  longer than it should be. With another account, no repository is served until
+  the first list.
 
 ### Scale sets
 
@@ -1048,9 +1181,10 @@ The pool asks about each machine every 10 seconds until it gets an answer. If
 GitHub [refuses](#sessions) a request, the provider returns an error without a
 request for the next minute, for all runners of the queue. If GitHub limits the
 rate of requests, it does so for as long as GitHub asks, but at most 1 hour.
-Then a single call at a time tries again, once a minute, until GitHub answers.
-GitHub answers with the status 422 if the provider requests a token for a
-repository that is gone. This is an assumption.
+Then a single call at a time tries again, once a minute, until GitHub answers. A
+new private key in the config ends the wait early. GitHub answers with the
+status 422 if the provider requests a token for a repository that is gone. This
+is an assumption.
 
 ### Setup of a machine
 
@@ -1201,7 +1335,8 @@ security group of its own. Both have the name
 must stay compatible. There is no record of them anywhere else, so do not rename
 them.
 
-The provider prepares them when onejob starts and before it creates a machine:
+The provider prepares them when onejob starts, when the settings change, and
+before it creates a machine:
 
 1. It looks for the virtual machine group, and creates it if there is none.
    Krystal allows several with the same name. The provider then uses the oldest
@@ -1212,8 +1347,9 @@ The provider prepares them when onejob starts and before it creates a machine:
    traffic that no rule allows, and allows all outgoing traffic. If someone
    changed that, the provider changes it back. Other associations stay.
 3. It makes sure that the security group has exactly one rule, which allows SSH
-   from `allowed_sources`. If that setting or `port` changes, the next start
-   changes the rule. All other rules are deleted.
+   from `allowed_sources`. If that setting or `port` changes, the rule is
+   changed when onejob reads the config again or starts. All other rules are
+   deleted.
 
 A list that cannot be read is an error, and never looks like a missing group. No
 change is repeated if its answer was lost, because the next attempt looks at
@@ -1255,8 +1391,8 @@ are up to the operator.
 ### Checks at the start
 
 A wrong setting would otherwise only show when the first job needs a machine.
-When onejob starts, the provider therefore prepares the groups and also checks
-that
+When onejob starts, or when the settings of a compute config change, the
+provider therefore prepares the groups and also checks that
 
 - the data center exists,
 - the organization exists and has the network, in this data center,
@@ -1287,6 +1423,26 @@ No result stops onejob or keeps it from creating machines. Machines that run
 need the daemon, and other compute configs may work. Krystal refuses a machine
 with a wrong setting at once, so the pool uses the next target. Listing and
 deleting machines depends on none of this.
+
+### Taking over from another driver
+
+If [new settings](#reading-the-config-again) for a compute config come while
+onejob runs, a new driver takes over from the one that runs. Both share what
+they know about machines, builds and the last change of the security group, and
+only one of them at a time works on the groups. From then on, the old driver
+neither begins to change the groups nor requests a machine. Otherwise it could
+set the rule back, or create a machine with the old settings. Such a creation
+fails, with the certainty that there is no machine. Everything else of the old
+driver goes on, such as a deletion or the wait for a machine that was requested.
+
+If the old driver is just sending a request for a machine, the new one waits for
+its end before it changes the groups, which takes at most 30 seconds. So no
+machine is requested while the rule changes, or within 30 seconds after that.
+
+Machines that exist keep the `allowed_sources` with which they were created in
+their own firewall, but the security group has the new ones. onejob can only
+connect to them from an address that is in both. Jobs go on in any case, because
+onejob does not have to reach a machine to notice that it has stopped.
 
 ### Limit of requests
 
@@ -1525,7 +1681,20 @@ small, because services limit the size of user data. The provider also needs a
 way to count the jobs of a queue, a runner that exits after one job, and a safe
 way to remove a runner that has no job. After a restart, the name of the queue
 comes from the machine, where a job could have changed it. The provider must not
-trust it, and returns an error if it does not serve that queue.
+trust it, and returns an error if it never served that queue since it started.
+
+The config can change while onejob runs, without an effect on the jobs that run.
+The interfaces have no method for that, because it is up to the daemon and the
+provider how new settings are taken over:
+
+- Only one jobs provider can run for each name, so it has to change its settings
+  itself. It must still answer for runners of queues that it does not serve
+  anymore. The pool asks for the setup script again after each change.
+- A compute provider can be replaced by another one. The new one must use the
+  same IDs for the machines and understand the handles of the old one, and calls
+  of the old one go on next to it. The daemon tells the pool where the machines
+  are and what a new machine of each variant is like, as texts that the pool
+  only compares.
 
 A compute provider can help the operator in two ways. A check can say why a
 machine is not ready, without any text from the machine. The error of a deletion

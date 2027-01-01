@@ -3,6 +3,7 @@ package pool
 import (
 	"context"
 	"fmt"
+	"maps"
 	"math"
 	"math/rand/v2"
 	"slices"
@@ -1475,15 +1476,15 @@ func TestTimeouts(t *testing.T) {
 }
 
 // TestChurn runs many jobs while calls are slow and fail at random, services go
-// down, and onejob restarts now and then. The fake world checks the rules, and in
-// the end every job must have run.
+// down, and onejob restarts now and then. In some runs the config changes too. The fake
+// world checks the rules, and in the end every job must have run.
 func TestChurn(t *testing.T) {
-	for seed := range uint64(30) {
-		synctest.Test(t, func(t *testing.T) { churn(t, seed) })
+	for seed := range uint64(60) {
+		synctest.Test(t, func(t *testing.T) { churn(t, seed, seed >= 30) })
 	}
 }
 
-func churn(t *testing.T, seed uint64) {
+func churn(t *testing.T, seed uint64, changes bool) {
 	t.Logf("seed %d", seed)
 	w := newWorld(t, Config{
 		Compute: map[string]Compute{"one": {Max: 3}, "two": {Max: 2}, "three": {Max: 1}},
@@ -1527,6 +1528,8 @@ func churn(t *testing.T, seed uint64) {
 		return err
 	})
 
+	// The calls use the other source at the same time.
+	full, changed, changing := w.cfg, 0, rand.New(rand.NewPCG(seed, 1))
 	queues := []string{"a", "b", "capped:a", "capped:b", "gitlab/a"}
 	const jobs = 60
 	waiting := map[string]int{}
@@ -1548,6 +1551,21 @@ func churn(t *testing.T, seed uint64) {
 		if restart {
 			p.stop()
 			p = w.start() // It knows no demand for a few seconds.
+		}
+		if changes && added < jobs && turn%20 == 0 {
+			for _, set := range []string{"ci/set", "ci/capped", "gitlab/set"} {
+				if changing.IntN(5) == 0 {
+					w.setup(set, fmt.Sprint(turn))
+				}
+			}
+			for _, service := range []string{"one", "two", "three"} {
+				w.versions[service] = changing.IntN(2)
+			}
+			w.mustReconfigure(p, func(cfg *Config) { partOf(full, cfg, changing) })
+			changed++
+		}
+		if changes && added == jobs && turn%20 == 0 {
+			w.mustReconfigure(p, func(cfg *Config) { cfg.Compute, cfg.Jobs = full.Compute, full.Jobs })
 		}
 		pass(5 * time.Second)
 
@@ -1588,4 +1606,40 @@ func churn(t *testing.T, seed uint64) {
 	}
 	pass(15 * time.Minute)
 	w.want("after all jobs", "-")
+	if changes && changed < 5 {
+		t.Errorf("the config changed %d times, want it more often", changed)
+	}
+}
+
+// partOf makes cfg a config that lacks some parts of another one, with other limits.
+func partOf(full Config, cfg *Config, rng *rand.Rand) {
+	chance := func(percent int) bool { return rng.IntN(100) < percent }
+	cfg.Compute, cfg.Jobs = maps.Clone(full.Compute), map[string]Jobs{}
+	for _, service := range slices.Sorted(maps.Keys(cfg.Compute)) {
+		c := cfg.Compute[service]
+		c.Max = 1 + rng.IntN(c.Max)
+		c.Variants = map[string]string{"small": fmt.Sprint(rng.IntN(2))}
+		cfg.Compute[service] = c
+	}
+	if chance(30) {
+		delete(cfg.Compute, "three")
+	}
+	for _, provider := range slices.Sorted(maps.Keys(full.Jobs)) {
+		sets := map[string]RunnerSet{}
+		for _, name := range slices.Sorted(maps.Keys(full.Jobs[provider].RunnerSets)) {
+			s := full.Jobs[provider].RunnerSets[name]
+			s.Min = 0
+			s.Targets = slices.DeleteFunc(slices.Clone(s.Targets), func(t Target) bool {
+				_, exists := cfg.Compute[t.Compute]
+				// A restart without a target can exceed the maximum of a set, see the design.
+				return !exists || s.Max == 0 && chance(20)
+			})
+			if len(s.Targets) > 0 && chance(80) {
+				sets[name] = s
+			}
+		}
+		if len(sets) > 0 {
+			cfg.Jobs[provider] = Jobs{RunnerSets: sets}
+		}
+	}
 }

@@ -374,7 +374,7 @@ func (c connection) RoundTrip(req *http.Request) (*http.Response, error) {
 		c.t.Errorf("unexpected request: %s %s", req.Method, req.URL)
 		return nil, errors.New("unexpected request")
 	}
-	if got := req.Header.Get("Authorization"); got != "Bearer "+tokenCanary {
+	if got := req.Header.Get("Authorization"); got != "Bearer "+c.cfg.Token {
 		c.t.Errorf("%s: Authorization = %q", op, got)
 	}
 	if got := req.Header.Get("User-Agent"); got != "onejob" {

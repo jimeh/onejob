@@ -45,8 +45,9 @@ type check struct {
 }
 
 // Prepare makes the groups of the driver and checks the settings, so that the log shows
-// what is wrong before a job needs a machine. It returns once every outcome is certain or
-// ctx is canceled. Nothing depends on it: Create prepares the groups too.
+// what is wrong before a job needs a machine. It returns once every outcome is certain,
+// ctx is canceled or another driver has taken over. Nothing depends on it: Create prepares
+// the groups too.
 func (d *Driver) Prepare(ctx context.Context) {
 	checks := []*check{
 		{run: single(d.reportGroups)},
@@ -70,7 +71,7 @@ func (d *Driver) Prepare(ctx context.Context) {
 			errs := c.run(limited)
 			cancel()
 			for _, err := range errs {
-				if ctx.Err() != nil {
+				if ctx.Err() != nil || d.superseded() != nil {
 					return
 				}
 				if !d.report(c, err, logged) {

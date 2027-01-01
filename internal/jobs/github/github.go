@@ -89,9 +89,33 @@ type RunnerSet struct {
 	Image string
 }
 
-// Provider implements jobs.Provider for GitHub Actions.
+// Provider implements jobs.Provider for GitHub Actions. Its settings can change while it
+// runs, see Update.
 type Provider struct {
-	// These do not change after New.
+	newClient func() *http.Client // one that the caller may change
+	log       *slog.Logger
+	// started is true once Run was called.
+	started atomic.Bool
+
+	// mu guards the rest. No request is made with the lock, and no call to the pool.
+	mu sync.Mutex
+	settings
+	// interrupt tells Run that the settings changed. It is nil before Run was called.
+	interrupt context.CancelFunc
+	// scopes has all that were known since the start. The key of a repository that
+	// GitHub listed is repositoryKey, and that of others is the name of their queues.
+	scopes map[string]*scope
+	// loaded is true once the scopes are known.
+	loaded bool
+	// apps and offered have the GitHub Apps, by client ID, and the runner sets that were
+	// ever in the configuration. Runners of them can still be there.
+	apps    map[string]*app
+	offered map[string]bool
+}
+
+// settings are what a Config says. They are only replaced as a whole, so a copy stays
+// valid without the lock.
+type settings struct {
 	images         map[string]string // by runner set
 	discover       string            // the account, or empty
 	discoverPublic bool
@@ -99,27 +123,15 @@ type Provider struct {
 	listed         map[string]bool // the names in the configuration
 	organization   string          // or empty
 	group          string          // of the organization, or empty for the default one
-	jwt            scaleset.JWTProvider
-	newClient      func() *http.Client // one that the caller may change
-	log            *slog.Logger
-	// started is true once Run was called.
-	started atomic.Bool
-
-	// mu guards the rest. Only the goroutine of Run changes scopes, and no request is
-	// made with the lock.
-	mu sync.Mutex
-	// scopes has all that were known since the start, by their ID at GitHub in
-	// decimal, or by the name of their queues without Discover.
-	scopes map[string]*scope
-	// loaded is true once the scopes are known.
-	loaded bool
+	app            *app
 }
 
 // queue is a runner set in one scope.
 type queue struct {
 	id jobs.Queue
-	// organization and group are those of the provider.
+	// organization and group are those of the scope.
 	organization, group string
+	app                 *app
 	// client belongs to this queue alone. While one call of a client gets a new
 	// token, all others wait for it.
 	client *scaleset.Client
@@ -189,16 +201,20 @@ func newProvider(cfg Config, client *http.Client) (*Provider, error) {
 	}
 
 	p := &Provider{
-		images:         map[string]string{},
-		discover:       cfg.Discover,
-		discoverPublic: cfg.DiscoverPublic,
-		interval:       cfg.DiscoverInterval,
-		listed:         map[string]bool{},
-		organization:   cfg.Organization,
-		group:          cfg.RunnerGroup,
-		log:            cfg.Logger,
-		scopes:         map[string]*scope{},
-		loaded:         cfg.Discover == "",
+		settings: settings{
+			images:         map[string]string{},
+			discover:       cfg.Discover,
+			discoverPublic: cfg.DiscoverPublic,
+			interval:       cfg.DiscoverInterval,
+			listed:         map[string]bool{},
+			organization:   cfg.Organization,
+			group:          cfg.RunnerGroup,
+		},
+		log:     cfg.Logger,
+		scopes:  map[string]*scope{},
+		loaded:  cfg.Discover == "",
+		apps:    map[string]*app{},
+		offered: map[string]bool{},
 		newClient: func() *http.Client {
 			if client == nil {
 				return newHTTPClient()
@@ -226,6 +242,7 @@ func newProvider(cfg Config, client *http.Client) (*Provider, error) {
 			return nil, fmt.Errorf("github: runner set %q: %q is not the name of an image", name, set.Image)
 		}
 		p.images[name] = set.Image
+		p.offered[name] = true
 	}
 
 	for _, fullName := range cfg.Repositories {
@@ -244,12 +261,18 @@ func newProvider(cfg Config, client *http.Client) (*Provider, error) {
 		}
 		p.listed[name] = true
 		if cfg.Discover == "" {
-			p.scopes[name] = &scope{name: name, fullName: fullName, served: true}
+			owner, _, _ := strings.Cut(fullName, "/")
+			p.scopes[name] = &scope{
+				name: name, fullName: fullName, lookup: lookup{"/repos/" + fullName, owner},
+			}
 		}
 	}
 	if cfg.Organization != "" {
 		name := organizationQueueName(cfg.Organization, cfg.RunnerGroup)
-		p.scopes[name] = &scope{name: name, fullName: cfg.Organization, served: true}
+		p.scopes[name] = &scope{
+			name: name, fullName: cfg.Organization, organization: cfg.Organization, group: cfg.RunnerGroup,
+			lookup: lookup{"/orgs/" + cfg.Organization, cfg.Organization},
+		}
 	}
 
 	key, err := jwt.ParseRSAPrivateKeyFromPEM([]byte(cfg.PrivateKey))
@@ -257,7 +280,9 @@ func newProvider(cfg Config, client *http.Client) (*Provider, error) {
 		// The error could contain a part of the key.
 		return nil, errors.New("github: the private key is not an RSA key in the PEM format")
 	}
-	p.jwt = &scaleset.SignerJWTProvider{ClientID: cfg.ClientID, Signer: key}
+	p.app = &app{clientID: cfg.ClientID, key: key, changed: make(chan struct{})}
+	p.apps[cfg.ClientID] = p.app
+	p.serve()
 	return p, nil
 }
 
@@ -278,6 +303,8 @@ func validName(name string) bool {
 
 // SetupScript implements jobs.Provider.
 func (p *Provider) SetupScript(runnerSet string) string {
+	p.mu.Lock()
+	defer p.mu.Unlock()
 	image, ok := p.images[runnerSet]
 	if !ok {
 		return "echo 'onejob: this runner set is not configured' >&2\nexit 1\n"
@@ -292,7 +319,7 @@ func script(image, program string) string {
 
 // NewRunner implements jobs.Provider.
 func (p *Provider) NewRunner(ctx context.Context, id jobs.Queue, name string) (jobs.Runner, error) {
-	q, err := p.servedQueue(id)
+	q, image, err := p.servedQueue(id)
 	if err != nil {
 		return jobs.Runner{}, err
 	}
@@ -313,7 +340,7 @@ func (p *Provider) NewRunner(ctx context.Context, id jobs.Queue, name string) (j
 	}
 	return jobs.Runner{
 		Script: "export ACTIONS_RUNNER_INPUT_JITCONFIG='" + config + "'\n" +
-			script(p.images[id.RunnerSet], runnerScript),
+			script(image, runnerScript),
 	}, nil
 }
 

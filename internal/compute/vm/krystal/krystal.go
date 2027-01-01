@@ -2,6 +2,7 @@
 package krystal
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -77,13 +78,25 @@ type Variant struct {
 type Driver struct {
 	cfg    Config
 	client *katapult.Client
+	// prepared is the result of the last attempt of this driver. It is guarded by
+	// preparing.
+	prepared prepared
+	// memory is shared with the driver that this one succeeds, see Succeed.
+	*memory
+}
 
-	// preparing has a value while an attempt to prepare the groups runs, which guards
-	// prepared. Waiting for it can be canceled, unlike for a mutex.
+// memory is what the drivers of one compute config know and agree on.
+type memory struct {
+	// preparing has a value while an attempt to prepare the groups runs. Waiting for it
+	// can be canceled, unlike for a mutex.
 	preparing chan struct{}
-	prepared  prepared
 
 	mu sync.Mutex
+	// latest is the only driver that may change the groups and request machines.
+	latest *Driver
+	// requests has the driver of each request for a machine that is being sent. The
+	// channel is closed when it has ended.
+	requests map[chan struct{}]*Driver
 	// changed is when the last change of the security group was sent, or when that
 	// request ended. changes counts both, because two can have the same time.
 	changed time.Time
@@ -128,10 +141,77 @@ func newDriver(cfg Config, transport http.RoundTripper) (*Driver, error) {
 	if err != nil {
 		return nil, fmt.Errorf("krystal: %w", err)
 	}
-	return &Driver{
-		cfg: cfg, client: client, preparing: make(chan struct{}, 1), warned: make(map[string]time.Time),
-		notes: make(map[string]note), builds: make(map[string]notedBuild),
+	d := &Driver{cfg: cfg, client: client, memory: &memory{
+		preparing: make(chan struct{}, 1), requests: make(map[chan struct{}]*Driver),
+		warned: make(map[string]time.Time), notes: make(map[string]note), builds: make(map[string]notedBuild),
+	}}
+	d.latest = d
+	return d, nil
+}
+
+// errSuperseded means that another driver has taken over.
+var errSuperseded = errors.New("krystal: the config was replaced by a new one")
+
+// Succeed makes this driver, which was not used yet, take over from another one of the same
+// compute config, with the same organization and group. It waits for nothing.
+//
+// From then on, the old driver neither begins to change the groups nor requests a machine,
+// so that the two cannot undo what the other one does. Everything else of it goes on, and
+// both know what the other one saw.
+func (d *Driver) Succeed(old *Driver) {
+	old.mu.Lock()
+	defer old.mu.Unlock()
+	d.memory = old.memory
+	d.latest = d
+}
+
+// superseded returns an error if another driver has taken over.
+func (d *Driver) superseded() error {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.latest != d {
+		return errSuperseded
+	}
+	return nil
+}
+
+// beginRequest notes that this driver sends a request for a machine, unless another one
+// has taken over. The caller must call end after it.
+func (d *Driver) beginRequest() (end func(), err error) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.latest != d {
+		return nil, errSuperseded
+	}
+	ended := make(chan struct{})
+	d.requests[ended] = d
+	return func() {
+		d.mu.Lock()
+		defer d.mu.Unlock()
+		delete(d.requests, ended)
+		close(ended)
 	}, nil
+}
+
+// awaitOldRequests waits until no request for a machine of an older driver is being sent.
+// There are no new ones, and each has ended after requestTimeout.
+func (d *Driver) awaitOldRequests(ctx context.Context) error {
+	var old []chan struct{}
+	d.mu.Lock()
+	for ended, of := range d.requests {
+		if of != d {
+			old = append(old, ended)
+		}
+	}
+	d.mu.Unlock()
+	for _, ended := range old {
+		select {
+		case <-ended:
+		case <-ctx.Done():
+			return fmt.Errorf("krystal: waiting for the requests of the last config: %w", ctx.Err())
+		}
+	}
+	return nil
 }
 
 func (c Config) validate() error {

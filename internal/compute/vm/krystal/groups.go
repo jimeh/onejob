@@ -73,6 +73,10 @@ func (d *Driver) groupName() string {
 // wait gets the result of an attempt that ended meanwhile, also if it failed. But if it
 // failed after its own caller had no time left, the next caller makes another attempt.
 //
+// It fails once another driver has taken over. A new driver first waits for the requests
+// for machines that the old one was sending, because those must not come between a change
+// of the security group and the moment when it is in force.
+//
 // A success is not enough to request a machine, see readyGroup.
 func (d *Driver) prepare(ctx context.Context) (prepared, error) {
 	began := time.Now()
@@ -81,6 +85,12 @@ func (d *Driver) prepare(ctx context.Context) (prepared, error) {
 		defer func() { <-d.preparing }()
 	case <-ctx.Done():
 		return prepared{}, fmt.Errorf("krystal: waiting for the groups: %w", ctx.Err())
+	}
+	if err := d.superseded(); err != nil {
+		return prepared{}, err
+	}
+	if err := d.awaitOldRequests(ctx); err != nil {
+		return prepared{}, err
 	}
 	if last := d.prepared; last.ended.After(began) ||
 		last.err == nil && !last.changed && time.Since(last.ended) < preparedFor {

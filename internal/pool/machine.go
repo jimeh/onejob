@@ -43,11 +43,13 @@ type machine struct {
 
 	log     *slog.Logger // names the machine
 	service *service
-	// set is the runner set that the machine was created for. It is nil if that is
-	// not configured anymore.
+	// set is the runner set that the machine was created for. It is nil if this process
+	// never had that in its config.
 	set *set
 	// target is nil if this process did not create the machine.
 	target *target
+	// creator is the provider whose Create was called, if this process did that.
+	creator compute.Provider
 
 	phase phase
 	// since is when Create ended. It is zero if this process did not create the
@@ -91,6 +93,12 @@ func (m *machine) canCheck() bool {
 	return m.State == compute.StateRunning
 }
 
+// outdated reports whether this process created the machine for a target that its runner
+// set does not have anymore, because the config has changed. No queue may get it.
+func (m *machine) outdated() bool {
+	return m.target != nil && !slices.Contains(m.set.targets, m.target)
+}
+
 // discard marks the machine for deletion.
 func (m *machine) discard(reason string) {
 	m.log.Info("deleting machine", "phase", m.phase, "queue", m.queue, "reason", reason)
@@ -100,13 +108,19 @@ func (m *machine) discard(reason string) {
 
 // newMachine adds a machine. The runner set is nil if it is not known.
 func (p *Pool) newMachine(m compute.Machine, ph phase, at *service, of *set) *machine {
-	log := p.log.With("machine", m.Name, "compute", at.name)
-	if of != nil {
-		log = log.With("jobs", of.provider, "runner_set", of.name)
+	added := &machine{
+		Machine: m, log: p.log.With("machine", m.Name, "compute", at.name), service: at, phase: ph,
 	}
-	added := &machine{Machine: m, log: log, service: at, set: of, phase: ph}
+	added.assignTo(of)
 	p.machines = append(p.machines, added)
 	return added
+}
+
+// assignTo sets the runner set of a machine that has none yet. It can be nil.
+func (m *machine) assignTo(s *set) {
+	if s != nil {
+		m.set, m.log = s, m.log.With("jobs", s.provider, "runner_set", s.name)
+	}
 }
 
 // filter selects machines.
@@ -119,12 +133,12 @@ func at(s *service) filter { return func(m *machine) bool { return m.service == 
 func of(s *set) filter { return func(m *machine) bool { return m.set == s } }
 
 // reliable selects the machines of a runner set without those that may never
-// become ready: one that boots while its service is down, and one whose creation
-// failed long enough ago for another attempt.
+// become ready or be used: one that boots while its service is down, one whose creation
+// failed long enough ago for another attempt, and one that is outdated.
 func (p *Pool) reliable(s *set, now time.Time) filter {
 	return func(m *machine) bool {
 		doubtful := m.phase == booting && p.down(m.service, now) ||
-			m.phase == lost && now.Sub(m.since) >= p.cfg.CreateGrace
+			m.phase == lost && now.Sub(m.since) >= p.cfg.CreateGrace || m.outdated()
 		return m.set == s && !doubtful
 	}
 }
@@ -170,9 +184,19 @@ func (p *Pool) covered(s *set, queue string) int {
 	}, starting, assigned)
 }
 
+// jobs returns the demand of the queue. Nobody serves a runner set that was removed, so
+// its queues have none. But their last demand counts again if the set comes back before
+// the jobs provider noticed the change, because it would not report it again.
+func (q *queue) jobs() int {
+	if q.set.removed {
+		return 0
+	}
+	return q.demand
+}
+
 // waiting returns how many jobs of the queue have no machine yet.
 func (p *Pool) waiting(q *queue) int {
-	return max(0, q.demand-p.covered(q.set, q.name))
+	return max(0, q.jobs()-p.covered(q.set, q.name))
 }
 
 // needed returns for how many jobs of the queue unused machines are kept, which is

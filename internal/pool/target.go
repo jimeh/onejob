@@ -28,7 +28,12 @@ func (p *Pool) avoided(t *target, now time.Time) bool {
 // The attempt used up the turn of the queues that wait, unless there is a good
 // target for which they can wait. Broken targets would otherwise keep the first
 // place in the line, and all others could never use the place that they share.
+//
+// A target that the set does not have anymore says nothing about those that it has.
 func (p *Pool) fail(s *set, t *target, now time.Time) {
+	if !slices.Contains(s.targets, t) {
+		return
+	}
 	if !p.avoided(t, now) {
 		t.failures++
 	}
@@ -105,10 +110,11 @@ func (p *Pool) usable(s *set, now time.Time) (good, old, recent []*target) {
 }
 
 // resting keeps a creation or a build that always fails from being repeated at
-// once. A machine that cannot be deleted for long does not hold up a job.
+// once. A machine that cannot be deleted for long does not hold up a job. Neither does
+// one that another provider created, because what has changed may be the fix.
 func (p *Pool) resting(t *target, now time.Time) bool {
 	return now.Before(t.restUntil) || slices.ContainsFunc(p.machines, func(m *machine) bool {
-		return m.target == t && m.failed && m.phase == deleting &&
+		return m.target == t && m.failed && m.phase == deleting && m.creator == t.service.provider &&
 			now.Sub(m.since) < p.cfg.ReadyTimeout
 	})
 }
@@ -119,8 +125,12 @@ func (p *Pool) resting(t *target, now time.Time) bool {
 // success they keep their order, so that all of them get a turn.
 //
 // A target still rests after a creation that failed. A machine that was created
-// before does not prove that another one can be.
+// before does not prove that another one can be. One that is outdated proves nothing
+// about the targets that the set has now.
 func (p *Pool) succeeded(m *machine, now time.Time) {
+	if m.outdated() {
+		return
+	}
 	m.target.failures = 0
 	for _, t := range m.set.targets {
 		if !p.avoided(t, now) {
