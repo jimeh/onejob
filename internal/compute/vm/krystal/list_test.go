@@ -21,8 +21,13 @@ func otherConfig() string {
 // to it. All of them still have a host name of the compute config, and the
 // annotation by which the list is filtered.
 var otherMachines = map[string]func(*fakeVM){
-	"another group":  func(v *fakeVM) { v.group = "vmg_other" },
-	"no group":       func(v *fakeVM) { v.group = "" },
+	"another installation": func(v *fakeVM) {
+		v.group, v.annotations["onejob-installation"] = "vmg_other", otherInstallation
+	},
+	"no installation and no group": func(v *fakeVM) {
+		delete(v.annotations, "onejob-installation")
+		v.group = ""
+	},
 	"no name":        func(v *fakeVM) { delete(v.annotations, "onejob-name") },
 	"another config": func(v *fakeVM) { v.annotations["onejob-name"] = otherConfig() },
 	"another format": func(v *fakeVM) { v.annotations["onejob-name"] = "onejob-daemon" },
@@ -42,6 +47,87 @@ func TestListOnlyOwnMachines(t *testing.T) {
 		wantList(t, d, map[string]compute.State{
 			ours[0].hostname: compute.StateRunning, ours[1].hostname: compute.StateStopped,
 		})
+	})
+}
+
+// The pool deletes what List returns, so this decides which machines are deleted.
+func TestOwnership(t *testing.T) {
+	for name, tt := range map[string]struct {
+		configured   bool // the config has the group groupID
+		installation string
+		group        string
+		ours         bool
+	}{
+		"automatic, ours without a group":       {false, installation, "", true},
+		"automatic, ours in another group":      {false, installation, "vmg_other", true},
+		"automatic, of an older version":        {false, "", groupID, false},
+		"automatic, of another installation":    {false, otherInstallation, groupID, false},
+		"configured, ours without a group":      {true, installation, "", true},
+		"configured, ours in another group":     {true, installation, "vmg_other", true},
+		"configured, of an older version":       {true, "", groupID, true},
+		"configured, of a replaced key":         {true, otherInstallation, groupID, true},
+		"configured, of another installation":   {true, otherInstallation, "vmg_other", false},
+		"configured, older in another group":    {true, "", "vmg_other", false},
+		"configured, older one without a group": {true, "", "", false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				c, d := newCloud(t)
+				if !tt.configured {
+					d = c.driverWith(automatic())
+				}
+				m := c.add(newName(), "stopped", time.Hour)
+				m.group, m.annotations["onejob-installation"] = tt.group, tt.installation
+				if tt.installation == "" {
+					delete(m.annotations, "onejob-installation")
+				}
+				m.foreign = !tt.ours
+
+				want := map[string]compute.State{}
+				if tt.ours {
+					want[m.hostname] = compute.StateStopped
+				}
+				wantList(t, d, want)
+				err := d.Delete(limit(t, time.Minute), m.id)
+				if tt.ours && (err != nil || m.exists()) || !tt.ours && !errors.Is(err, errNotOurs) {
+					t.Errorf("Delete = %v, the machine exists: %v", err, m.exists())
+				}
+				warnings := 0
+				if !tt.ours && !tt.configured {
+					warnings = 1
+				}
+				c.wantLogged("level=WARN", warnings)
+			})
+		})
+	}
+}
+
+// Two installations can have a compute config with the same name by accident.
+func TestTwoInstallations(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		c, d := newAutomatic(t)
+		cfg := automatic()
+		cfg.Installation = otherInstallation
+		other := c.driverWith(cfg)
+		ours, theirs := create(t, d), create(t, other)
+		if c.vms[0].group == c.vms[1].group {
+			t.Errorf("both use the group %q", c.vms[0].group)
+		}
+		wantList(t, other, map[string]compute.State{theirs.Name: compute.StatePending})
+		if err := other.Delete(limit(t, time.Minute), ours.ID); !errors.Is(err, errNotOurs) {
+			t.Errorf("error = %v, want one that says that the machine is not theirs", err)
+		}
+
+		c.add(newName(), "started", time.Hour).annotations["onejob-installation"] = otherInstallation
+		for _, tt := range []struct {
+			wait     time.Duration
+			warnings int
+		}{{10 * time.Minute, 1}, {59 * time.Minute, 1}, {time.Minute, 2}} {
+			pass(tt.wait)
+			wantList(t, d, map[string]compute.State{ours.Name: compute.StateRunning})
+			c.wantLogged("installation="+otherInstallation+" count=2", tt.warnings)
+		}
+		c.wantLogged(theirs.Name, 2)
 	})
 }
 
@@ -414,7 +500,7 @@ func TestMachineTakenOverDuringCreate(t *testing.T) {
 
 		pass(time.Second)
 		clear(m.annotations)
-		m.group, m.hostname, m.foreign = "vmg_other", "renamed", true
+		m.hostname, m.foreign = "renamed", true
 		release := make(chan struct{})
 		c.intercept["trash"] = func(_ int, next exchange, _ *http.Request) (*http.Response, error) {
 			<-release

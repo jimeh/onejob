@@ -134,7 +134,8 @@ func newCallError(ctx context.Context, what string, err error) error {
 				break
 			}
 			refused = true
-			reason += ", check that the GitHub App is installed on the repository and may administrate it"
+			reason += ", check the client ID, the installation ID and the private key, and " +
+				"that the GitHub App is installed on the repository and may administrate it"
 		}
 	case isNetwork:
 		// Go puts what it got from the other side, or from a URL, in quotation marks.

@@ -42,6 +42,9 @@ const (
 	// annotationName holds the requested name. Unlike the host name, it stays the
 	// same if someone renames the machine.
 	annotationName = "onejob-name"
+	// annotationInstallation holds the tag of the installation. Machines of older
+	// versions do not have it.
+	annotationInstallation = "onejob-installation"
 )
 
 // These types leave out the user data and the initial root password, so that they
@@ -96,6 +99,15 @@ var (
 	errAnswer  = errors.New("unexpected answer")
 	errNotOurs = errors.New("the machine does not belong to this compute config")
 )
+
+// strangerError is errNotOurs for a machine with a name of this compute config.
+type strangerError struct {
+	name         string
+	installation string // empty if the machine has none
+}
+
+func (e *strangerError) Error() string { return errNotOurs.Error() }
+func (e *strangerError) Unwrap() error { return errNotOurs }
 
 // apiError is an answer of Krystal that says that a request failed.
 type apiError struct {
@@ -165,10 +177,16 @@ func (e *apiError) reasons() []string {
 	return nil
 }
 
-// isSafe reports whether a reason is one that is known not to quote the user data.
+// isSafe reports whether a reason is one that is known not to quote the user data. Some
+// quote a permalink or an ID.
 func isSafe(reason string) bool {
 	return slices.ContainsFunc([]string{
 		"Could not find suitable ", // such as a package
+		"Could not find network ",
+		"Could not find virtual machine group ",
+		"Network is not available in data center",
+		"Name has already been taken",
+		"Resource must exist",
 		"cloud-init user data can be no longer than ",
 		"Hostname (",
 	}, func(prefix string) bool { return strings.HasPrefix(reason, prefix) })
@@ -183,8 +201,19 @@ func isAnswer(err error, status int, code string) bool {
 // isRefusal reports whether Krystal answered that the request failed. A request beyond
 // the limit is none, because it can succeed later.
 func isRefusal(err error) bool {
+	_, ok := errors.AsType[*apiError](err)
+	return ok && !isTooMany(err)
+}
+
+// isTooMany reports whether the request exceeded the limit of requests.
+func isTooMany(err error) bool {
 	e, ok := errors.AsType[*apiError](err)
-	return ok && e.status != http.StatusTooManyRequests
+	return ok && e.status == http.StatusTooManyRequests
+}
+
+// isMissingScope reports whether the token does not allow the request.
+func isMissingScope(err error) bool {
+	return isAnswer(err, http.StatusForbidden, "scope_not_granted")
 }
 
 // isGone reports whether a machine does not exist, and isTrashed whether it is in
@@ -210,43 +239,58 @@ func change(method, path string, body any) *katapult.Request {
 func (d *Driver) call(
 	ctx context.Context, operation string, req *katapult.Request, answer any,
 ) error {
-	_, err := d.callUntil(ctx, ctx, operation, req, answer)
+	_, err := d.callAt(ctx, operation, req, answer)
 	return err
 }
 
-// callUntil is like call, but does not repeat the request after repeat has ended.
-// It returns the time of the answer by the clock of Krystal, or the zero Time if
-// the answer does not show it.
+// callAt is like call and also returns the time that send returns.
 //
 // A request is only repeated if it exceeded the limit of requests, because it
 // certainly had no effect then.
-func (d *Driver) callUntil(
-	ctx, repeat context.Context, operation string, req *katapult.Request, answer any,
+func (d *Driver) callAt(
+	ctx context.Context, operation string, req *katapult.Request, answer any,
 ) (time.Time, error) {
 	for delay := firstDelay; ; delay = min(2*delay, maxDelay) {
-		resp, err := d.client.Do(ctx, req, answer)
-		switch {
-		case resp == nil:
-			// The request may have reached Krystal or not.
-		case resp.StatusCode/100 != 2:
-			err = newAPIError(resp)
-		case err != nil:
-			err = errAnswer // The cause could quote the answer.
+		at, err := d.send(ctx, operation, req, answer)
+		if !isTooMany(err) {
+			return at, err
 		}
-		if resp != nil && resp.StatusCode == http.StatusTooManyRequests &&
-			wait(repeat, delay) == nil {
-			continue
+		if ended := wait(ctx, delay); ended != nil {
+			return time.Time{}, fmt.Errorf("%w: %w", err, ended)
 		}
-		switch {
-		case err == nil:
-			at, _ := http.ParseTime(resp.Header.Get("Date"))
-			return at, nil
-		case ctx.Err() != nil:
-			// The error does not always show that this is the reason.
-			return time.Time{}, fmt.Errorf("krystal: %s: %w: %w", operation, ctx.Err(), err)
-		}
-		return time.Time{}, fmt.Errorf("krystal: %s: %w", operation, err)
 	}
+}
+
+// send sends a request once. It returns the time of the answer by the clock of Krystal,
+// or the zero Time if the answer does not show it.
+//
+// It notes every change of a security group, before and after the request, because
+// nobody knows when in between it was made. It counts even if the answer is lost.
+func (d *Driver) send(
+	ctx context.Context, operation string, req *katapult.Request, answer any,
+) (time.Time, error) {
+	if req.Method != http.MethodGet && strings.Contains(req.URL.Path, pathSecurityGroups) {
+		d.noteChange()
+		defer d.noteChange()
+	}
+	resp, err := d.client.Do(ctx, req, answer)
+	switch {
+	case resp == nil:
+		// The request may have reached Krystal or not.
+	case resp.StatusCode/100 != 2:
+		err = newAPIError(resp)
+	case err != nil:
+		err = errAnswer // The cause could quote the answer.
+	}
+	switch {
+	case err == nil:
+		at, _ := http.ParseTime(resp.Header.Get("Date"))
+		return at, nil
+	case ctx.Err() != nil:
+		// The error does not always show that this is the reason.
+		return time.Time{}, fmt.Errorf("krystal: %s: %w: %w", operation, ctx.Err(), err)
+	}
+	return time.Time{}, fmt.Errorf("krystal: %s: %w", operation, err)
 }
 
 // wait returns an error if the context ends first.
@@ -258,11 +302,7 @@ func wait(ctx context.Context, d time.Duration) error {
 	return ctx.Err()
 }
 
-// list returns all pages of a list of the organization, which is under the key in
-// the answers. It fails if there are not as many entries as the first page said,
-// or if that did not say how many there are. An entry that disappears meanwhile can
-// move another one to a page that was read before. That stays unnoticed only if one
-// is added too.
+// list is pages for a list of the organization.
 func list[T any](
 	ctx context.Context, d *Driver, operation, path, key string, query url.Values,
 ) ([]T, error) {
@@ -270,13 +310,23 @@ func list[T any](
 		query = url.Values{}
 	}
 	query.Set("organization[id]", d.cfg.Organization)
+	return pages[T](ctx, d, operation, pathOrganization+path, key, query)
+}
+
+// pages returns all pages of a list, which is under the key in the answers. It fails
+// if there are not as many entries as the first page said, or if that did not say how
+// many there are. An entry that disappears meanwhile can move another one to a page
+// that was read before. That stays unnoticed only if one is added too.
+func pages[T any](
+	ctx context.Context, d *Driver, operation, path, key string, query url.Values,
+) ([]T, error) {
 	query.Set("per_page", "100")
 	var all []T
 	var total int
 	for page := 1; ; page++ {
 		query.Set("page", strconv.Itoa(page))
 		var answer map[string]json.RawMessage
-		err := d.call(ctx, operation, get(pathOrganization+path, query), &answer)
+		err := d.call(ctx, operation, get(path, query), &answer)
 		if err != nil {
 			return nil, err
 		}
@@ -342,7 +392,7 @@ func (d *Driver) machine(ctx context.Context, id string) (machine, error) {
 		Annotations    []annotation   `json:"annotations"`
 	}
 	began := time.Now()
-	at, err := d.callUntil(ctx, ctx, operation,
+	at, err := d.callAt(ctx, operation,
 		get(pathMachine, url.Values{"virtual_machine[id]": {id}}), &answer)
 	if err != nil {
 		return machine{}, err
@@ -354,15 +404,22 @@ func (d *Driver) machine(ctx context.Context, id string) (machine, error) {
 		answer.Annotations == nil {
 		return machine{}, fmt.Errorf("krystal: %s: %w", operation, errAnswer)
 	}
-	var name string
+	var name, installation string
 	for _, a := range answer.Annotations {
-		if a.Key == annotationName {
+		switch a.Key {
+		case annotationName:
 			name = a.Value
+		case annotationInstallation:
+			installation = a.Value
 		}
 	}
-	if !d.owns(v, name) {
+	if !d.owns(v, name, installation) {
 		d.disown(id)
-		return machine{}, fmt.Errorf("krystal: %w", errNotOurs)
+		err := errNotOurs
+		if compute.IsName(d.cfg.Name, name) {
+			err = &strangerError{name, installation}
+		}
+		return machine{}, fmt.Errorf("krystal: %w", err)
 	}
 	d.noteSeen(id, name)
 	if at.IsZero() {

@@ -176,8 +176,9 @@ func (p *Pool) waiting(q *queue) int {
 }
 
 // needed returns for how many jobs of the queue unused machines are kept, which is
-// how many waited at any time in the last minute. If fewer wait now, a job may have
-// ended whose machine still seems to cover another one, or more may wait again soon.
+// how many waited at any time in the last minute, without those that got a machine
+// since. If fewer wait now, a job may have ended whose machine still seems to cover
+// another one, or more may wait again soon.
 func (q *queue) needed() int {
 	if len(q.waited) == 0 {
 		return 0

@@ -44,9 +44,18 @@ func SetTag(jobsProvider, runnerSet string) string {
 	return tag(jobsProvider + "\x00" + runnerSet)
 }
 
+// InstallationTag returns the tag of a onejob installation, which its public SSH key
+// identifies: the 32 bytes of an Ed25519 key. It has 16 characters, because two
+// installations with the same tag would delete the machines of each other. Providers
+// mark machines with it, so it must stay compatible.
+func InstallationTag(publicKey []byte) string { return shorten(publicKey, 10) }
+
 // tag shortens a name to 8 characters that every service accepts in the name of a
 // machine.
-func tag(name string) string {
-	sum := sha256.Sum256([]byte(name))
-	return strings.ToLower(base32.StdEncoding.EncodeToString(sum[:5]))
+func tag(name string) string { return shorten([]byte(name), 5) }
+
+// shorten returns the start of a hash, with 8 characters for 5 bytes.
+func shorten(data []byte, bytes int) string {
+	sum := sha256.Sum256(data)
+	return strings.ToLower(base32.StdEncoding.EncodeToString(sum[:bytes]))
 }

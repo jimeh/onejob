@@ -110,7 +110,7 @@ func (cfg *Config) readCompute(name string, t table) {
 			Name:         name,
 			Token:        token,
 			Organization: t.text("organization", required),
-			Group:        t.text("group", required),
+			Group:        t.text("group", optional),
 			DataCenter:   t.text("data_center", required),
 			Network:      t.text("network", required),
 			Variants:     map[string]krystal.Variant{},

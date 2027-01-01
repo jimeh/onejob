@@ -89,17 +89,17 @@ func TestCreateRefusesBadRequest(t *testing.T) {
 
 // Without a security group, the machine would be open to the internet.
 func TestCreateChecksSecurityGroup(t *testing.T) {
-	other := map[string]any{"id": "sg_other", "associations": []string{"vmg_other"}}
-	ours := map[string]any{"id": "sg_test", "associations": []string{"vm_9", groupID}}
+	other := &fakeSecurityGroup{id: "sg_other", associations: []string{"vmg_other"}}
+	ours := &fakeSecurityGroup{id: "sg_test", associations: []string{"vm_9", groupID}}
 	for name, tt := range map[string]struct {
-		groups  []any
+		groups  []*fakeSecurityGroup
 		status  int // of the list, if it fails
 		created bool
 	}{
 		"none":               {nil, 0, false},
-		"of another group":   {[]any{other, other}, 0, false},
-		"on the second page": {[]any{other, ours}, 0, true},
-		"list fails":         {[]any{ours}, 503, false},
+		"of another group":   {[]*fakeSecurityGroup{other, other}, 0, false},
+		"on the second page": {[]*fakeSecurityGroup{other, ours}, 0, true},
+		"list fails":         {[]*fakeSecurityGroup{ours}, 503, false},
 	} {
 		t.Run(name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
@@ -271,8 +271,8 @@ func TestCreateTooManyRequests(t *testing.T) {
 			if !errors.Is(err, compute.ErrNotCreated) {
 				t.Errorf("error = %v, want ErrNotCreated", err)
 			}
-			if got := c.times("create", start); len(got) != 3 || got[2] != 15 {
-				t.Errorf("build requests after %v seconds, want 0, 5 and 15", got)
+			if got := c.times("create", start); len(got) != 4 || got[3] != 35 {
+				t.Errorf("build requests after %v seconds, want 0, 5, 15 and 35", got)
 			}
 			if got := time.Since(start); got > createTimeout-appearTime {
 				t.Errorf("Create took %v, although nothing more could be sent", got)
@@ -341,7 +341,9 @@ func TestCreateAfterBuildRequest(t *testing.T) {
 
 func TestCreateAnotherMachine(t *testing.T) {
 	for name, change := range map[string]func(*fakeVM){
-		"another group": func(v *fakeVM) { v.group = "vmg_other" },
+		"another installation": func(v *fakeVM) {
+			v.group, v.annotations["onejob-installation"] = "vmg_other", otherInstallation
+		},
 		// The compute config may have a machine with that name too.
 		"another name": func(v *fakeVM) { v.annotations["onejob-name"] = newName() },
 	} {

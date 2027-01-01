@@ -44,6 +44,9 @@ const (
 	maxSetupOutput = 1000
 )
 
+// DefaultPort is the port of the SSH server if the config has none.
+const DefaultPort = 22
+
 //go:embed machine/common.sh
 var commonProgram string
 
@@ -59,8 +62,7 @@ type Config struct {
 	// without a passphrase. It is never logged.
 	//
 	// It must stay the same. With a new key, onejob cannot reach any machine that
-	// already exists, and each of them stays until it stops or reaches the maximum
-	// lifetime.
+	// already exists, and the compute provider may not recognize them as its own.
 	Key string
 	// AllowedSources are the addresses from which onejob reaches the machines.
 	// The machines accept no other traffic from outside.
@@ -68,7 +70,7 @@ type Config struct {
 	// It is required, and a family without a prefix has no open port. To open the
 	// SSH port to everyone, use 0.0.0.0/0 and ::/0.
 	AllowedSources []netip.Prefix
-	// Port is the port of the SSH server on the machines. The default is 22.
+	// Port is the port of the SSH server on the machines. The default is DefaultPort.
 	Port uint16
 }
 
@@ -108,7 +110,7 @@ func New(cfg Config) (*Provider, error) {
 		return nil, fmt.Errorf("ssh: %w", err)
 	}
 	if cfg.Port == 0 {
-		cfg.Port = 22
+		cfg.Port = DefaultPort
 	}
 	return &Provider{
 		key:     key,

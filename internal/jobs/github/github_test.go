@@ -316,7 +316,7 @@ func TestRemoveRunner(t *testing.T) {
 		},
 		"another 404 for the runner": {
 			prepare: refuse("remove runner", http.StatusNotFound, `{"message":"Not Found"}`),
-			want:    "cannot remove the runner: HTTP 404, check that the GitHub App is installed",
+			want:    "cannot remove the runner: HTTP 404, check the client ID, the installation ID and the private key",
 		},
 		"another 404 for its name": {
 			prepare: refuse("get runner", http.StatusNotFound, "<html>"),
@@ -324,7 +324,7 @@ func TestRemoveRunner(t *testing.T) {
 		},
 		"no access": {
 			prepare: refuse("get registration", http.StatusForbidden, `{"message":"Not accessible"}`),
-			want:    "cannot look up the runner: HTTP 403, check that the GitHub App is installed", kept: true,
+			want:    "cannot look up the runner: HTTP 403, check the client ID, the installation ID and the private key", kept: true,
 		},
 		"another conflict": {
 			prepare: refuse("remove runner", http.StatusConflict, exception("OtherException")),

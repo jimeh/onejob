@@ -3,8 +3,12 @@ package daemon
 import (
 	"bytes"
 	"context"
+	"crypto/ed25519"
+	"encoding/pem"
 	"errors"
+	"io"
 	"log/slog"
+	"net/http"
 	"net/netip"
 	"os"
 	"path/filepath"
@@ -14,6 +18,8 @@ import (
 	"testing"
 	"testing/synctest"
 	"time"
+
+	gossh "golang.org/x/crypto/ssh"
 
 	"github.com/jimeh/onejob/internal/access/ssh"
 	"github.com/jimeh/onejob/internal/compute"
@@ -108,7 +114,7 @@ func newTestDaemon(
 			},
 		}
 	}
-	d, err := newDaemon(cfg, keyFile)
+	d, err := newDaemon(cfg, keyFile, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -235,9 +241,13 @@ func TestCannotLock(t *testing.T) {
 // Each problem names the part of the config that it is about.
 func TestNewShowsAllProblems(t *testing.T) {
 	_, err := New(config.Config{
-		SSH:     ssh.Config{Key: "canary", AllowedSources: []netip.Prefix{netip.MustParsePrefix("192.0.2.1/32")}},
-		Krystal: map[string]krystal.Config{"london": {}, "paris": {}},
-		GitHub:  map[string]github.Config{"personal": {}},
+		SSH: ssh.Config{Key: "canary", AllowedSources: []netip.Prefix{netip.MustParsePrefix("192.0.2.1/32")}},
+		// The last one has no problem, and must not get one from the bad key.
+		Krystal: map[string]krystal.Config{"london": {}, "paris": {}, "rome": {
+			Name: "rome", Token: "invented", Organization: "org_example", DataCenter: "uk-lon-01", Network: "uk-lon-01-public",
+		}},
+		GitHub: map[string]github.Config{"personal": {}},
+		Pool:   pool.Config{Compute: map[string]pool.Compute{"rome": {Max: 1}}},
 	}, slog.New(slog.DiscardHandler))
 	if err == nil {
 		t.Fatal("no error")
@@ -252,4 +262,102 @@ func TestNewShowsAllProblems(t *testing.T) {
 			t.Errorf("line %d = %s, want %s", i, line, want[i])
 		}
 	}
+}
+
+type roundTripper func(*http.Request) (*http.Response, error)
+
+func (f roundTripper) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+// Krystal answers only what the list of machines needs and what comes before the rule of
+// the security group. The pool must go on meanwhile, and onejob must still stop at once.
+func TestPrepareNextToPool(t *testing.T) {
+	public, key, err := ed25519.GenerateKey(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	block, err := gossh.MarshalPrivateKey(key, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	group := "onejob-" + compute.ConfigTag("london") + "-" + compute.InstallationTag(public)
+	const page = `"pagination":{"total_pages":0,"total":0}}`
+	answers := map[string]string{
+		"GET virtual_machines":        `{"virtual_machines":[],` + page,
+		"GET trash_objects":           `{"trash_objects":[],` + page,
+		"GET virtual_machine_groups":  `{"virtual_machine_groups":[]}`,
+		"POST virtual_machine_groups": `{"virtual_machine_group":{"id":"vmg_1"}}`,
+		"GET security_groups":         `{"security_groups":[],` + page,
+		"POST security_groups":        `{"security_group":{"id":"sg_1"}}`,
+		"GET rules":                   `{"security_group_rules":[],` + page,
+	}
+
+	synctest.Test(t, func(t *testing.T) {
+		var mu sync.Mutex
+		requests, bodies := map[string]int{}, map[string]string{}
+		usual := http.DefaultTransport
+		defer func() { http.DefaultTransport = usual }()
+		http.DefaultTransport = roundTripper(func(r *http.Request) (*http.Response, error) {
+			op := r.Method + " " + filepath.Base(r.URL.Path)
+			mu.Lock()
+			requests[op]++
+			if r.Body != nil {
+				body, _ := io.ReadAll(r.Body)
+				bodies[op] = string(body)
+			}
+			mu.Unlock()
+			answer, ok := answers[op]
+			if !ok {
+				<-r.Context().Done()
+				return nil, r.Context().Err()
+			}
+			return &http.Response{
+				StatusCode: http.StatusOK, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(answer)),
+			}, nil
+		})
+
+		var l logs
+		d, err := New(config.Config{
+			SSH: ssh.Config{
+				Key:            string(pem.EncodeToMemory(block)),
+				AllowedSources: []netip.Prefix{netip.MustParsePrefix("203.0.113.10/32")},
+			},
+			KeyFile: keyFile(t),
+			Krystal: map[string]krystal.Config{"london": {
+				Name: "london", Token: "invented", Organization: "org_example", DataCenter: "uk-lon-01", Network: "uk-lon-01-public",
+			}},
+			Pool: pool.Config{Compute: map[string]pool.Compute{"london": {Max: 1}}},
+		}, slog.New(slog.NewTextHandler(&l, nil)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		ctx, cancel := context.WithCancel(t.Context())
+		result := make(chan error, 1)
+		go func() { result <- d.Run(ctx) }()
+		time.Sleep(35 * time.Second)
+		synctest.Wait()
+
+		mu.Lock()
+		if got := requests["GET virtual_machines"]; got != 4 {
+			t.Errorf("%d lists of machines in 35 seconds, want 4", got)
+		}
+		for op, want := range map[string]string{
+			"POST virtual_machine_groups": `"name":"` + group + `"`,
+			"POST security_groups":        `"name":"` + group + `"`,
+			"POST rules":                  `"ports":"22","targets":["203.0.113.10/32"]`,
+		} {
+			if !strings.Contains(bodies[op], want) {
+				t.Errorf("%s has the body %s, want %s in it", op, bodies[op], want)
+			}
+		}
+		mu.Unlock()
+		if !strings.Contains(l.String(), "level=WARN") || !strings.Contains(l.String(), "compute=london") {
+			t.Errorf("the log does not say which compute config has a problem:\n%s", &l)
+		}
+
+		stopped := time.Now()
+		cancel()
+		if err := <-result; err != nil || time.Since(stopped) != 0 {
+			t.Errorf("error = %v after %v, want none and at once", err, time.Since(stopped))
+		}
+	})
 }
