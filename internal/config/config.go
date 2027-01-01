@@ -47,7 +47,16 @@ func Load(path string) (Config, []string, error) {
 		return Config{}, nil, err
 	}
 
-	r := &reader{file: path}
+	cfg, r := read(path, tree)
+	if r.inline {
+		r.checkMode(path, mode)
+	}
+	return cfg, r.warnings, errors.Join(r.problems...)
+}
+
+// read reads the content of the config file at path. The reader has the problems.
+func read(path string, tree any) (Config, *reader) {
+	r := &reader{file: path, known: map[string]bool{}}
 	cfg := Config{
 		KeyFile: path,
 		Krystal: map[string]krystal.Config{},
@@ -65,10 +74,7 @@ func Load(path string) (Config, []string, error) {
 	})
 	cfg.checkSources(r)
 	cfg.checkVariants(r)
-	if r.inline {
-		r.checkMode(path, mode)
-	}
-	return cfg, r.warnings, errors.Join(r.problems...)
+	return cfg, r
 }
 
 func (cfg *Config) readSSH(t table) {

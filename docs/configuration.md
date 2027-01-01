@@ -36,6 +36,39 @@ the line. Names, repositories and images can be in an error, as they are in the
 log. A private key as a name or in a setting for something else is an error that
 does not show it, and so is every other text with a line break.
 
+## Editors
+
+[onejob.schema.json](onejob.schema.json) is a JSON Schema for both formats. With
+it, an editor completes and describes the settings, and marks mistakes while you
+type. A comment in the first line of the config turns it on, as in both
+examples.
+
+For YAML, in editors that use the
+[YAML language server](https://github.com/redhat-developer/yaml-language-server),
+such as VS Code with the YAML extension of Red Hat:
+
+```yaml
+# yaml-language-server: $schema=https://raw.githubusercontent.com/jimeh/onejob/main/docs/onejob.schema.json
+```
+
+For TOML, in editors that use [Taplo](https://taplo.tamasfe.dev), such as VS
+Code with Even Better TOML:
+
+```toml
+#:schema https://raw.githubusercontent.com/jimeh/onejob/main/docs/onejob.schema.json
+```
+
+A setting with the name `$schema` is an error, like every unknown setting.
+
+The schema does not know every rule. For example, it accepts a target with a
+variant that does not exist. Only `onejob check` says whether a config is valid.
+
+In YAML, write whole numbers as plain digits. onejob also reads `1_000`, for
+example, but the YAML language server takes that for text and marks it.
+
+The messages of Taplo can quote a whole table, with a secret that is in it. Keep
+secrets in files if you use it where others see its output, such as in CI.
+
 ## Secrets
 
 There are three secrets: the SSH key, the token for Krystal and the private key

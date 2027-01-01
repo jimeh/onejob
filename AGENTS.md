@@ -17,6 +17,8 @@ it in the same change when behavior or a provider interface changes.
   import each other.
 - Before changing an interface, check that a CI system that is polled, such as
   GitLab, another cloud, or Kubernetes pods could still implement it.
+- A change of a setting changes `internal/config`, `docs/onejob.schema.json` and
+  `docs/configuration.md` together. Tests only compare the first two.
 
 ## Hazards
 
