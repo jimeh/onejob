@@ -171,12 +171,12 @@ begins once onejob stops. onejob does not watch the files, because it cannot
 know when someone is done with changing them.
 
 **Runner sets and limits.** They apply at once. If a `max` is lower, machines
-that are not needed are deleted and jobs are left to finish. A lower
-`max_lifetime` applies to existing machines, and is the only change that can
-interrupt a job. A runner set with a `max` that gets another compute config
-[waits](#restart) until that one was listed successfully. If its token is wrong,
-the whole set gets no machine until someone corrects the token or removes the
-target.
+that are not needed are deleted and jobs are left to finish. A `max` of 0
+[pauses](#pausing-a-compute-config) a compute config. A lower `max_lifetime`
+applies to existing machines, and is the only change that can interrupt a job. A
+runner set with a `max` that gets another compute config [waits](#restart) until
+that one was listed successfully. If its token is wrong, the whole set gets no
+machine until someone corrects the token or removes the target.
 
 **Machines that no queue got yet.** Each is replaced if a new machine of its
 runner set and variant would be different now: with another setup script, which
@@ -184,12 +184,14 @@ has the image of the runner, or with other settings of the variant or the
 compute config. Until such a machine is gone, it counts towards every `max`, but
 not as one to come for a job. If its runner is being prepared while the config
 changes, the runner is not started. A start that was sent already goes on. A
-machine whose target was removed from the runner set is deleted too.
+machine whose target was removed from the runner set is deleted too, and so is
+one whose compute config gets a `max` of 0, even if that is raised again at
+once.
 
 **Failures.** A change can be the fix for what failed. The pool therefore
 forgets the [failures](#choosing-a-target) of the targets of a compute config
-whose provider was replaced, and those of a runner set whose setup script
-changed.
+whose provider was replaced or whose `max` is 0, and those of a runner set whose
+setup script changed.
 
 **Compute configs.** If settings for Krystal, `allowed_sources` or `port`
 changed, a new provider [takes over](#taking-over-from-another-driver) the
@@ -226,7 +228,8 @@ be told apart.
 There are two kinds of limits:
 
 - Each compute config has a `max`. It is the number of its machines that may
-  exist in total.
+  exist in total. It can be 0, which [pauses](#pausing-a-compute-config) the
+  compute config.
 - A runner set can have a `max` too, over all its targets. Without one, only the
   compute configs limit it.
 
@@ -242,7 +245,9 @@ target = demand of all its queues + min
 Idle machines count towards every `max`, but are used first, so they do not
 reduce the number of concurrent jobs. At full load there are fewer than `min`
 idle machines. Machines that are not needed are deleted, those that still boot
-first.
+first. A `min` above the limits is an error. If a compute config of the runner
+set has a `max` of 0, only the `max` of the set counts for that, because nobody
+knows what the other one was before.
 
 The pool keeps idle and booting machines for as many jobs of a queue as waited
 at any time in the last minute, without those that got a machine since, even if
@@ -309,7 +314,8 @@ longer if its runner set has a better one, as described below.
 ### Choosing a target
 
 The targets of a runner set are tried in order. The next one is used if a target
-is full or does not work. A target does not work if
+is full or does not work. A target on a compute config with a `max` of 0 is left
+out, as if the set did not have it. A target does not work if
 
 - its compute service cannot list its machines at the moment, or
 - it failed: a machine could not be created there, disappeared or stopped before
@@ -390,14 +396,45 @@ An idle machine there is still used, because it can work although the service
 does not answer. If its runner does not start, the job gets another machine. All
 these machines count towards the limits until they are gone.
 
+### Pausing a compute config
+
+A compute config with a `max` of 0 is paused, for example because its service
+has a problem. Nothing is created there, and it is emptied as if all targets on
+it had been removed:
+
+- Jobs are left to finish. Machines that no queue got are deleted at once, also
+  those for `min`. They count towards every `max` until they are gone.
+- A machine that is being created is deleted once it is there. The job does not
+  wait for it, and gets a machine on the next target at once, unless the runner
+  set is at its own `max`.
+- If a creation that began before fails later, that does not count as a failure.
+
+The machines are listed as before, and the settings are still
+[checked](#checks-at-the-start), so that nothing has to be prepared once `max`
+is raised. The target then starts without the failures from before the pause.
+
+If all compute configs of a runner set are paused, its jobs wait. Its queues
+keep their place in the line and do not block others. The log has one warning
+for the runner set as soon as a job waits. After a start, this is not before the
+first lists have ended and the machines that were found have been checked,
+because the job may already have a machine. The warning is repeated after a
+restart, or if the set had a compute config in between that was not paused.
+
+Once no machine is left, the log says once that the compute config can be
+removed. This is not before `ready_timeout` after the start or after the last
+moment at which it could get a machine, which is usually the pause, because a
+machine can appear late. Raising `max` and setting it to 0 again starts that
+time again, but another change of the config does not.
+
 ### Capacity
 
 The pool also tells the jobs provider the **capacity** of each queue: how many
 jobs it may have, given the machines that other queues hold. This is the number
 of machines that the queue has, plus the places that are free on the compute
 configs of its runner set, up to the `max` of the set. A compute config that was
-never listed since onejob started does not count. Several queues can count on
-the same free place, so it is a hint and not a reservation.
+never listed since onejob started does not count, and one with a `max` of 0 has
+no free place. Several queues can count on the same free place, so it is a hint
+and not a reservation.
 
 Machines that are being deleted count as free, because a deletion usually ends
 before the next poll does. If it keeps failing, the capacity is too high until
@@ -567,7 +604,11 @@ after 1 minute. An unreachable service therefore delays a runner set without a
 `max` by at most 1 minute, and so does a machine that does not answer. If a
 machine with a job of the set is found later, the queue has one too many for a
 while, and the pool retires it. A runner set with a `max` waits until all of its
-services have answered.
+services have answered. This includes one with a `max` of 0, because its
+machines count towards the limit of the set. If that one cannot be listed after
+a restart, remove the target from the set, which can then have
+[too many machines](#rules) for a while. Once it was listed, it does not hold up
+the set anymore, even if its service fails later.
 
 The same applies after a [change of the config](#reading-the-config-again) for
 the compute configs that the runner set has then. If it loses one whose first
@@ -597,8 +638,9 @@ it:
   machines that still have a job count towards its `max`.
 - A compute config gets no new machines and is emptied. It is listed until it
   has no machine left, and for at least `ready_timeout`, because a machine can
-  appear late. The log then says so. If it is back before that, it goes on with
-  the machines that are left.
+  appear late. If the log said before that it can be removed, one more list that
+  begins after the removal is enough. The log then says that no machine is left.
+  If the config is back before that, it goes on with the machines that are left.
 
 **While onejob is down,** the next process does not know what was removed. If it
 was a repository, its runners are treated like all others that are found. If the
@@ -619,21 +661,32 @@ config, also while onejob runs, the machines belong to it again.
 A running onejob empties a compute config that is removed from its config. But
 after a restart, nothing lists the machines of a config that is not there. They
 would run and cost money until someone notices. onejob logs a warning when such
-a config is removed, and another one if it stops before the config is empty.
-Then put the config back until the log says that it can be removed, or delete
-its machines at the compute service.
+a config is removed, unless it was empty as described below, and another one if
+it stops before no machine is left. Then put the config back until the log says
+that it can be removed, or delete its machines at the compute service.
 
 To remove one so that a restart or a crash in between does no harm:
 
-1. Remove the config from all runner sets, but keep the config itself. The pool
-   creates nothing there, and goes on deleting machines that are done.
+1. Set its `max` to 0, [apply](#reading-the-config-again) that, and keep
+   everything else. This [pauses](#pausing-a-compute-config) the config.
 2. Wait until the log says that the config can be removed. This happens once no
    machine is left, and not earlier than `ready_timeout` after the start or the
    first step, which is 10 minutes by default.
 3. If an earlier process was killed while it created a machine, look at the
    compute service. That machine may still appear later.
-4. Remove the config. What it made for itself at the service stays, such as the
-   [groups at Krystal](#groups).
+4. Remove the config and all targets on it in one change, because a target on a
+   config that is not there is an error. What it made for itself at the service
+   stays, such as the [groups at Krystal](#groups).
+5. Keep its token valid until the log says that the config has no machine left,
+   which is a few seconds later. onejob lists the machines once more.
+
+Step 4 needs a config that is valid without it. A runner set needs another
+target or goes too, a jobs provider needs a runner set, and `min` must fit the
+limits that are left. At least one compute config must stay, so the last one
+keeps its `max` of 0, or onejob is stopped.
+
+A compute config that no runner set uses is emptied in the same way, whatever
+its `max` is.
 
 A variant can be removed as soon as no runner set uses it, because the pool does
 not need it for machines that exist.
@@ -1411,7 +1464,7 @@ are up to the operator.
 
 A wrong setting would otherwise only show when the first job needs a machine.
 When onejob starts, or when the settings of a compute config change, the
-provider therefore prepares the groups and also checks that
+provider therefore prepares the groups, whatever `max` is, and also checks that
 
 - the data center exists,
 - the organization exists and has the network, in this data center,

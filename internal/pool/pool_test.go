@@ -24,15 +24,32 @@ func TestNew(t *testing.T) {
 		"min on two configs":  {setTo(RunnerSet{Min: 3, Targets: on("one", "two")}), ""},
 		"two variants of one": {setTo(RunnerSet{Targets: on("one/a", "one/b")}), ""},
 
-		"no max":            {func(c *Config) { c.Compute["one"] = Compute{} }, "max is 0"},
-		"negative max":      {setTo(RunnerSet{Max: -1, Targets: on("one")}), "max is -1"},
-		"negative min":      {setTo(RunnerSet{Min: -1, Targets: on("one")}), "min is -1"},
-		"min above max":     {setTo(RunnerSet{Min: 2, Max: 1, Targets: on("one", "two")}), "min is 2"},
-		"min above configs": {setTo(RunnerSet{Min: 2, Targets: on("one/a", "one/b")}), "min is 2"},
-		"no target":         {setTo(RunnerSet{}), "no target"},
-		"unknown target":    {setTo(RunnerSet{Targets: on("three")}), `no compute config "three"`},
-		"no variant":        {setTo(RunnerSet{Targets: []Target{{Compute: "one"}}}), "no variant"},
-		"repeated target":   {setTo(RunnerSet{Targets: on("one", "two", "one")}), "one/small is repeated"},
+		"min on paused configs": {func(c *Config) {
+			c.Compute["one"], c.Compute["two"] = Compute{}, Compute{}
+			setTo(RunnerSet{Min: 3, Targets: on("one", "two")})(c)
+		}, ""},
+		"min on a paused config and another": {func(c *Config) {
+			c.Compute["one"] = Compute{}
+			setTo(RunnerSet{Min: 3, Targets: on("one", "two")})(c)
+		}, ""},
+		"min above max, on a paused config": {func(c *Config) {
+			c.Compute["one"] = Compute{}
+			setTo(RunnerSet{Min: 2, Max: 1, Targets: on("one", "two")})(c)
+		}, "min is 2"},
+		"min above configs, and another one is paused": {func(c *Config) {
+			c.Compute["two"] = Compute{}
+			setTo(RunnerSet{Min: 2, Targets: on("one")})(c)
+		}, "min is 2"},
+
+		"negative max of a config": {func(c *Config) { c.Compute["one"] = Compute{Max: -1} }, "max is -1"},
+		"negative max":             {setTo(RunnerSet{Max: -1, Targets: on("one")}), "max is -1"},
+		"negative min":             {setTo(RunnerSet{Min: -1, Targets: on("one")}), "min is -1"},
+		"min above max":            {setTo(RunnerSet{Min: 2, Max: 1, Targets: on("one", "two")}), "min is 2"},
+		"min above configs":        {setTo(RunnerSet{Min: 2, Targets: on("one/a", "one/b")}), "min is 2"},
+		"no target":                {setTo(RunnerSet{}), "no target"},
+		"unknown target":           {setTo(RunnerSet{Targets: on("three")}), `no compute config "three"`},
+		"no variant":               {setTo(RunnerSet{Targets: []Target{{Compute: "one"}}}), "no variant"},
+		"repeated target":          {setTo(RunnerSet{Targets: on("one", "two", "one")}), "one/small is repeated"},
 
 		"config without a name": {func(c *Config) { c.Compute[""] = Compute{Max: 1} }, "name is empty"},
 		"provider without a name": {

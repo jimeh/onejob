@@ -196,6 +196,11 @@ func TestValid(t *testing.T) {
 			"jobs = {}\n" + minimalTOML[:strings.Index(minimalTOML, "[jobs")],
 			func(c Config) bool { return len(c.GitHub) == 0 && len(c.Pool.Compute) == 1 },
 		},
+		"max of 0": {
+			replace(t, minimalYAML, "max: 8 => max: 0"),
+			replace(t, minimalTOML, "max = 8 => max = 0"),
+			func(c Config) bool { return c.Pool.Compute["london"].Max == 0 },
+		},
 		"no group": {
 			replace(t, minimalYAML, "      group: vmgrp_example\n => "),
 			replace(t, minimalTOML, "group = \"vmgrp_example\"\n => "),
@@ -248,7 +253,7 @@ func TestValid(t *testing.T) {
 var lineNumber = regexp.MustCompile(`line [0-9]+:`)
 
 func TestProblems(t *testing.T) {
-	const number, atLeast1 = "must be a whole number", "must be a whole number of at least 1"
+	const number, atLeast0 = "must be a whole number", "must be a whole number of at least 0"
 	const text, duration = "must be text", "must be a duration"
 	for name, tt := range map[string]struct {
 		yaml, toml string // changes of the minimal configs, or empty
@@ -307,20 +312,20 @@ func TestProblems(t *testing.T) {
 			"jobs:\n => ssh: {}\njobs:\n", "[jobs.personal.github] => [ssh]\n[jobs.personal.github]", "FILE: line N: a setting is there twice",
 		},
 
-		"a float":        {"max: 8 => max: 8.0", "max = 8 => max = 8.0", "compute.london.max: " + atLeast1},
-		"a large number": {"max: 8 => max: 99999999999999999999", "", "compute.london.max: " + atLeast1},
+		"a float":        {"max: 8 => max: 8.0", "max = 8 => max = 8.0", "compute.london.max: " + atLeast0},
+		"a large number": {"max: 8 => max: 99999999999999999999", "", "compute.london.max: " + atLeast0},
 		"text as a number": {
-			`max: 8 => max: "canary"`, `max = 8 => max = "canary"`, "compute.london.max: " + atLeast1,
+			`max: 8 => max: "canary"`, `max = 8 => max = "canary"`, "compute.london.max: " + atLeast0,
 		},
-		"a boolean as a number": {"max: 8 => max: true", "max = 8 => max = true", "compute.london.max: " + atLeast1},
-		"max of 0":              {"max: 8 => max: 0", "max = 8 => max = 0", "compute.london.max: " + atLeast1},
+		"a boolean as a number": {"max: 8 => max: true", "max = 8 => max = true", "compute.london.max: " + atLeast0},
+		"a negative max":        {"max: 8 => max: -1", "max = 8 => max = -1", "compute.london.max: " + atLeast0},
 		"max of 0 in a set": {
 			"        targets: =>         max: 0\n        targets:", "targets = => max = 0\ntargets =",
-			"jobs.personal.runner_sets.linux.max: " + atLeast1,
+			"jobs.personal.runner_sets.linux.max: " + number + " of at least 1",
 		},
 		"a negative min": {
 			"        targets: =>         min: -1\n        targets:", "targets = => min = -1\ntargets =",
-			"jobs.personal.runner_sets.linux.min: " + number + " of at least 0",
+			"jobs.personal.runner_sets.linux.min: " + atLeast0,
 		},
 		"port 0": {
 			"  allowed_sources =>   port: 0\n  allowed_sources", "allowed_sources => port = 0\nallowed_sources",
@@ -330,7 +335,7 @@ func TestProblems(t *testing.T) {
 			"  allowed_sources =>   port: 65536\n  allowed_sources", "allowed_sources => port = 65536\nallowed_sources",
 			"ssh.port: " + number + " from 1 to 65535",
 		},
-		"null as a value": {"max: 8 => max:", "", "compute.london.max: " + atLeast1},
+		"null as a value": {"max: 8 => max:", "", "compute.london.max: " + atLeast0},
 		"null as a table": {"jobs: => pool:\njobs:", "", "pool: must be a table, which is a mapping in YAML"},
 		"a secret as a table": {
 			"small: {package: example-small, disk_template: ubuntu} => small: canary",

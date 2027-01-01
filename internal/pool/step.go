@@ -23,6 +23,7 @@ func (p *Pool) step(ctx context.Context, now time.Time) {
 	p.assign(ctx, now)
 	p.shrink(now)
 	p.grow(ctx, now)
+	p.warnPaused()
 
 	for _, m := range p.machines {
 		if !m.due(now) {
@@ -339,6 +340,21 @@ func (p *Pool) grow(ctx context.Context, now time.Time) {
 			good, old, recent := p.usable(s, now)
 			return create(s, [][]*target{good, old, recent}[i])
 		})
+	}
+}
+
+// warnPaused says once for a runner set that its jobs wait because all of its compute
+// configs are paused. A job that seems to wait may already have a machine that was not
+// found or checked yet.
+func (p *Pool) warnPaused() {
+	for _, s := range p.sets {
+		if s.warned || !s.paused() || s.unanswered() || p.unchecked(s) ||
+			!slices.ContainsFunc(p.queues, func(q *queue) bool { return q.set == s && q.place != 0 }) {
+			continue
+		}
+		s.warned = true
+		p.log.Warn("jobs wait because all compute configs of their runner set have a max of 0",
+			"jobs", s.provider, "runner_set", s.name)
 	}
 }
 

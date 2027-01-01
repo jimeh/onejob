@@ -1476,8 +1476,9 @@ func TestTimeouts(t *testing.T) {
 }
 
 // TestChurn runs many jobs while calls are slow and fail at random, services go
-// down, and onejob restarts now and then. In some runs the config changes too. The fake
-// world checks the rules, and in the end every job must have run.
+// down, and onejob restarts now and then. One service is paused all the time. In some runs
+// the config changes too. The fake world checks the rules, and in the end every job must
+// have run.
 func TestChurn(t *testing.T) {
 	for seed := range uint64(60) {
 		synctest.Test(t, func(t *testing.T) { churn(t, seed, seed >= 30) })
@@ -1487,15 +1488,19 @@ func TestChurn(t *testing.T) {
 func churn(t *testing.T, seed uint64, changes bool) {
 	t.Logf("seed %d", seed)
 	w := newWorld(t, Config{
-		Compute: map[string]Compute{"one": {Max: 3}, "two": {Max: 2}, "three": {Max: 1}},
+		Compute: map[string]Compute{"one": {Max: 3}, "two": {Max: 2}, "three": {Max: 1}, "paused": {}},
 		Jobs: map[string]Jobs{
 			"ci": {RunnerSets: map[string]RunnerSet{
-				"set":    {Min: 1, Targets: on("one", "two/small", "two/large")},
-				"capped": {Max: 2, Targets: on("two", "one")},
+				"set":    {Min: 1, Targets: on("paused", "one", "two/small", "two/large")},
+				"capped": {Max: 2, Targets: on("two", "paused", "one")},
 			}},
 			"gitlab": {RunnerSets: map[string]RunnerSet{"set": {Targets: on("one", "three")}}},
 		},
 	})
+	w.add("unused", onService("paused", func(*vm) {}))
+	w.add("waits", onService("paused", withRunner("capped:a", false)))
+	w.add("busy", onService("paused", withRunner("a", true)))
+	services := slices.Sorted(maps.Keys(w.cfg.Compute))
 	rng := rand.New(rand.NewPCG(seed, 0))
 	chance := func(percent int) bool { return rng.IntN(100) < percent }
 	down := map[string]bool{}
@@ -1541,7 +1546,7 @@ func churn(t *testing.T, seed uint64, changes bool) {
 		}
 		w.mu.Lock()
 		restart := chance(3)
-		for _, service := range []string{"one", "two", "three"} {
+		for _, service := range services {
 			// A service that is down is back after 100 seconds on average.
 			if down[service] && chance(5) || !down[service] && chance(1) {
 				down[service] = !down[service]
@@ -1558,7 +1563,7 @@ func churn(t *testing.T, seed uint64, changes bool) {
 					w.setup(set, fmt.Sprint(turn))
 				}
 			}
-			for _, service := range []string{"one", "two", "three"} {
+			for _, service := range services {
 				w.versions[service] = changing.IntN(2)
 			}
 			w.mustReconfigure(p, func(cfg *Config) { partOf(full, cfg, changing) })
@@ -1606,6 +1611,7 @@ func churn(t *testing.T, seed uint64, changes bool) {
 	}
 	pass(15 * time.Minute)
 	w.want("after all jobs", "-")
+	w.wantAt("after all jobs", "paused")
 	if changes && changed < 5 {
 		t.Errorf("the config changed %d times, want it more often", changed)
 	}
@@ -1617,7 +1623,7 @@ func partOf(full Config, cfg *Config, rng *rand.Rand) {
 	cfg.Compute, cfg.Jobs = maps.Clone(full.Compute), map[string]Jobs{}
 	for _, service := range slices.Sorted(maps.Keys(cfg.Compute)) {
 		c := cfg.Compute[service]
-		c.Max = 1 + rng.IntN(c.Max)
+		c.Max = rng.IntN(c.Max + 1)
 		c.Variants = map[string]string{"small": fmt.Sprint(rng.IntN(2))}
 		cfg.Compute[service] = c
 	}
@@ -1628,13 +1634,16 @@ func partOf(full Config, cfg *Config, rng *rand.Rand) {
 		sets := map[string]RunnerSet{}
 		for _, name := range slices.Sorted(maps.Keys(full.Jobs[provider].RunnerSets)) {
 			s := full.Jobs[provider].RunnerSets[name]
-			s.Min = 0
 			s.Targets = slices.DeleteFunc(slices.Clone(s.Targets), func(t Target) bool {
 				_, exists := cfg.Compute[t.Compute]
 				// A set that loses a target on a service that was never listed can exceed
 				// its maximum, by a restart or by a change, see the design.
 				return !exists || s.Max == 0 && chance(20)
 			})
+			// With a service that is paused, a min is valid whatever the limits are.
+			if !slices.ContainsFunc(s.Targets, func(t Target) bool { return cfg.Compute[t.Compute].Max == 0 }) {
+				s.Min = 0
+			}
 			if len(s.Targets) > 0 && chance(80) {
 				sets[name] = s
 			}

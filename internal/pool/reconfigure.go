@@ -90,7 +90,11 @@ func (p *Pool) apply(cfg Config, services []*service, sets []*set) {
 		}
 		services = append(services, s)
 		if !s.removed {
-			s.removed, s.used, s.drained, s.since = true, false, false, now
+			s.removed, s.used, s.since = true, false, now
+			s.drained = s.drained && p.count(at(s)) == 0
+			if s.drained {
+				continue // The log said that it can be removed.
+			}
 			p.log.Warn("a compute config was removed: its machines are deleted once they are done, "+
 				"but after a restart onejob only finds them if the config is back",
 				"compute", s.name, "machines", p.count(at(s)))
@@ -147,7 +151,7 @@ func (p *Pool) updateService(s, n *service) {
 			}
 		}
 	}
-	if s.used || n.used || s.removed {
+	if s.used && !s.paused() || n.used && !n.paused() || s.removed {
 		s.since, s.drained = n.since, false
 	}
 	s.provider, s.max, s.createTimeout = n.provider, n.max, n.createTimeout
@@ -155,12 +159,14 @@ func (p *Pool) updateService(s, n *service) {
 }
 
 // update takes over the settings of another set with the same name. Targets that did not
-// change stay the same objects, so that their machines can be used.
+// change stay the same objects, so that their machines can be used. Those on a service
+// that is paused do not, so that no machine from before is used if that ends soon.
 func (s *set) update(n *set) {
 	if s.setupScript == n.setupScript {
 		for i, t := range n.targets {
 			same := slices.IndexFunc(s.targets, func(old *target) bool {
-				return old.service == t.service && old.variant == t.variant && old.description == t.description
+				return old.service == t.service && old.variant == t.variant &&
+					old.description == t.description && !t.service.paused()
 			})
 			if same >= 0 {
 				n.targets[i] = s.targets[same]
@@ -172,6 +178,10 @@ func (s *set) update(n *set) {
 	s.jobs, s.min, s.max = n.jobs, n.min, n.max
 	s.targets, s.services, s.setupScript = n.targets, n.services, n.setupScript
 	s.removed = false
+	s.warned = s.warned && s.paused()
+	if slices.ContainsFunc(s.services, (*service).paused) {
+		s.failedAt = time.Time{} // It may be from a target that was replaced.
+	}
 }
 
 // warnRemoved names the compute configs that the next process does not know although

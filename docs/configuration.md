@@ -31,8 +31,9 @@ changes nothing. The log says which settings changed, or what is wrong.
   are.
 - A lower `max_lifetime` also applies to machines that exist, so it can end jobs
   that run.
-- A compute config that you remove is emptied while onejob runs, but not after a
-  restart. Read [Several compute configs](#several-compute-configs) first.
+- To pause a compute config, or before you remove it, set its `max` to 0. One
+  that you remove is emptied while onejob runs, but not after a restart. Read
+  [Several compute configs](#several-compute-configs) first.
 
 [Reading the config again](design.md#reading-the-config-again) has the details.
 
@@ -169,6 +170,12 @@ least one is required.
 Each machine runs one job, so `max` also limits the jobs that run at the same
 time, and what they can cost. Machines count until they are deleted.
 
+A `max` of 0 [pauses](design.md#pausing-a-compute-config) the compute config.
+onejob creates nothing there, lets jobs finish and deletes all other machines.
+Jobs use the next target of their runner set, or wait until you raise `max` if
+there is none. The settings at Krystal are still checked, so you can also add a
+new compute config with a `max` of 0 to check them first.
+
 ### `compute.NAME.krystal`
 
 | Setting               | Default  | Meaning                                                         |
@@ -196,14 +203,23 @@ it while there are machines.
 There can be several, also in the same organization. Two of them must never have
 the same `group`.
 
-To remove one, first remove it from all runner sets, and wait until the log says
-that it can be removed. If you remove it at once, onejob deletes its machines as
-long as it runs. But after a restart or a crash, nothing deletes them, and they
-stay and cost money. The token must also stay valid until the log says that the
-compute config has no machine left. See
-[Removing a compute config](design.md#removing-a-compute-config). The last one
-can be emptied with `jobs: {}`, which is `jobs = {}` in TOML. Leaving `jobs` out
-is an error.
+To remove one, first set its `max` to 0, and wait until the log says that it can
+be removed. Then remove it together with all targets on it. If you remove it at
+once, onejob deletes its machines as long as it runs. But after a restart or a
+crash, nothing deletes them, and they stay and cost money. The token must also
+stay valid until the log says that the compute config that was removed has no
+machine left. After the steps above, that only takes a few seconds.
+
+The config must be valid without it:
+
+- A runner set that has no other target goes too, and so does a jobs provider
+  without a runner set. Write `jobs: {}` if none is left, or `jobs = {}` in
+  TOML.
+- Each `min` must fit the limits that are left.
+- At least one compute config must stay. Leave the last one at a `max` of 0, or
+  stop onejob.
+
+See [Removing a compute config](design.md#removing-a-compute-config).
 
 ## `jobs`
 
@@ -309,12 +325,17 @@ room and works, and goes on to the next one otherwise. See
 [Choosing a target](design.md#choosing-a-target).
 
 Without a `max`, only the compute configs limit the runner set. A `max` of 0 is
-an error. `min` cannot be higher than the machines that the limits allow.
+an error. `min` cannot be higher than the machines that the limits allow. While
+one of the compute configs of the runner set has a `max` of 0, only the `max` of
+the runner set limits `min`, so you can pause one without a change of `min`.
 
 A runner set with a `max` gets no machine until onejob has listed the machines
 of each of its compute configs once, because some of them may belong to the set.
 This also applies if you add a target while onejob runs. If the token of that
 compute config is wrong, the whole runner set waits. Correct the token, or
-remove the target again.
+remove the target again. A `max` of 0 for the compute config does not help if it
+was never listed since onejob started, because its machines are unknown. If you
+remove the target then, the runner set can exceed its `max` until the jobs that
+still run there have ended.
 
 [Setup of a machine](design.md#setup-of-a-machine) says what an image needs.

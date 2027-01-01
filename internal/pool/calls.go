@@ -36,16 +36,21 @@ func (p *Pool) list(ctx context.Context, s *service) {
 	})
 }
 
-// noteEmpty notes that a compute config that no runner set uses has no machine left. It
-// says so once, or forgets the config if that was removed. A machine that was requested
-// right before the config was not used anymore can appear late, and so can one that an
-// earlier process requested right before it was killed.
+// noteEmpty notes that a compute config that is paused or that no runner set uses has no
+// machine left. It says so once, or forgets the config if that was removed. A machine that
+// was requested right before that can appear late, and so can one that an earlier process
+// requested right before it was killed. If the log had said so before the config was
+// removed, one more list is enough, but not one that began before the removal.
 func (p *Pool) noteEmpty(s *service, began time.Time) {
 	since := s.since
 	if p.started.After(since) {
 		since = p.started
 	}
-	if s.used || s.drained || p.count(at(s)) > 0 || began.Sub(since) < p.cfg.ReadyTimeout {
+	wait := p.cfg.ReadyTimeout
+	if s.removed && s.drained {
+		wait = 0
+	}
+	if s.used && !s.paused() || s.drained && !s.removed || p.count(at(s)) > 0 || began.Sub(since) < wait {
 		return
 	}
 	if s.removed {
@@ -54,6 +59,11 @@ func (p *Pool) noteEmpty(s *service, began time.Time) {
 		return
 	}
 	s.drained = true
+	if s.used {
+		p.log.Info("this compute config has a max of 0 and no machine left, "+
+			"so it can be removed together with all targets on it", "compute", s.name)
+		return
+	}
 	p.log.Info("no runner set uses this compute config, and it has no machine left, "+
 		"so it can be removed", "compute", s.name)
 }
@@ -250,14 +260,14 @@ func (p *Pool) newRunner(ctx context.Context, m *machine, q *queue) {
 		// This took a while. The machine was not looked at since, a List may have found
 		// others that have a job, and the config may have changed.
 		reason := p.unusable(m, time.Now())
-		if m.outdated() {
-			reason = configChanged
-		}
 		if m.set.max > 0 && m.set.unseen() {
 			reason = "its runner set may already have the maximum number of machines"
 		}
 		if p.taken(at(m.service)) > m.service.max || m.set.max > 0 && p.taken(of(m.set)) > m.set.max {
 			reason = "other machines already have the maximum number of jobs"
+		}
+		if m.outdated() {
+			reason = configChanged
 		}
 		if reason != "" {
 			m.discard(reason)
