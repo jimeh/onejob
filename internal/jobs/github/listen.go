@@ -3,6 +3,7 @@ package github
 import (
 	"context"
 	"errors"
+	"sync"
 	"time"
 
 	"github.com/actions/scaleset"
@@ -37,6 +38,10 @@ const (
 	rateLimitDelay = time.Minute
 	maxDelay       = time.Hour
 
+	// groupCheckDelay is the time between two attempts to find out whether public
+	// repositories can use the runner group.
+	groupCheckDelay = 15 * time.Minute
+
 	// keepDemand is how long the demand of a queue is trusted without an answer
 	// from GitHub.
 	keepDemand = 5 * time.Minute
@@ -54,13 +59,16 @@ func (p *Provider) Run(ctx context.Context, pool jobs.Pool) error {
 		return errors.New("github: Run was called before")
 	}
 	w := &workers{provider: p, pool: pool, running: map[jobs.Queue]*running{}}
-	if !p.discover {
+	if p.discover == "" {
+		if p.organization != "" {
+			p.log.Info("serving an organization", "organization", p.organization)
+		}
 		w.update(ctx)
 		<-ctx.Done()
 	} else {
 		d := &discovery{
 			Provider: p,
-			client:   p.newClient(),
+			api:      p.newAPI("", ""),
 			absent:   map[string]bool{},
 			numbers:  numbers{served: -1},
 		}
@@ -158,10 +166,14 @@ type worker struct {
 	answered time.Time
 	// reported is true while the pool has a demand from this worker.
 	reported bool
-	backoff  backoff
+	// check runs beside the sessions, and the first one starts it.
+	check      sync.WaitGroup
+	startCheck sync.Once
+	backoff    backoff
 }
 
 func (w *worker) run(ctx context.Context) {
+	defer w.check.Wait()
 	for ctx.Err() == nil {
 		session, err := w.open(ctx)
 		conflict := errors.Is(err, errConflict)
@@ -189,7 +201,14 @@ func (w *worker) run(ctx context.Context) {
 // open opens a session and reports its demand. After an error, there is a session
 // to close if it is not nil.
 func (w *worker) open(ctx context.Context) (*scaleset.MessageSessionClient, error) {
-	scaleSet, err := w.scaleSet(ctx, callTimeout)
+	group, err := w.groupID(ctx, callTimeout)
+	if err != nil {
+		return nil, err
+	}
+	if w.organization != "" {
+		w.startCheck.Do(func() { w.check.Go(func() { w.checkGroup(ctx, group) }) })
+	}
+	scaleSet, err := w.scaleSet(ctx, callTimeout, group)
 	if err != nil {
 		return nil, err
 	}
@@ -198,7 +217,7 @@ func (w *worker) open(ctx context.Context) (*scaleset.MessageSessionClient, erro
 			func(ctx context.Context) (*scaleset.RunnerScaleSet, error) {
 				return w.client.CreateRunnerScaleSet(ctx, &scaleset.RunnerScaleSet{
 					Name:          w.id.RunnerSet,
-					RunnerGroupID: runnerGroup,
+					RunnerGroupID: group,
 					// The image decides the version of the runner.
 					RunnerSetting: scaleset.RunnerSetting{DisableUpdate: true},
 				})
@@ -223,6 +242,34 @@ func (w *worker) open(ctx context.Context) (*scaleset.MessageSessionClient, erro
 	w.reported = true
 	w.pool.SetDemand(w.id, statistics.TotalAssignedJobs)
 	return session, nil
+}
+
+// checkGroup warns if public repositories can use the runners. It does not keep them
+// from doing so: an owner of the organization has allowed it on purpose, and can do
+// that after any check. It tries until it knows or ctx ends.
+//
+// It does not use the client of the library, because a session would then have to wait
+// while this waits for a token.
+func (q *queue) checkGroup(ctx context.Context, group int) {
+	for ctx.Err() == nil {
+		public, err := q.groupIsPublic(ctx, group)
+		if ctx.Err() != nil {
+			return
+		}
+		if err == nil {
+			if public {
+				q.log.Warn("public repositories can use the runner group, so a workflow in a change that "+
+					"a stranger proposes may run on a machine", "runner_group_id", group)
+			}
+			return
+		}
+		q.log.Warn("cannot find out whether public repositories can use the runner group", "error", err)
+		delay := groupCheckDelay
+		if e, ok := errors.AsType[*callError](err); ok {
+			delay = max(delay, e.pause())
+		}
+		sleepUntil(ctx, time.Now().Add(delay))
+	}
 }
 
 // listen polls until something fails.

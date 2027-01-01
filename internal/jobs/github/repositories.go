@@ -1,13 +1,11 @@
 package github
 
 import (
-	"bytes"
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 	"time"
@@ -18,7 +16,6 @@ import (
 )
 
 const (
-	apiHost = "api.github.com"
 	// pageSize is the largest one that GitHub allows.
 	pageSize = 100
 	// manyQueues is how many queues can get new tokens at once without reaching a
@@ -26,9 +23,10 @@ const (
 	manyQueues = 60
 )
 
-// repository is one that is or was served, or that the installation has access to.
-// It stays the same one when its name changes.
-type repository struct {
+// scope is what the runners of a queue are registered for. It is a repository that is
+// or was served, or that the installation has access to, or the only organization. A
+// repository stays the same scope when its name changes.
+type scope struct {
 	id       int64  // at GitHub, or 0 without Discover, because it is not known
 	name     string // of its queues
 	fullName string // as GitHub or the configuration spells it
@@ -46,83 +44,93 @@ func queueName(fullName string, id int64) string {
 	return strings.ToLower(fullName) + "#" + strconv.FormatInt(id, 10)
 }
 
-// find returns the repository of a queue, or nil if there is none. The name can be
+// organizationQueueName returns the name of the queues of an organization. Another
+// group has other scale sets, so its queues must not be mistaken for the same ones.
+// The name has no slash, unlike that of a repository.
+func organizationQueueName(organization, group string) string {
+	name := strings.ToLower(organization)
+	if group != "" {
+		name += "@" + url.PathEscape(strings.ToLower(group))
+	}
+	return name
+}
+
+// find returns the scope of a queue, or nil if there is none. The name can be
 // forged, so it is only compared with what GitHub or the configuration named. It
 // needs the lock.
-func (p *Provider) find(queue string) *repository {
-	if !p.discover {
-		return p.repositories[queue]
+func (p *Provider) find(queue string) *scope {
+	if p.discover == "" {
+		return p.scopes[queue]
 	}
 	_, id, _ := strings.CutLast(queue, "#")
-	return p.repositories[id]
+	return p.scopes[id]
 }
 
-// queue returns a queue of a repository under its current name. It needs the lock.
-func (p *Provider) queue(r *repository, set string) (*queue, error) {
-	if q := r.queues[set]; q != nil {
+// newAPI returns a client for the installation that has a scope. With Discover, all
+// repositories have the same one. The body is the one of its requests for a token, or
+// empty.
+func (p *Provider) newAPI(fullName, body string) api {
+	finder := &installationFinder{body: body}
+	switch {
+	case p.organization != "":
+		finder.path, finder.login = "/orgs/"+p.organization, p.organization
+	case p.discover != "":
+		// This works for an organization too.
+		finder.path, finder.login = "/users/"+p.discover, p.discover
+	default:
+		finder.path = "/repos/" + fullName
+		finder.login, _, _ = strings.Cut(fullName, "/")
+	}
+	finder.path += "/installation"
+	client := p.newClient()
+	finder.RoundTripper = client.Transport
+	client.Transport = apiAnswers{finder}
+	return api{client: client, jwt: p.jwt}
+}
+
+// queue returns a queue of a scope under its current name. It needs the lock.
+func (p *Provider) queue(s *scope, set string) (*queue, error) {
+	if q := s.queues[set]; q != nil {
 		return q, nil
 	}
-	httpClient := p.newClient()
-	if r.id != 0 {
-		httpClient.Transport = &tokenLimiter{
-			RoundTripper: httpClient.Transport,
-			path:         p.tokenPath(),
-			body:         fmt.Sprintf(`{"repository_ids":[%d]}`, r.id),
-		}
+	body := ""
+	if s.id != 0 {
+		// The library only knows the name of the repository. If that moves to another
+		// one, GitHub refuses the requests instead of answering for the wrong one.
+		body = fmt.Sprintf(`{"repository_ids":[%d]}`, s.id)
 	}
+	a := p.newAPI(s.fullName, body)
 	client, err := scaleset.NewClientWithJWTProvider(scaleset.ClientWithJWTProviderConfig{
-		GitHubConfigURL: "https://github.com/" + r.fullName,
-		InstallationID:  p.installationID,
+		GitHubConfigURL: "https://github.com/" + s.fullName,
+		InstallationID:  placeholderInstallation,
 		SystemInfo:      scaleset.SystemInfo{System: "onejob"},
-	}, p.jwt, scaleset.WithHTTPClient(httpClient))
+	}, p.jwt, scaleset.WithHTTPClient(a.client))
 	if err != nil {
-		return nil, errors.New("github: cannot create a client for the repository")
+		return nil, errors.New("github: cannot create a client for the queue")
 	}
-	if r.queues == nil {
-		r.queues = map[string]*queue{}
+	if s.queues == nil {
+		s.queues = map[string]*queue{}
 	}
-	r.queues[set] = &queue{
-		id:     jobs.Queue{RunnerSet: set, Name: r.name},
-		client: client,
-		log:    p.log.With("queue", r.name, "runner_set", set),
+	s.queues[set] = &queue{
+		id:           jobs.Queue{RunnerSet: set, Name: s.name},
+		organization: p.organization,
+		group:        p.group,
+		client:       client,
+		api:          a,
+		log:          p.log.With("queue", s.name, "runner_set", set),
 	}
-	return r.queues[set], nil
-}
-
-// tokenLimiter makes the library ask for tokens that are only valid for one
-// repository. The library only knows the name of the repository. If that moves to
-// another one, GitHub refuses the requests instead of answering for the wrong one.
-type tokenLimiter struct {
-	http.RoundTripper
-	path, body string
-}
-
-func (l *tokenLimiter) RoundTrip(r *http.Request) (*http.Response, error) {
-	if r.Method == http.MethodPost && r.URL.Host == apiHost && r.URL.Path == l.path {
-		if r.Body != nil {
-			_ = r.Body.Close()
-		}
-		r = r.Clone(r.Context())
-		r.GetBody = func() (io.ReadCloser, error) { return io.NopCloser(strings.NewReader(l.body)), nil }
-		r.Body, _ = r.GetBody()
-		r.ContentLength = int64(len(l.body))
-	}
-	return l.RoundTripper.RoundTrip(r)
-}
-
-func (p *Provider) tokenPath() string {
-	return fmt.Sprintf("/app/installations/%d/access_tokens", p.installationID)
+	return s.queues[set], nil
 }
 
 // servedQueue returns a queue that can get new runners.
 func (p *Provider) servedQueue(id jobs.Queue) (*queue, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	r := p.find(id.Name)
-	if p.images[id.RunnerSet] == "" || r == nil || !r.served || r.name != id.Name {
+	s := p.find(id.Name)
+	if p.images[id.RunnerSet] == "" || s == nil || !s.served || s.name != id.Name {
 		return nil, errors.New("github: this queue is not configured or not served")
 	}
-	return p.queue(r, id.RunnerSet)
+	return p.queue(s, id.RunnerSet)
 }
 
 // queueOfRunner returns the queue to ask about a runner. The repository does not
@@ -133,23 +141,23 @@ func (p *Provider) queueOfRunner(id jobs.Queue) (*queue, error) {
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	r := p.find(id.Name)
+	s := p.find(id.Name)
 	switch {
-	case r == nil && !p.loaded:
+	case s == nil && !p.loaded:
 		return nil, errors.New("github: the repositories are not known yet")
-	case r == nil:
+	case s == nil:
 		return nil, errors.New("github: this queue is not configured")
 	}
-	return p.queue(r, id.RunnerSet)
+	return p.queue(s, id.RunnerSet)
 }
 
-// served returns the repositories that are served, by the name of their queues. It
-// needs the lock.
+// served returns the scopes that are served, by the name of their queues. It needs
+// the lock.
 func (p *Provider) served() map[string]string {
 	served := map[string]string{}
-	for _, r := range p.repositories {
-		if r.served {
-			served[r.name] = r.fullName
+	for _, s := range p.scopes {
+		if s.served {
+			served[s.name] = s.fullName
 		}
 	}
 	return served
@@ -175,7 +183,7 @@ func (p *Provider) allowsPublic(name string) bool {
 // discovery keeps the repositories up to date. Only the goroutine of Run uses it.
 type discovery struct {
 	*Provider
-	client *http.Client
+	api api
 	// absent has the names in the configuration that the last complete list did not
 	// have.
 	absent map[string]bool
@@ -233,10 +241,10 @@ func (d *discovery) apply(l listing) {
 	before := d.served()
 	for id, f := range l.repositories {
 		key := strconv.FormatInt(id, 10)
-		r := d.repositories[key]
+		r := d.scopes[key]
 		if r == nil {
-			r = &repository{id: id}
-			d.repositories[key] = r
+			r = &scope{id: id}
+			d.scopes[key] = r
 		}
 		if name := queueName(f.fullName, id); r.name != name {
 			r.name = name
@@ -247,7 +255,7 @@ func (d *discovery) apply(l listing) {
 		r.served = !f.inactive && (f.private || d.allowsPublic(f.name()))
 	}
 	if l.complete {
-		for _, r := range d.repositories {
+		for _, r := range d.scopes {
 			if _, ok := l.repositories[r.id]; ok {
 				continue
 			}
@@ -321,7 +329,9 @@ func (d *discovery) report(l listing, before, after map[string]string) {
 // new token each time, which is one more request but nothing to keep.
 func (d *discovery) list(ctx context.Context) (listing, error) {
 	const what = "list the repositories"
-	token, err := call(ctx, callTimeout, "get a token to "+what, d.token)
+	token, err := call(ctx, callTimeout, "get a token to "+what, func(ctx context.Context) (string, error) {
+		return d.api.token(ctx, `{"metadata":"read"}`) // It can only read what every App can.
+	})
 	if err != nil {
 		return listing{}, err
 	}
@@ -358,21 +368,6 @@ func (d *discovery) list(ctx context.Context) (listing, error) {
 	return l, nil
 }
 
-// token returns a token of the installation that can only read what every App can.
-func (d *discovery) token(ctx context.Context) (string, error) {
-	appToken, err := d.jwt.Token(ctx)
-	if err != nil {
-		return "", err
-	}
-	var answer struct{ Token string }
-	err = d.request(ctx, http.MethodPost, d.tokenPath(), appToken,
-		`{"permissions":{"metadata":"read"}}`, http.StatusCreated, &answer)
-	if err == nil && answer.Token == "" {
-		err = errors.New("there is no token")
-	}
-	return answer.Token, err
-}
-
 // repositoryPage has pointers to tell what is missing from what is empty.
 type repositoryPage struct {
 	TotalCount   *int `json:"total_count"`
@@ -387,57 +382,11 @@ type repositoryPage struct {
 
 func (d *discovery) page(ctx context.Context, token string, page int) (repositoryPage, error) {
 	var p repositoryPage
-	err := d.request(ctx, http.MethodGet,
+	err := d.api.request(ctx, http.MethodGet,
 		fmt.Sprintf("/installation/repositories?per_page=%d&page=%d", pageSize, page),
 		token, "", http.StatusOK, &p)
 	if err == nil && (p.TotalCount == nil || p.Repositories == nil) {
 		err = errors.New("the page is not valid")
 	}
 	return p, err
-}
-
-// request sends a request to the API of GitHub and decodes the answer. The library
-// has nothing for this. Errors can contain credentials, so this needs call.
-func (d *discovery) request(
-	ctx context.Context, method, path, token, body string, status int, answer any,
-) error {
-	r, err := http.NewRequestWithContext(ctx, method, "https://"+apiHost+path, strings.NewReader(body))
-	if err != nil {
-		return err
-	}
-	r.Header.Set("Accept", "application/vnd.github+json")
-	r.Header.Set("Authorization", "Bearer "+token)
-	r.Header.Set("User-Agent", "onejob")
-	response, err := d.client.Do(r)
-	if err != nil {
-		return err
-	}
-	defer response.Body.Close() //nolint:errcheck // there is nothing left to do with it
-	if response.StatusCode != status {
-		return refusal(response)
-	}
-	return json.NewDecoder(response.Body).Decode(answer)
-}
-
-// refusal returns the error for an answer with another status than expected. It
-// recognizes rate limits like the library does.
-func refusal(r *http.Response) error {
-	after, spent := r.Header.Get("Retry-After"), r.Header.Get("X-RateLimit-Remaining") == "0"
-	switch r.StatusCode {
-	case http.StatusTooManyRequests:
-	case http.StatusForbidden:
-		body, _ := io.ReadAll(io.LimitReader(r.Body, 64<<10))
-		if after == "" && !spent && !bytes.Contains(bytes.ToLower(body), []byte("secondary rate")) {
-			return statusError(r.StatusCode)
-		}
-	default:
-		return statusError(r.StatusCode)
-	}
-	limit := &scaleset.RateLimitError{StatusCode: r.StatusCode}
-	if seconds, err := strconv.ParseUint(after, 10, 31); err == nil {
-		limit.RetryAfter = time.Duration(seconds) * time.Second
-	} else if reset, err := strconv.ParseInt(r.Header.Get("X-RateLimit-Reset"), 10, 64); err == nil && spent {
-		limit.RetryAfter = max(0, time.Until(time.Unix(reset, 0)))
-	}
-	return limit
 }

@@ -10,8 +10,8 @@ machine for each CI job, and deletes it when the job is done.
 ## Goals
 
 - **Clean:** a machine runs one job and is never reused.
-- **Shared:** many repositories draw on one pool of machines, including private
-  repositories of a personal GitHub account.
+- **Shared:** many repositories draw on one pool of machines, those of a GitHub
+  organization as well as private ones of a personal account.
 - **Cheap:** with no idle machines configured, nothing runs between jobs except
   the daemon.
 - **Simple:** one binary and one config file. No Kubernetes, database, web UI or

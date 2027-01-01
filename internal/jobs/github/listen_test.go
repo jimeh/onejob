@@ -63,6 +63,12 @@ func TestQueues(t *testing.T) {
 // Two runner sets of a repository need the same tokens. This is not in a bubble,
 // because a queue that waits for a mutex does not count as blocked.
 func TestTokenRequestHangs(t *testing.T) {
+	for _, hang := range []string{"get installation", "get token"} {
+		t.Run(hang, func(t *testing.T) { testTokenRequestHangs(t, hang) })
+	}
+}
+
+func testTokenRequestHangs(t *testing.T, hang string) {
 	f := newFake(t)
 	cfg := f.config()
 	cfg.RunnerSets["large"] = RunnerSet{}
@@ -70,7 +76,7 @@ func TestTokenRequestHangs(t *testing.T) {
 	polled := make(chan struct{})
 	f.answer = func(request string, r *http.Request) (*http.Response, error) {
 		switch {
-		case request == "get token" && hangs.CompareAndSwap(false, true):
+		case request == hang && hangs.CompareAndSwap(false, true):
 			<-r.Context().Done()
 			return nil, r.Context().Err()
 		case request == "poll":

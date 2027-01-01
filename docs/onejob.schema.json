@@ -190,10 +190,10 @@
         "required": ["github", "runner_sets"],
         "properties": {
           "github": {
-            "description": "One installation of a GitHub App, which covers the repositories of one account. It needs repositories or discover: true.",
+            "description": "A GitHub App and what it serves. It needs one of repositories, discover and organization.",
             "type": "object",
             "additionalProperties": false,
-            "required": ["client_id", "installation_id"],
+            "required": ["client_id"],
             "oneOf": [
               {
                 "required": ["private_key_file"]
@@ -203,14 +203,8 @@
               }
             ],
             "dependencies": {
-              "discover_interval": {
-                "required": ["discover"],
-                "properties": {
-                  "discover": {
-                    "enum": [true]
-                  }
-                }
-              }
+              "discover_interval": ["discover"],
+              "runner_group": ["organization"]
             },
             "anyOf": [
               {
@@ -219,14 +213,40 @@
                   "discover_public": {
                     "enum": [false]
                   }
+                },
+                "not": {
+                  "anyOf": [
+                    {
+                      "required": ["discover"]
+                    },
+                    {
+                      "required": ["organization"]
+                    }
+                  ]
                 }
               },
               {
                 "required": ["discover"],
+                "not": {
+                  "required": ["organization"]
+                }
+              },
+              {
+                "required": ["organization"],
                 "properties": {
-                  "discover": {
-                    "enum": [true]
+                  "discover_public": {
+                    "enum": [false]
                   }
+                },
+                "not": {
+                  "anyOf": [
+                    {
+                      "required": ["repositories"]
+                    },
+                    {
+                      "required": ["discover"]
+                    }
+                  ]
                 }
               }
             ],
@@ -235,11 +255,6 @@
                 "description": "The client ID of the App.",
                 "type": "string",
                 "pattern": "^[^\\r\\n]+$"
-              },
-              "installation_id": {
-                "description": "The ID of the installation of the App.",
-                "type": "integer",
-                "minimum": 1
               },
               "private_key_file": {
                 "description": "The file with a private key of the App. A relative path starts at the directory of the config file.",
@@ -252,7 +267,7 @@
                 "minLength": 1
               },
               "repositories": {
-                "description": "The repositories to serve, such as octo/alpha. Required without discover.",
+                "description": "The repositories to serve, such as octo/alpha. With discover, they only make a difference if they are public.",
                 "type": "array",
                 "items": {
                   "description": "A repository, such as octo/alpha.",
@@ -261,9 +276,9 @@
                 }
               },
               "discover": {
-                "description": "Serve all repositories of the installation, except for archived and disabled ones. Public ones also need discover_public or an entry in repositories. Prefer repositories.",
-                "type": "boolean",
-                "default": false
+                "description": "The account whose repositories to serve, such as octo. All that the App is installed on are served, except for archived and disabled ones. Public ones also need discover_public or an entry in repositories. Prefer repositories.",
+                "type": "string",
+                "pattern": "^[^\\r\\n]+$"
               },
               "discover_public": {
                 "description": "Let discover serve public repositories too. Everyone can propose a change to one, and its workflow may then run on your machines.",
@@ -282,6 +297,16 @@
                     "pattern": "[1-9]"
                   }
                 ]
+              },
+              "organization": {
+                "description": "The organization to serve as a whole, such as octo. Its runner group decides which repositories can use the runners.",
+                "type": "string",
+                "pattern": "^[^\\r\\n]+$"
+              },
+              "runner_group": {
+                "description": "The name of the runner group of the organization to use. It must exist. Without it, the default group is used.",
+                "type": "string",
+                "pattern": "^[^\\r\\n]+$"
               }
             }
           },

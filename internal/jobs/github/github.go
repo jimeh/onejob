@@ -1,5 +1,5 @@
 // Package github runs jobs of GitHub Actions. Each runner set is a runner scale
-// set in every repository.
+// set in every repository, or a single one of an organization.
 package github
 
 import (
@@ -26,8 +26,9 @@ import (
 // DefaultImage is the image of the runner if a runner set does not name one.
 const DefaultImage = "ghcr.io/krystal/actions-runner"
 
-// runnerGroup is the ID of the default group. A repository has no other one.
-const runnerGroup = 1
+// defaultGroup is the ID of the default group of runners. A repository has no other
+// one.
+const defaultGroup = 1
 
 //go:embed machine/common.sh
 var commonScript string
@@ -38,23 +39,22 @@ var setupScript string
 //go:embed machine/runner.sh
 var runnerScript string
 
-// Config is the configuration of a Provider.
+// Config is the configuration of a Provider. What it serves is either Repositories,
+// Discover or Organization. The installation of the App is found by these names.
 type Config struct {
 	// ClientID is the client ID of the GitHub App. Its App ID works too.
 	ClientID string
-	// InstallationID is the installation of the App on the account that owns the
-	// repositories. Another account needs another Provider.
-	InstallationID int64
 	// PrivateKey is the key of the App in the PEM format. It is never logged.
 	PrivateKey string
 	// Repositories are the names of the repositories, such as "owner/name". With
 	// Discover, a name here only makes a difference if the repository is public.
 	Repositories []string
-	// Discover also serves all other repositories of the installation, except for
-	// public, archived and disabled ones. It is meant for the repositories of a
-	// personal account, and not well suited for many of them, because each one needs
-	// its own scale sets, sessions and connections.
-	Discover bool
+	// Discover is the name of an account, or empty. It serves all repositories of that
+	// account that the App is installed on, except for public, archived and disabled
+	// ones. It is meant for a personal account, and not well suited for many
+	// repositories, because each one needs its own scale sets, sessions and
+	// connections.
+	Discover string
 	// DiscoverPublic makes Discover serve public repositories too. Everyone can
 	// propose changes to those, and the workflows of such a change may run on a
 	// machine.
@@ -62,7 +62,15 @@ type Config struct {
 	// DiscoverInterval is the time between two requests of Discover for the
 	// repositories. The default is DefaultDiscoverInterval.
 	DiscoverInterval time.Duration
-	// RunnerSets are offered in every repository, under their names here.
+	// Organization is the name of an organization, or empty. It is served as a whole,
+	// with one scale set and one session for each runner set. GitHub decides which of
+	// its repositories can use them.
+	Organization string
+	// RunnerGroup is the group of the Organization that has the scale sets. It must
+	// exist. The default is the default group.
+	RunnerGroup string
+	// RunnerSets are offered in every repository or in the Organization, under their
+	// names here.
 	RunnerSets map[string]RunnerSet
 	// Logger is optional.
 	Logger *slog.Logger
@@ -85,33 +93,37 @@ type RunnerSet struct {
 type Provider struct {
 	// These do not change after New.
 	images         map[string]string // by runner set
-	discover       bool
+	discover       string            // the account, or empty
 	discoverPublic bool
 	interval       time.Duration   // of discover
 	listed         map[string]bool // the names in the configuration
-	installationID int64
+	organization   string          // or empty
+	group          string          // of the organization, or empty for the default one
 	jwt            scaleset.JWTProvider
 	newClient      func() *http.Client // one that the caller may change
 	log            *slog.Logger
 	// started is true once Run was called.
 	started atomic.Bool
 
-	// mu guards the rest. Only the goroutine of Run changes repositories, and no
-	// request is made with the lock.
+	// mu guards the rest. Only the goroutine of Run changes scopes, and no request is
+	// made with the lock.
 	mu sync.Mutex
-	// repositories has all that were known since the start, by their ID at GitHub in
-	// decimal, or by their name without Discover.
-	repositories map[string]*repository
-	// loaded is true once the repositories are known.
+	// scopes has all that were known since the start, by their ID at GitHub in
+	// decimal, or by the name of their queues without Discover.
+	scopes map[string]*scope
+	// loaded is true once the scopes are known.
 	loaded bool
 }
 
-// queue is a runner set in one repository.
+// queue is a runner set in one scope.
 type queue struct {
 	id jobs.Queue
+	// organization and group are those of the provider.
+	organization, group string
 	// client belongs to this queue alone. While one call of a client gets a new
 	// token, all others wait for it.
 	client *scaleset.Client
+	api    api // with the connections of client
 	log    *slog.Logger
 	// retryAt is when RemoveRunner may ask again after GitHub refused to answer or
 	// limited the rate. It is zero if GitHub did not. The lock of the provider guards
@@ -121,12 +133,11 @@ type queue struct {
 
 var _ jobs.Provider = (*Provider)(nil)
 
-// New returns a provider for the repositories in cfg. It does not connect to
-// GitHub.
+// New returns a provider for what cfg names. It does not connect to GitHub.
 func New(cfg Config) (*Provider, error) { return newProvider(cfg, nil) }
 
 var (
-	repositoryPattern = regexp.MustCompile(`^([A-Za-z0-9._-]+)/([A-Za-z0-9._-]+)$`)
+	namePattern = regexp.MustCompile(`^[A-Za-z0-9._-]+$`)
 	// imagePattern has nothing that is special in the quotes of a script, or that
 	// could make the name an option.
 	imagePattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._/:@-]*$`)
@@ -150,13 +161,22 @@ func newProvider(cfg Config, client *http.Client) (*Provider, error) {
 	switch {
 	case cfg.ClientID == "":
 		return nil, errors.New("github: the client ID is missing")
-	case cfg.InstallationID <= 0:
-		return nil, errors.New("github: the installation ID is missing or not valid")
 	case cfg.DiscoverInterval != 0 && cfg.DiscoverInterval < minDiscoverInterval:
 		return nil, fmt.Errorf("github: the interval to discover repositories is %s, but must be at least %s",
 			cfg.DiscoverInterval, minDiscoverInterval)
-	case len(cfg.Repositories) == 0 && !cfg.Discover:
-		return nil, errors.New("github: there is no repository")
+	case cfg.Organization != "" && (cfg.Discover != "" || len(cfg.Repositories) > 0):
+		return nil, errors.New("github: an organization is served as a whole, " +
+			"so there must be no repositories and no account to discover")
+	case cfg.Organization == "" && cfg.Discover == "" && len(cfg.Repositories) == 0:
+		return nil, errors.New("github: there is no repository, no account to discover and no organization")
+	case cfg.Organization != "" && !validAccount(cfg.Organization):
+		return nil, fmt.Errorf("github: %q is not the name of an organization", cfg.Organization)
+	case cfg.Discover != "" && !validAccount(cfg.Discover):
+		return nil, fmt.Errorf("github: %q is not the name of an account", cfg.Discover)
+	case cfg.RunnerGroup != "" && cfg.Organization == "":
+		return nil, errors.New("github: there is a runner group, but only an organization has those")
+	case cfg.RunnerGroup != "" && strings.TrimSpace(cfg.RunnerGroup) == "":
+		return nil, errors.New("github: the name of the runner group is empty")
 	case len(cfg.RunnerSets) == 0:
 		return nil, errors.New("github: there is no runner set")
 	}
@@ -174,10 +194,11 @@ func newProvider(cfg Config, client *http.Client) (*Provider, error) {
 		discoverPublic: cfg.DiscoverPublic,
 		interval:       cfg.DiscoverInterval,
 		listed:         map[string]bool{},
-		installationID: cfg.InstallationID,
+		organization:   cfg.Organization,
+		group:          cfg.RunnerGroup,
 		log:            cfg.Logger,
-		repositories:   map[string]*repository{},
-		loaded:         !cfg.Discover,
+		scopes:         map[string]*scope{},
+		loaded:         cfg.Discover == "",
 		newClient: func() *http.Client {
 			if client == nil {
 				return newHTTPClient()
@@ -214,13 +235,21 @@ func newProvider(cfg Config, client *http.Client) (*Provider, error) {
 		// Machines record the name of their queue, so a new spelling in the
 		// configuration must not change it.
 		name := strings.ToLower(fullName)
+		if owner, _, _ := strings.Cut(name, "/"); cfg.Discover != "" && owner != strings.ToLower(cfg.Discover) {
+			return nil, fmt.Errorf("github: repository %q does not belong to %q, whose repositories are discovered",
+				fullName, cfg.Discover)
+		}
 		if p.listed[name] {
 			return nil, fmt.Errorf("github: repository %q is there twice", fullName)
 		}
 		p.listed[name] = true
-		if !cfg.Discover {
-			p.repositories[name] = &repository{name: name, fullName: fullName, served: true}
+		if cfg.Discover == "" {
+			p.scopes[name] = &scope{name: name, fullName: fullName, served: true}
 		}
+	}
+	if cfg.Organization != "" {
+		name := organizationQueueName(cfg.Organization, cfg.RunnerGroup)
+		p.scopes[name] = &scope{name: name, fullName: cfg.Organization, served: true}
 	}
 
 	key, err := jwt.ParseRSAPrivateKeyFromPEM([]byte(cfg.PrivateKey))
@@ -233,13 +262,18 @@ func newProvider(cfg Config, client *http.Client) (*Provider, error) {
 }
 
 func validRepository(repository string) bool {
-	parts := repositoryPattern.FindStringSubmatch(repository)
-	if parts == nil {
-		return false
-	}
-	owner, name := parts[1], parts[2]
+	owner, name, _ := strings.Cut(repository, "/")
+	return validAccount(owner) && validName(name)
+}
+
+func validAccount(account string) bool {
 	// The library takes "enterprises/name" for an enterprise.
-	return !strings.EqualFold(owner, "enterprises") && owner != "." && owner != ".." && name != "." && name != ".."
+	return validName(account) && !strings.EqualFold(account, "enterprises")
+}
+
+// validName reports whether a name is safe as a part of a path.
+func validName(name string) bool {
+	return namePattern.MatchString(name) && name != "." && name != ".."
 }
 
 // SetupScript implements jobs.Provider.
@@ -365,7 +399,7 @@ func (q *queue) remove(ctx context.Context, name string) (bool, error) {
 	if runner == nil {
 		return true, nil
 	}
-	// The runner can be any of the repository.
+	// The runner can be any of the repository or organization.
 	scaleSet, err := q.existingScaleSet(ctx)
 	if err != nil {
 		return false, err
@@ -386,19 +420,73 @@ func (q *queue) remove(ctx context.Context, name string) (bool, error) {
 	return false, err
 }
 
+// groupID returns the ID of the group that has the scale sets. It is not kept, because
+// someone can delete the group and create another one of the same name.
+func (q *queue) groupID(ctx context.Context, timeout time.Duration) (int, error) {
+	if q.group == "" {
+		return defaultGroup, nil
+	}
+	group, err := call(ctx, timeout, "look up the runner group",
+		func(ctx context.Context) (*scaleset.RunnerGroup, error) {
+			group, err := q.client.GetRunnerGroupByName(ctx, q.group)
+			// The library has no other sign for this.
+			if err != nil && strings.Contains(err.Error(), "no runner group found with name") {
+				return nil, nil
+			}
+			if err == nil && (group.ID <= 0 || !strings.EqualFold(group.Name, q.group)) {
+				return nil, errors.New("the answer is about another group")
+			}
+			return group, err
+		})
+	if err != nil {
+		return 0, err
+	}
+	if group == nil {
+		return 0, fmt.Errorf("github: the organization has no runner group with the name %q", q.group)
+	}
+	return group.ID, nil
+}
+
 // scaleSet returns nil if there is none. Its ID is not kept, because someone can
 // delete the scale set, and the next session then creates another one.
-func (q *queue) scaleSet(ctx context.Context, timeout time.Duration) (*scaleset.RunnerScaleSet, error) {
+func (q *queue) scaleSet(ctx context.Context, timeout time.Duration, group int) (*scaleset.RunnerScaleSet, error) {
 	return call(ctx, timeout, "look up the scale set",
 		func(ctx context.Context) (*scaleset.RunnerScaleSet, error) {
-			return q.client.GetRunnerScaleSet(ctx, runnerGroup, q.id.RunnerSet)
+			return q.client.GetRunnerScaleSet(ctx, group, q.id.RunnerSet)
 		})
 }
 
 func (q *queue) existingScaleSet(ctx context.Context) (*scaleset.RunnerScaleSet, error) {
-	scaleSet, err := q.scaleSet(ctx, 0)
+	group, err := q.groupID(ctx, 0)
+	if err != nil {
+		return nil, err
+	}
+	scaleSet, err := q.scaleSet(ctx, 0, group)
 	if err == nil && scaleSet == nil {
 		err = errors.New("github: the scale set does not exist")
 	}
 	return scaleSet, err
+}
+
+// groupIsPublic asks whether public repositories can use a group of the organization.
+func (q *queue) groupIsPublic(ctx context.Context, group int) (bool, error) {
+	return call(ctx, callTimeout, "check the runner group", func(ctx context.Context) (bool, error) {
+		token, err := q.api.token(ctx, `{"organization_self_hosted_runners":"read"}`)
+		if err != nil {
+			return false, err
+		}
+		var answer struct {
+			Public *bool `json:"allows_public_repositories"`
+		}
+		err = q.api.request(ctx, http.MethodGet,
+			fmt.Sprintf("/orgs/%s/actions/runner-groups/%d", q.organization, group),
+			token, "", http.StatusOK, &answer)
+		if err != nil {
+			return false, err
+		}
+		if answer.Public == nil {
+			return false, errors.New("the answer does not say it")
+		}
+		return *answer.Public, nil
+	})
 }

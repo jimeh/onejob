@@ -4,6 +4,7 @@ import (
 	"context"
 	"log/slog"
 	"slices"
+	"strings"
 	"sync"
 	"testing"
 	"testing/synctest"
@@ -61,6 +62,32 @@ func (f *fakeMachines) Start(_ context.Context, m compute.Machine, queue string,
 	return nil
 }
 
+// runPool runs a real pool with the provider until stop is called.
+func (f *fakeGitHub) runPool(provider *Provider, machines *fakeMachines) (stop func()) {
+	f.t.Helper()
+	p, err := pool.New(pool.Config{
+		Compute: map[string]pool.Compute{"one": {Provider: machines, Max: 5}},
+		Jobs: map[string]pool.Jobs{"github": {
+			Provider: provider,
+			RunnerSets: map[string]pool.RunnerSet{
+				"small": {Targets: []pool.Target{{Compute: "one", Variant: "small"}}},
+			},
+		}},
+		Logger: slog.New(slog.NewTextHandler(&f.log, nil)),
+	})
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(f.t.Context())
+	var running sync.WaitGroup
+	running.Go(func() { p.Run(ctx) })
+	running.Go(func() { _ = provider.Run(ctx, p.For("github")) })
+	return func() {
+		cancel()
+		running.Wait()
+	}
+}
+
 // The pool only knows the name of a queue. If two repositories had the same one,
 // it would count the machine of the old one for the job of the new one.
 func TestPoolWhenNameIsReused(t *testing.T) {
@@ -85,27 +112,7 @@ func TestPoolWhenNameIsReused(t *testing.T) {
 				f := newFake(t)
 				alpha := f.install(1, "octo/alpha", 1)
 				provider := f.provider(f.discovering())
-				machines, err := pool.New(pool.Config{
-					Compute: map[string]pool.Compute{
-						"one": {Provider: &fakeMachines{github: f, queues: map[string]string{}}, Max: 5},
-					},
-					Jobs: map[string]pool.Jobs{"github": {
-						Provider: provider,
-						RunnerSets: map[string]pool.RunnerSet{
-							"small": {Targets: []pool.Target{{Compute: "one", Variant: "small"}}},
-						},
-					}},
-					Logger: slog.New(slog.NewTextHandler(&f.log, nil)),
-				})
-				if err != nil {
-					t.Fatal(err)
-				}
-				ctx, cancel := context.WithCancel(t.Context())
-				var running sync.WaitGroup
-				running.Go(func() { machines.Run(ctx) })
-				running.Go(func() { _ = provider.Run(ctx, machines.For("github")) })
-				defer running.Wait()
-				defer cancel()
+				defer f.runPool(provider, &fakeMachines{github: f, queues: map[string]string{}})()
 
 				f.after(30 * time.Second)
 				f.edit(func() {
@@ -125,4 +132,35 @@ func TestPoolWhenNameIsReused(t *testing.T) {
 			})
 		})
 	}
+}
+
+// After a restart, the pool knows nothing about the runner on a machine until GitHub
+// answers. This cannot be a server error: the library then sleeps with a lock, and a
+// call that waits for a lock does not count as blocked.
+func TestPoolWhenLookupFailsAfterRestart(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := newFake(t)
+		set := f.addScaleSetIn(organizationHome, "small")
+		set.assigned = 1
+		machines := &fakeMachines{github: f, queues: map[string]string{}}
+		stop := f.runPool(f.provider(f.organizing("")), machines)
+		f.after(30 * time.Second)
+		f.edit(func() { f.runners[0].busy = true })
+		stop()
+
+		f.setInstallation(0)
+		defer f.runPool(f.provider(f.organizing("")), machines)()
+		f.after(20 * time.Minute)
+		if got := strings.Count(f.log.String(), "cannot look up the runner: HTTP 404"); got == 0 {
+			t.Errorf("the pool never asked about the runner:\n%s", &f.log)
+		}
+		f.setInstallation(12)
+		f.after(40 * time.Minute)
+		f.wantEvents([]string{"machine of"}, "0s start machine of octo")
+
+		f.edit(func() { f.runners = nil }) // Its job is done.
+		f.send(set, 0, "")
+		f.after(45 * time.Minute)
+		f.wantEvents([]string{"delete machine"}, "41m0s delete machine of octo")
+	})
 }

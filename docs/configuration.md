@@ -190,34 +190,73 @@ Where the jobs come from. Each jobs provider has a name of your choice.
 
 ### `jobs.NAME.github`
 
-One installation of a GitHub App, which covers the repositories of one account.
-For another account, add another jobs provider.
+A GitHub App and what it serves. onejob finds the installation of the App by the
+names in these settings, so there is none for its ID.
 
-| Setting                           | Default  | Meaning                                                |
-| --------------------------------- | -------- | ------------------------------------------------------ |
-| `client_id`                       | required | The client ID of the App                               |
-| `installation_id`                 | required | The ID of its installation, as a number                |
-| `private_key_file`, `private_key` | required | A private key of the App                               |
-| `repositories`                    | required | The repositories to serve, such as `octo/alpha`        |
-| `discover`                        | `false`  | Serve all repositories of the installation             |
-| `discover_public`                 | `false`  | Let `discover` serve public repositories too           |
-| `discover_interval`               | `90s`    | How often `discover` asks for the list, at least `10s` |
+| Setting                           | Default     | Meaning                                                 |
+| --------------------------------- | ----------- | ------------------------------------------------------- |
+| `client_id`                       | required    | The client ID of the App                                |
+| `private_key_file`, `private_key` | required    | A private key of the App                                |
+| `repositories`                    | see below   | The repositories to serve, such as `octo/alpha`         |
+| `discover`                        | see below   | The account whose repositories to serve, such as `octo` |
+| `discover_public`                 | `false`     | Let `discover` serve public repositories too            |
+| `discover_interval`               | `90s`       | How often `discover` asks for the list, at least `10s`  |
+| `organization`                    | see below   | The organization to serve, such as `octo`               |
+| `runner_group`                    | the default | The runner group of the organization to use             |
 
-Prefer `repositories` over `discover`:
+One of these three is required:
 
-- `discover` is not well suited for many repositories. Each one needs its own
-  connections for each runner set, even if it never has a job, and it takes
-  longer until all of them are served.
+- `organization` serves a whole organization, and is the best choice for one. It
+  needs the same small number of connections for any number of repositories.
+  GitHub decides which repositories can use the runners, by their
+  [runner group](setup.md#runner-group-of-an-organization).
+- `repositories` serves the repositories in the list. It is the best choice for
+  a personal account.
+- `discover` serves all repositories of an account that the App is installed on,
+  except for public, archived and disabled ones. It is not well suited for many
+  repositories. Each one needs its own connections for each runner set, even if
+  it never has a job, and it takes longer until all of them are served.
   [Growth and limits of GitHub](design.md#growth-and-limits-of-github) has the
   numbers.
+
+These rules apply:
+
+- `organization` cannot be there together with `repositories` or a setting of
+  `discover`, and `runner_group` needs `organization`.
 - With `discover`, `repositories` is optional. It then only makes a difference
-  for public repositories, which are served if they are in that list. Everyone
-  can propose a change to a public repository, and its workflow may then run on
-  your machines. `discover_public` allows that for all of them.
-- Only turn `discover` on or off while no machines are left, because it changes
-  the names by which onejob finds the queue of a machine.
-- The other two settings are errors without `discover`, because they would have
-  no effect.
+  for public repositories of the same account, which are served if they are in
+  that list. Everyone can propose a change to a public repository, and its
+  workflow may then run on your machines. `discover_public` allows that for all
+  of them.
+- `discover_public: true` and `discover_interval` are errors without `discover`,
+  because they would have no effect.
+- Without `runner_group`, onejob uses the default group. A group with another
+  name must exist. It applies to all runner sets of the jobs provider. For
+  another group, add another jobs provider.
+- Upper and lower case do not matter in the names of accounts and repositories.
+- A [private App](setup.md#github-app) can only be installed on the account that
+  owns it. For another account, add another jobs provider with its own App.
+
+#### Changing what is served
+
+Only change from one of the three to another, or to another organization, runner
+group or account for `discover`, when no machine has a job or a runner. Each of
+these changes the names by which onejob finds the queue of a machine, so it
+could not ask GitHub about the runners from before. Their machines would stay
+until they power off or reach `max_lifetime`. So let all jobs end first, and
+wait a few minutes until onejob has deleted their machines. Idle machines that
+`min` asks for do not matter.
+
+The scale sets from before stay at GitHub, because onejob never deletes them.
+GitHub does not document which one gets a job if a repository and its
+organization both have a scale set with the same name. A job that goes to the
+old one waits for a runner that does not come. So delete the old scale sets, or
+give the runner sets new names and use those in `runs-on`.
+
+Earlier versions had the setting `installation_id`, and `discover` was `true` or
+`false`. Remove `installation_id` and `discover: false`, and put the name of the
+account in place of `true`. These changes keep the names, so onejob still knows
+its machines.
 
 ### `jobs.NAME.runner_sets.NAME`
 

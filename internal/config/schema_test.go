@@ -148,18 +148,18 @@ func schemaConfigs(t *testing.T, dir string) map[string]any {
 		"key_file: ssh_key => key: canary",
 		"token_file: krystal_token => token: canary",
 		"private_key_file: github.pem => private_key: canary",
-		"repositories: [octo/alpha, octo/beta] => discover: true",
+		"repositories: [octo/alpha, octo/beta] => discover: octo",
 	} {
 		inline = replace(t, inline, change)
 	}
 	configs := map[string]any{}
 	for name, content := range map[string]string{
 		"example": string(example),
-		"no discover": replace(t, string(example),
-			"      repositories: =>       discover: false\n      repositories:"),
+		"organization": replace(t, string(example),
+			"repositories: [octo/alpha, octo/beta] => organization: octo\n      runner_group: builders"),
 		"discover": inline,
 		"discover public": replace(t, inline,
-			"discover: true => discover: true\n      discover_public: true\n      discover_interval: 2m"),
+			"discover: octo => discover: octo\n      discover_public: true\n      discover_interval: 2m"),
 	} {
 		path := filepath.Join(dir, "onejob.yaml")
 		if _, _, problem := load(t, path, content); problem != "" {

@@ -29,7 +29,7 @@ func TestNew(t *testing.T) {
 
 	cfg := f.config()
 	cfg.Repositories = nil
-	cfg.Discover = true
+	cfg.Discover = "octo"
 	cfg.DiscoverInterval = 10 * time.Second
 	if _, err := New(cfg); err != nil {
 		t.Errorf("discover: %v", err)
@@ -39,25 +39,30 @@ func TestNew(t *testing.T) {
 		change func(*Config)
 		want   string
 	}{
-		"no client ID":       {func(c *Config) { c.ClientID = "" }, "client ID"},
-		"no installation":    {func(c *Config) { c.InstallationID = 0 }, "installation ID"},
-		"bad installation":   {func(c *Config) { c.InstallationID = -1 }, "installation ID"},
-		"no key":             {func(c *Config) { c.PrivateKey = "" }, "private key"},
-		"no PEM":             {func(c *Config) { c.PrivateKey = canary }, "private key"},
-		"broken key":         {func(c *Config) { c.PrivateKey = strings.Replace(testKey(), "\nMII", "\n"+canary, 1) }, "private key"},
-		"no repository":      {func(c *Config) { c.Repositories = nil }, "no repository"},
-		"only public":        {func(c *Config) { c.Repositories, c.DiscoverPublic = nil, true }, "no repository"},
-		"number as interval": {func(c *Config) { c.DiscoverInterval = 90 }, "at least 10s"},
-		"negative interval":  {func(c *Config) { c.DiscoverInterval = -time.Minute }, "at least 10s"},
-		"no runner set":      {func(c *Config) { c.RunnerSets = nil }, "no runner set"},
-		"repository twice":   {func(c *Config) { c.Repositories = []string{"octo/alpha", "Octo/Alpha"} }, "twice"},
-		"runner set twice":   {func(c *Config) { c.RunnerSets = map[string]RunnerSet{"a": {}, "A": {}} }, "two runner sets"},
-		"empty runner set":   {func(c *Config) { c.RunnerSets = map[string]RunnerSet{"": {}} }, "name of runner set"},
-		"space in a set":     {func(c *Config) { c.RunnerSets = map[string]RunnerSet{"a b": {}} }, "name of runner set"},
-		"NUL byte in a set":  {func(c *Config) { c.RunnerSets = map[string]RunnerSet{"a\x00": {}} }, "name of runner set"},
-		"quote in an image":  {func(c *Config) { c.RunnerSets = map[string]RunnerSet{"a": {Image: "a'b"}} }, "name of an image"},
-		"line in an image":   {func(c *Config) { c.RunnerSets = map[string]RunnerSet{"a": {Image: "a\n"}} }, "name of an image"},
-		"option as an image": {func(c *Config) { c.RunnerSets = map[string]RunnerSet{"a": {Image: "--privileged"}} }, "name of an image"},
+		"no client ID":             {func(c *Config) { c.ClientID = "" }, "client ID"},
+		"no key":                   {func(c *Config) { c.PrivateKey = "" }, "private key"},
+		"no PEM":                   {func(c *Config) { c.PrivateKey = canary }, "private key"},
+		"broken key":               {func(c *Config) { c.PrivateKey = strings.Replace(testKey(), "\nMII", "\n"+canary, 1) }, "private key"},
+		"no repository":            {func(c *Config) { c.Repositories = nil }, "no repository"},
+		"only public":              {func(c *Config) { c.Repositories, c.DiscoverPublic = nil, true }, "no repository"},
+		"group of no organization": {func(c *Config) { c.RunnerGroup = "builders" }, "only an organization"},
+		"empty group":              {func(c *Config) { c.Repositories, c.Organization, c.RunnerGroup = nil, "octo", " \t" }, "runner group is empty"},
+		"organization and list":    {func(c *Config) { c.Organization = "octo" }, "served as a whole"},
+		"organization and discover": {
+			func(c *Config) { c.Repositories, c.Organization, c.Discover = nil, "octo", "octo" }, "served as a whole",
+		},
+		"repository of another account": {func(c *Config) { c.Discover = "octopus" }, "does not belong to"},
+		"number as interval":            {func(c *Config) { c.DiscoverInterval = 90 }, "at least 10s"},
+		"negative interval":             {func(c *Config) { c.DiscoverInterval = -time.Minute }, "at least 10s"},
+		"no runner set":                 {func(c *Config) { c.RunnerSets = nil }, "no runner set"},
+		"repository twice":              {func(c *Config) { c.Repositories = []string{"octo/alpha", "Octo/Alpha"} }, "twice"},
+		"runner set twice":              {func(c *Config) { c.RunnerSets = map[string]RunnerSet{"a": {}, "A": {}} }, "two runner sets"},
+		"empty runner set":              {func(c *Config) { c.RunnerSets = map[string]RunnerSet{"": {}} }, "name of runner set"},
+		"space in a set":                {func(c *Config) { c.RunnerSets = map[string]RunnerSet{"a b": {}} }, "name of runner set"},
+		"NUL byte in a set":             {func(c *Config) { c.RunnerSets = map[string]RunnerSet{"a\x00": {}} }, "name of runner set"},
+		"quote in an image":             {func(c *Config) { c.RunnerSets = map[string]RunnerSet{"a": {Image: "a'b"}} }, "name of an image"},
+		"line in an image":              {func(c *Config) { c.RunnerSets = map[string]RunnerSet{"a": {Image: "a\n"}} }, "name of an image"},
+		"option as an image":            {func(c *Config) { c.RunnerSets = map[string]RunnerSet{"a": {Image: "--privileged"}} }, "name of an image"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			cfg := f.config()
@@ -79,9 +84,30 @@ func TestNew(t *testing.T) {
 	} {
 		cfg := f.config()
 		cfg.Repositories = append(cfg.Repositories, repository)
-		for _, cfg.Discover = range []bool{false, true} {
+		for _, cfg.Discover = range []string{"", "octo"} {
 			if _, err := New(cfg); err == nil || !strings.Contains(err.Error(), "is not a repository") {
 				t.Errorf("repository %q: error = %v", repository, err)
+			}
+		}
+	}
+}
+
+func TestNewAccount(t *testing.T) {
+	f := newFake(t)
+	for mode, change := range map[string]func(*Config, string){
+		"the name of an organization": func(c *Config, name string) { c.Organization = name },
+		"the name of an account":      func(c *Config, name string) { c.Discover = name },
+	} {
+		for name, valid := range map[string]bool{
+			"octo": true, "Octo-1_x": true,
+			"octo/alpha": false, "octo/": false, "..": false, ".": false, "oc to": false, " ": false, "octo?x": false,
+			"octo\n": false, "Enterprises": false, "https://github.com/octo": false, "\u212Aite": false,
+		} {
+			cfg := f.config()
+			cfg.Repositories = nil
+			change(&cfg, name)
+			if _, err := New(cfg); (err == nil) != valid || !valid && !strings.Contains(err.Error(), "is not "+mode) {
+				t.Errorf("%q as %s: error = %v, want one: %t", name, mode, err, !valid)
 			}
 		}
 	}
@@ -316,7 +342,7 @@ func TestRemoveRunner(t *testing.T) {
 		},
 		"another 404 for the runner": {
 			prepare: refuse("remove runner", http.StatusNotFound, `{"message":"Not Found"}`),
-			want:    "cannot remove the runner: HTTP 404, check the client ID, the installation ID and the private key",
+			want:    "cannot remove the runner: HTTP 404, check the client ID and the private key",
 		},
 		"another 404 for its name": {
 			prepare: refuse("get runner", http.StatusNotFound, "<html>"),
@@ -324,7 +350,7 @@ func TestRemoveRunner(t *testing.T) {
 		},
 		"no access": {
 			prepare: refuse("get registration", http.StatusForbidden, `{"message":"Not accessible"}`),
-			want:    "cannot look up the runner: HTTP 403, check the client ID, the installation ID and the private key", kept: true,
+			want:    "cannot look up the runner: HTTP 403, check the client ID and the private key", kept: true,
 		},
 		"another conflict": {
 			prepare: refuse("remove runner", http.StatusConflict, exception("OtherException")),
@@ -697,8 +723,12 @@ func TestErrorsHideCredentials(t *testing.T) {
 		answer             func(*http.Request) (*http.Response, error)
 		want               string
 	}{
-		"token of the App":     {"NewRunner", "get token", created, "unexpected answer"},
-		"registration token":   {"NewRunner", "get registration", created, "unexpected answer"},
+		"installation":       {"NewRunner", "get installation", malformedAnswer, "HTTP 404"},
+		"token of the App":   {"NewRunner", "get token", created, "unexpected answer"},
+		"registration token": {"NewRunner", "get registration", created, "unexpected answer"},
+		"refused registration": {"NewRunner", "get registration", func(*http.Request) (*http.Response, error) {
+			return response(http.StatusForbidden, malformed), nil
+		}, "HTTP 403"},
 		"connection":           {"NewRunner", "get connection", malformedAnswer, "unexpected answer"},
 		"runner configuration": {"NewRunner", "register runner", malformedAnswer, "unexpected answer"},
 		"session":              {"Run", "open session", malformedAnswer, "unexpected answer"},
@@ -710,6 +740,9 @@ func TestErrorsHideCredentials(t *testing.T) {
 			// The library does not send a request again after an error of this type.
 			return nil, &tls.CertificateVerificationError{Err: fmt.Errorf("answer %q", r.URL.RawQuery)}
 		}, "cannot poll for jobs: tls: failed to verify certificate: answer"},
+		"network error of the lookup": {"NewRunner", "get installation", func(*http.Request) (*http.Response, error) {
+			return nil, &tls.CertificateVerificationError{Err: fmt.Errorf("answer %q", canary)}
+		}, "cannot look up the scale set: tls: failed to verify certificate: answer"},
 		"URL that is not valid": {"Run", "open session", func(*http.Request) (*http.Response, error) {
 			return response(http.StatusOK, `{"messageQueueUrl":"https://queue.example:`+canary+`/","statistics":{}}`), nil
 		}, "cannot poll for jobs: invalid port"},
