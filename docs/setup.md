@@ -260,9 +260,11 @@ onejob create the groups instead:
 2. Give the token the scopes above, remove `group`, and start onejob again.
 3. Delete the old groups once the virtual machine group is empty.
 
-To go back to an older version, first set `group` to the ID of the group that
-onejob created. The log has it after the start, as `virtual_machine_group`. Also
-go back to the settings for GitHub that the older version knows.
+To go back to a version that requires `group`, set it to the ID of the group
+that onejob created. The log has it after the start, as `virtual_machine_group`.
+First wait until no other group has machines of onejob. The older version does
+not recognize those and never deletes them, so they would cost money until you
+do. Every older version also needs the settings for GitHub that it knows.
 
 ## SSH key
 
