@@ -24,7 +24,8 @@ const (
 // setting, but not a value that could be a secret in the wrong place.
 type reader struct {
 	file     string
-	inline   bool // the config file has a secret
+	inline   bool            // the config file has a secret
+	known    map[string]bool // the paths of the settings that were asked for
 	problems []error
 	warnings []string
 }
@@ -41,13 +42,12 @@ type table struct {
 	*reader
 	path   string
 	values map[string]any
-	known  map[string]bool // the settings that were asked for
 }
 
 // visit passes a value to read if it is a table. Everything in it that read does not
 // ask for is a problem.
 func (r *reader) visit(path string, value any, read func(table)) {
-	t := table{r, path, nil, map[string]bool{}}
+	t := table{r, path, nil}
 	switch value := value.(type) {
 	case map[string]any:
 		t.values = value
@@ -65,7 +65,7 @@ func (r *reader) visit(path string, value any, read func(table)) {
 	}
 	read(t)
 	for _, name := range t.names() {
-		if !t.known[name] {
+		if !t.known[t.at(name)] {
 			r.fail(path, unknownSetting(name))
 		}
 	}
@@ -100,7 +100,7 @@ func join(path, name string) string {
 
 // take returns the value of a setting, and whether there is one.
 func (t table) take(name string, need needed) (any, bool) {
-	t.known[name] = true
+	t.known[t.at(name)] = true
 	value, ok := t.values[name]
 	if !ok && need == required {
 		t.fail(t.at(name), "is missing")
@@ -120,7 +120,7 @@ func (t table) entries(name string, need needed, read func(name string, t table)
 	t.table(name, need, func(t table) {
 		for _, name := range t.names() {
 			if mayBeKey(name) {
-				t.known[name] = true
+				t.known[t.at(name)] = true
 				t.fail(t.path, "has a name that is not one line of text, or that is a private key")
 				continue
 			}

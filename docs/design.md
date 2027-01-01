@@ -119,6 +119,10 @@ reads those. The two formats can therefore not differ in what they accept.
   place looks like any other name, so an error can show it.
 - If there is a compute config at Krystal, `allowed_sources` needs an IPv4
   prefix, because onejob reaches those machines over IPv4.
+- `docs/onejob.schema.json` describes the config to editors. It is written by
+  hand, and onejob does not use it. It never rejects a config that onejob
+  accepts, but it can accept more. Tests compare it with what `internal/config`
+  reads, and fail if only one of them has a setting or requires it.
 - Each secret is in the config or in a file of its own. If others have access to
   such a file or its group can change it, onejob logs a warning.
 

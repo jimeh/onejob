@@ -1,3 +1,5 @@
+#:schema https://raw.githubusercontent.com/jimeh/onejob/main/docs/onejob.schema.json
+
 # A complete config for onejob. docs/configuration.md describes every setting.
 
 [ssh]

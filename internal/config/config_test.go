@@ -107,6 +107,9 @@ func reload(t *testing.T, path string) (cfg Config, warnings []string, problem s
 	if messages := problem + strings.Join(warnings, "\n"); strings.Contains(messages, canary) {
 		t.Errorf("a message has a secret:\n%s", messages)
 	}
+	if err == nil {
+		checkSchemaAccepts(t, path)
+	}
 	return cfg, warnings, problem
 }
 
