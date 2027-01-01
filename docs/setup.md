@@ -9,11 +9,18 @@ needs outgoing HTTPS connections to GitHub and Krystal, and SSH connections to
 the machines that it creates. Nothing has to reach it from outside. It needs a
 fixed public IPv4 address, because the machines only let that address in.
 
+Run all commands on this page on that computer, and those with `bin/onejob` in
+the directory of the Git checkout.
+
 ## Build onejob
 
-There is no release yet. With [mise](https://mise.jdx.dev):
+There is no release yet, so you build it yourself. First
+[install mise and activate it in your shell](https://mise.jdx.dev/getting-started.html),
+and open a new shell. Then run:
 
 ```sh
+git clone https://github.com/jimeh/onejob
+cd onejob
 mise run setup
 mise run build
 ```
@@ -33,15 +40,24 @@ mkdir -p -m 700 ~/.config/onejob
 onejob uses a GitHub App of your own to register runners.
 
 1. Open **Settings**, **Developer settings**, **GitHub Apps** and create an App.
-   Turn the webhook off, because onejob does not need it. Allow the installation
-   only on your own account.
+   Any unique name will do, and the address of your GitHub profile works as the
+   homepage. Turn the webhook off, because onejob does not need it. Allow the
+   installation only on your own account.
 2. Under the repository permissions, give it read and write access to
    **Administration**. GitHub adds read access to the metadata. It needs nothing
    else.
 3. Note the **Client ID** on the page of the App. It is `client_id` in the
    config.
-4. Generate a private key there. The browser downloads a PEM file. Move it into
-   the directory as `github.pem`, and run `chmod 600` on it.
+4. Generate a private key there. The browser downloads a PEM file, which belongs
+   in the directory as `github.pem`. If onejob runs on another computer than
+   your browser, copy it from there and then delete the download:
+
+   ```sh
+   scp DOWNLOADED.pem USER@HOST:.config/onejob/github.pem
+   ```
+
+   On the computer of onejob, run `chmod 600 ~/.config/onejob/github.pem`.
+
 5. Install the App on your account, on the repositories that onejob shall serve.
    The address of the page that then opens ends with a number, such as
    `https://github.com/settings/installations/12345678`. That is
@@ -61,11 +77,11 @@ yourself:
 1. Create a **virtual machine group** for each compute config, and put nothing
    else into it. onejob deletes the machines that it created there.
 2. Create a **security group** and associate it with the virtual machine group.
-   It needs one rule for incoming traffic, which allows TCP port 22 from the
-   public IPv4 address of onejob, and it must allow all outgoing traffic. If
-   onejob runs on a machine at Krystal, the rule can name that machine instead
-   of an address. onejob creates no machines if there is no security group, but
-   it does not check the rules.
+   It must allow all outgoing traffic, but not all incoming traffic. It needs
+   one rule for incoming traffic, which allows TCP port 22 from the public IPv4
+   address of onejob. If onejob runs on a machine at Krystal, the rule can name
+   that machine instead of an address. onejob creates no machines if there is no
+   security group, but it does not check the rules.
 
 Then create an **API token** with these scopes:
 
@@ -125,6 +141,9 @@ krystal "organizations/organization/disk_templates?organization[id]=$organizatio
 krystal "organizations/organization/virtual_machine_groups?organization[id]=$organization"
 ```
 
+Each answer is JSON on one long line. If `jq` is installed, add `| jq` to a
+command to make it readable.
+
 Once you have everything, remove the token from the shell:
 
 ```sh
@@ -148,21 +167,38 @@ reach none of the machines that exist. See [Lost SSH key](#lost-ssh-key).
 
 ## Config
 
-Copy one of the examples into the directory, and change what is different for
-you:
+Copy one of the examples into the directory. This page uses the first one:
 
 - [examples/onejob.yaml](examples/onejob.yaml)
 - [examples/onejob.toml](examples/onejob.toml)
 
-`allowed_sources` is the public IPv4 address of onejob as the machines see it,
-followed by `/32`. Then check the config:
+```sh
+cp docs/examples/onejob.yaml ~/.config/onejob/
+```
+
+Then change these settings:
+
+- `allowed_sources` is the public IPv4 address of onejob as the machines see it,
+  followed by `/32`. On a machine at Krystal, `ip -4 -br addr` shows it. Behind
+  a router that translates addresses, it is the public address of the router.
+- `organization`, `group` and each `package` are what you found
+  [above](#ids-and-permalinks). Also compare `data_center` and `network`.
+- `client_id`, `installation_id` and `repositories` are those of your GitHub
+  App.
+- `max` of the compute config is the highest number of machines that you want to
+  pay for at the same time.
+- If one size of machine is enough, remove the variant `large`, the target that
+  uses it, and the runner set `linux-large`.
+
+Then check the config:
 
 ```sh
 bin/onejob check --config ~/.config/onejob/onejob.yaml
 ```
 
 This finds mistakes in the config and in the keys. It sends no request, so it
-does not find a wrong token or ID.
+does not find a wrong token or ID, or a placeholder of the example that you
+forgot.
 
 ## Run it
 
@@ -171,10 +207,20 @@ bin/onejob run --config ~/.config/onejob/onejob.yaml
 ```
 
 The log goes to stderr. After a few seconds, it should say `listening for jobs`
-for each repository and runner set, and have no errors. The names of the runner
-sets are what workflows use in `runs-on`:
+for each repository and runner set, and have no lines with `WARN` or `ERROR`.
+
+onejob has then reached GitHub and Krystal. But it does not use the virtual
+machine group, the network, the package and the disk template before it creates
+a machine, which with a `min` of 0 is when the first job waits. Watch the log
+during that job. If one of them is wrong, it says `cannot create machine` with a
+reason. If the reason is that the virtual machine group has no security group,
+the ID of the group can also be wrong.
+
+The names of the runner sets are what workflows use in `runs-on`. To try it, put
+this into the file `.github/workflows/onejob.yml` in one of the repositories:
 
 ```yaml
+on: push
 jobs:
   test:
     runs-on: linux
@@ -188,6 +234,37 @@ which cost money all the time.
 
 onejob reads its config and all secrets when it starts, for now. To apply a
 change, stop it and start it again.
+
+### Keep it running
+
+onejob stays in the foreground. If you close its terminal, it goes on without a
+visible log, and `pkill -TERM -x onejob` stops it. To start it with the computer
+and to keep its log, let systemd run it. Stop the one in the terminal first, and
+then run this in the Git checkout:
+
+```sh
+sudo tee /etc/systemd/system/onejob.service > /dev/null <<EOF
+[Unit]
+Description=onejob
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+User=$USER
+ExecStart=$PWD/bin/onejob run --config $HOME/.config/onejob/onejob.yaml
+Restart=on-failure
+RestartSec=10
+TimeoutStopSec=2min
+
+[Install]
+WantedBy=multi-user.target
+EOF
+sudo systemctl daemon-reload
+sudo systemctl enable --now onejob
+```
+
+`journalctl -u onejob -f` shows the log, and `sudo systemctl restart onejob`
+applies a change of the config.
 
 ### Stopping
 
