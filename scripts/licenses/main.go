@@ -29,16 +29,24 @@ var allowed = []string{
 	"Apache-2.0", "BSD-1-Clause", "BSD-2-Clause", "BSD-3-Clause", "GooglePatentsFile", "ISC", "MIT",
 }
 
-// read are license files with more text than the licenses in them, which somebody has
-// read. The version is part of it, because the next one can have other terms.
-var read = []string{
-	// It says which files have which of its two licenses.
-	"gopkg.in/yaml.v3 v3.0.1: LICENSE",
+// known are the other lines that a license file can have, such as its title. Every line
+// that is not part of a license has to be here, because it can be another condition.
+var known = []string{
+	"MIT License",
+	"The MIT License (MIT)",
+	"BSD 2-Clause License",
+	"BSD 3-Clause License",
+	"ISC License",
+	// github.com/pelletier/go-toml/v2
+	"go-toml v2",
+	// gopkg.in/yaml.v3
+	"This project is covered by two different licenses: MIT and Apache.",
+	"#### MIT License ####",
+	"The following files were ported to Go from C files of libyaml, and thus",
+	"are still covered by their original MIT license, with the additional",
+	"### Apache License ###",
+	"All the remaining project files are covered by the Apache license:",
 }
-
-// maxUnknown is how many characters of a license file can be unknown. That is enough for
-// a title and a name, but not for another condition.
-const maxUnknown = 50
 
 var (
 	licenseName = regexp.MustCompile(`(?i)licen[cs]e|copying`)
@@ -104,7 +112,7 @@ func generate(dir string) ([]byte, error) {
 			files := strings.Join(t.files, ", ")
 			fmt.Fprintf(&out, "\n%s\n%s\n%s\n\n%s\n", strings.Repeat("=", 80), name, files, t.body)
 
-			names, unknown := t.scan(name+": "+files, cited, complete)
+			names, rest := t.scan(name+": "+files, cited, complete)
 			for _, id := range names {
 				if !slices.Contains(allowed, id) {
 					problems = append(problems, fmt.Errorf("%s: the license %s in %s is not one of those allowed", name, id, files))
@@ -113,8 +121,10 @@ func generate(dir string) ([]byte, error) {
 					licensed = true
 				}
 			}
-			if t.license && unknown > maxUnknown && !slices.Contains(read, name+": "+t.files[0]) {
-				problems = append(problems, fmt.Errorf("%s: %s has text that is not recognized", name, files))
+			for _, line := range rest {
+				if t.license && !slices.Contains(known, line) {
+					problems = append(problems, fmt.Errorf("%s: %s has a line that is not known: %s", name, files, line))
+				}
 			}
 		}
 		if !licensed {
@@ -129,11 +139,16 @@ func generate(dir string) ([]byte, error) {
 	return out.Bytes(), errors.Join(problems...)
 }
 
-// scan returns the names of the licenses in a text, and how many of its characters do not
-// belong to one. It records which licenses the text refers to, and which it has in full.
-func (t *text) scan(name string, cited map[string]string, complete map[string]bool) (names []string, unknown int) {
+// scan returns the names of the licenses in a text, and the lines that are not part of one. It records which licenses the text refers to, and which it has in full.
+func (t *text) scan(name string, cited map[string]string, complete map[string]bool) (names, rest []string) {
 	end := 0
-	skip := func(to int) { unknown += len(strings.TrimSpace(t.body[end:max(end, to)])) }
+	skip := func(to int) {
+		for line := range strings.Lines(t.body[end:max(end, to)]) {
+			if line = strings.TrimSpace(line); line != "" {
+				rest = append(rest, line)
+			}
+		}
+	}
 	for _, match := range licensecheck.Scan([]byte(t.body)).Match {
 		skip(match.Start)
 		end = match.End
@@ -154,7 +169,7 @@ func (t *text) scan(name string, cited map[string]string, complete map[string]bo
 			}
 		}
 	}
-	return names, unknown
+	return names, rest
 }
 
 // compiled finds what GoReleaser compiles, for all platforms together.

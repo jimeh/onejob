@@ -50,7 +50,7 @@ replace (
 		"both/NOTICE":           "Made by somebody.",
 		"both/inner/license.go": "// Copyright Somebody Else\n// It was copied.\n\n/*\nCopyright Another One\n*/\n\npackage inner",
 		// Its license is that of the module, but the year is only here.
-		"both/inner/year.go":        "// Copyright 2018 Example. Its license is in the LICENSE file.\n\npackage inner",
+		"both/inner/year.go":        "// Copyright 2018 Example.  All rights reserved.\n// Use of this source code is governed by a BSD-style\n// license that can be found in the LICENSE file.\n\npackage inner",
 		"both/inner/embed.go":       "package inner\nimport _ \"embed\"\n//go:embed scripts/run.sh\nvar run string",
 		"both/inner/scripts/run.sh": "#!/bin/sh\n\n# Copyright Script Author\n# All rights reserved.\ntrue\n",
 		"both/inner/scripts/NOTICE": "The script is from somewhere else.",
@@ -151,8 +151,12 @@ func TestGenerateFails(t *testing.T) {
 			"example.com/macos v1.0.0: its main directory has no license that is recognized",
 		},
 		"another condition": {
-			map[string]string{"both/LICENSE": license + "\nThe license does not include the right to sell the software."},
-			"example.com/both v1.0.0: LICENSE has text that is not recognized",
+			map[string]string{"both/LICENSE": license + "\nCommercial use is prohibited."},
+			"example.com/both v1.0.0: LICENSE has a line that is not known: Commercial use is prohibited.",
+		},
+		"an unknown license of a package": {
+			map[string]string{"both/inner/LICENSE": "All rights reserved."},
+			"example.com/both v1.0.0: inner/LICENSE has a line that is not known: All rights reserved.",
 		},
 		"another license in the code": {
 			map[string]string{"both/inner/license.go": gpl + "\npackage inner"},
