@@ -261,7 +261,7 @@
                 }
               },
               "discover": {
-                "description": "Serve all repositories of the installation. Prefer repositories.",
+                "description": "Serve all repositories of the installation, except for archived and disabled ones. Public ones also need discover_public or an entry in repositories. Prefer repositories.",
                 "type": "boolean",
                 "default": false
               },

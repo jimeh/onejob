@@ -123,7 +123,20 @@ func (n *node) walk(path string, value any, seen map[*node]bool, visit func(plac
 	}
 }
 
-// schemaConfigs are valid, and together have every table and list of the schema.
+// settings returns the paths of everything in tree that has a name in the schema.
+func (n *node) settings(tree any, seen map[*node]bool) map[string]bool {
+	settings := map[string]bool{}
+	n.walk("", tree, seen, func(p place) {
+		if p.unset != nil {
+			settings[p.path] = true
+		}
+	})
+	return settings
+}
+
+// schemaConfigs are valid, and together have every table and list of the schema. If
+// the reader asks for a setting only when another one has a certain text, a config
+// with that text belongs here too.
 func schemaConfigs(t *testing.T, dir string) map[string]any {
 	t.Helper()
 	example, err := os.ReadFile("../../docs/examples/onejob.yaml")
@@ -141,7 +154,9 @@ func schemaConfigs(t *testing.T, dir string) map[string]any {
 	}
 	configs := map[string]any{}
 	for name, content := range map[string]string{
-		"example":  string(example),
+		"example": string(example),
+		"no discover": replace(t, string(example),
+			"      repositories: =>       discover: false\n      repositories:"),
 		"discover": inline,
 		"discover public": replace(t, inline,
 			"discover: true => discover: true\n      discover_public: true\n      discover_interval: 2m"),
@@ -168,30 +183,12 @@ func readSchema(t *testing.T) *node {
 	return &root
 }
 
-// The reader records every setting that it asks for, also those that are not there.
-func TestSchemaHasSettings(t *testing.T) {
+// The settings in a table are only compared if a config has the table.
+func TestSchemaStructure(t *testing.T) {
 	root, seen := readSchema(t), map[*node]bool{}
-	for name, tree := range schemaConfigs(t, secrets(t)) {
-		_, r := read("onejob.yaml", tree)
-		settings := map[string]bool{}
-		root.walk("", tree, seen, func(p place) {
-			if p.unset != nil {
-				settings[p.path] = true
-			}
-		})
-		for _, path := range slices.Sorted(maps.Keys(r.known)) {
-			if !settings[path] {
-				t.Errorf("%s: the schema does not have %s", name, path)
-			}
-		}
-		for _, path := range slices.Sorted(maps.Keys(settings)) {
-			if !r.known[path] {
-				t.Errorf("%s: the reader does not know %s", name, path)
-			}
-		}
+	for _, tree := range schemaConfigs(t, secrets(t)) {
+		root.settings(tree, seen)
 	}
-
-	// The settings in a table are only compared if a config has the table.
 	var check func(path string, n *node)
 	check = func(path string, n *node) {
 		if n.Description == "" {
@@ -200,11 +197,14 @@ func TestSchemaHasSettings(t *testing.T) {
 		if (n.Type == "object" || n.Type == "array") && !seen[n] {
 			t.Errorf("add %s to a config in schemaConfigs", path)
 		}
+		if n.Additional.node != nil {
+			if len(n.Properties) > 0 {
+				t.Errorf("%s has settings next to names that are up to the operator", path)
+			}
+			check(join(path, "NAME"), n.Additional.node)
+		}
 		for name, child := range n.Properties {
 			check(join(path, name), child)
-		}
-		if n.Additional.node != nil {
-			check(join(path, "NAME"), n.Additional.node)
 		}
 		if n.Items != nil {
 			check(path+"[]", n.Items)
@@ -217,7 +217,8 @@ func TestSchemaHasSettings(t *testing.T) {
 var unknowable = regexp.MustCompile(`: the file does not exist;|: the compute config "[^"]*" has no variant "`)
 
 // Each setting is removed, added and changed on its own. The reader and the schema
-// must agree on every result.
+// must agree on every result, and the reader must ask for the settings that the schema
+// has. It records all that it asks for, also those that are not there.
 func TestSchemaAgrees(t *testing.T) {
 	probes := []any{
 		nil, true, false, 1.5, -1, 0, 1, math.MaxUint16, math.MaxUint16 + 1, math.MaxInt32, math.MaxInt32 + 1, math.MaxInt64,
@@ -232,9 +233,23 @@ func TestSchemaAgrees(t *testing.T) {
 			t.Parallel()
 			// Without the files of the secrets, because reading them each time is slow.
 			file := filepath.Join(t.TempDir(), "onejob.yaml")
+			reported := map[string]bool{}
 			compare := func(change string) {
 				t.Helper()
 				_, r := read(file, tree)
+				settings := root.settings(tree, map[*node]bool{})
+				for _, path := range slices.Sorted(maps.Keys(r.known)) {
+					if !settings[path] && !reported[path] {
+						reported[path] = true
+						t.Errorf("%s: the schema does not have %s", change, path)
+					}
+				}
+				for _, path := range slices.Sorted(maps.Keys(settings)) {
+					if !r.known[path] && !reported[path] {
+						reported[path] = true
+						t.Errorf("%s: the reader does not ask for %s", change, path)
+					}
+				}
 				problems := slices.DeleteFunc(r.problems, func(err error) bool { return unknowable.MatchString(err.Error()) })
 				err := checkSchema(t, tree)
 				if (len(problems) == 0) != (err == nil) {

@@ -63,6 +63,9 @@ A setting with the name `$schema` is an error, like every unknown setting.
 The schema does not know every rule. For example, it accepts a target with a
 variant that does not exist. Only `onejob check` says whether a config is valid.
 
+In YAML, write whole numbers as plain digits. onejob also reads `1_000`, for
+example, but the YAML language server takes that for text and marks it.
+
 The messages of Taplo can quote a whole table, with a secret that is in it. Keep
 secrets in files if you use it where others see its output, such as in CI.
 
