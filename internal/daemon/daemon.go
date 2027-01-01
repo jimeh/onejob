@@ -6,8 +6,12 @@ import (
 	"errors"
 	"log/slog"
 	"maps"
+	"net"
+	"net/http"
+	"net/netip"
 	"os"
 	"sync"
+	"time"
 
 	"github.com/jimeh/onejob/internal/config"
 	"github.com/jimeh/onejob/internal/jobs"
@@ -16,8 +20,19 @@ import (
 
 // Daemon is a pool with everything that it needs.
 type Daemon struct {
+	// Version is what the status says about the program. Listen listens where the status is
+	// answered, and nobody can ask for it if it is nil. Both must be set before Run.
+	Version string
+	Listen  func() (net.Listener, error)
+
 	log  *slog.Logger
 	pool *pool.Pool
+	// collector and shown are for the status and the health check.
+	collector *collector
+	shown     shown
+	// listenTCP and listenDelay are only different in tests.
+	listenTCP   func(netip.AddrPort) (net.Listener, error)
+	listenDelay time.Duration
 	// Only the goroutine of Run uses the rest.
 
 	// parts are those of the config in use.
@@ -48,9 +63,13 @@ func newDaemon(p *parts, log *slog.Logger) (*Daemon, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &Daemon{
+	d := &Daemon{
 		log: log, pool: made, parts: p, drivers: maps.Clone(p.compute), providers: maps.Clone(p.jobs),
-	}, nil
+		listenTCP: listenTCP, listenDelay: listenDelay,
+	}
+	d.collector = newCollector(d.collect)
+	d.shown.config = p.pool
+	return d, nil
 }
 
 var errEnded = errors.New("a jobs provider ended although it should run")
@@ -74,6 +93,14 @@ func (d *Daemon) Run(
 
 	ctx, cancel := context.WithCancelCause(ctx)
 	defer cancel(nil)
+	started := time.Now()
+	d.shown.update(func(f *facts) { f.started = started })
+	if d.Listen != nil {
+		defer d.startServer("status", d.Listen, http.HandlerFunc(d.answerStatus)).stop()
+	}
+	health := healthCheck{daemon: d, handler: d.newHealth(ctx, started)}
+	health.update()
+	defer health.stop()
 	d.log.Info("onejob has started")
 	var running sync.WaitGroup
 	running.Go(func() { d.pool.Run(ctx) })
@@ -113,8 +140,11 @@ func (d *Daemon) Run(
 			for name, j := range added.jobs {
 				serve(name, j.provider)
 			}
+			health.update()
 		}
 	}
+	stopping, unreachable := time.Now(), d.unreachable()
+	d.shown.update(func(f *facts) { f.stopping, f.unreachable = stopping, unreachable })
 	d.log.Info("stopping: jobs that run go on, and onejob waits for its calls in progress")
 	running.Wait()
 	d.log.Info("onejob has stopped")

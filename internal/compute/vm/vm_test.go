@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net/netip"
+	"slices"
 	"testing"
 	"time"
 
@@ -138,5 +139,22 @@ func TestAccess(t *testing.T) {
 	err = p.Start(t.Context(), list[0], "queue", jobs.Runner{Script: "script"})
 	if err == nil || err.Error() != "queue runs script" || accessor.got != want {
 		t.Errorf("Start(%v) = %v, want it for %v", accessor.got, err, want)
+	}
+}
+
+// reporter is a driver that knows problems.
+type reporter struct{ fakeDriver }
+
+func (*reporter) Problems() []string { return []string{"problem"} }
+
+func TestProblems(t *testing.T) {
+	for driver, want := range map[Driver][]string{&fakeDriver{}: nil, &reporter{}: {"problem"}} {
+		r, ok := New(driver, &fakeAccess{}).(compute.Reporter)
+		if !ok {
+			t.Fatal("the provider is no compute.Reporter")
+		}
+		if got := r.Problems(); !slices.Equal(got, want) {
+			t.Errorf("problems of %T = %q, want %q", driver, got, want)
+		}
 	}
 }

@@ -62,7 +62,8 @@ yet is reported as pending.
 ## Daemon
 
 `onejob run` reads the config, puts the parts together, takes the lock that is
-described below, and then runs the pool and all jobs providers. Next to them, it
+described below, begins to answer for its [status](#status-and-health), and then
+runs the pool and all jobs providers. Next to them, it
 [prepares and checks](#checks-at-the-start) each compute config at Krystal. A
 problem there is logged and stops nothing. Nothing contacts a service before the
 whole config is valid. `onejob check` does the same up to the lock. It works
@@ -92,9 +93,10 @@ limits:
 the calls in progress have ended, and jobs that run go on. The next process
 takes the machines over, as described under [Restart](#restart). Further signals
 change nothing, because ending at once could cut the creation of a machine or
-the start of a runner in half. SIGPIPE is ignored, because onejob would
-otherwise end in the middle of a call when nobody reads its log anymore. SIGHUP
-does not stop onejob either, but makes it read its config again.
+the start of a runner in half. That is so until the process has ended, so that a
+late signal does not change the exit status either. SIGPIPE is ignored, because
+onejob would otherwise end in the middle of a call when nobody reads its log
+anymore. SIGHUP does not stop onejob either, but makes it read its config again.
 
 If a jobs provider ends although it should run, its queues would get no machines
 without a word. onejob then logs an error, stops in the same way, and exits with
@@ -155,7 +157,9 @@ following order:
    never created with parts of two configs, and a jobs provider cannot report
    the demand of a queue whose runner set the pool does not know yet.
 6. New jobs providers start, and the groups and settings at Krystal are
-   [prepared and checked](#checks-at-the-start) where something changed.
+   [prepared and checked](#checks-at-the-start) where something changed. If the
+   address of the [health check](#health-check) changed, onejob listens there
+   and not on the old one anymore.
 
 The first four steps change nothing. If one of them fails, the whole config is
 refused and the old one stays in use, because a part of a config could be
@@ -165,10 +169,11 @@ or name therefore shows in the log afterwards, as after a start.
 
 The log then has the line `the new config is in use` with the settings that
 changed, but never with a value, or says that nothing changed. If the config is
-refused, each problem has an error that says so. Only one config is read at a
-time. Signals that arrive meanwhile lead to one more round after it, and none
-begins once onejob stops. onejob does not watch the files, because it cannot
-know when someone is done with changing them.
+refused, each problem has an error that says so, and `onejob status` shows them
+until another config was accepted. Only one config is read at a time. Signals
+that arrive meanwhile lead to one more round after it, and none begins once
+onejob stops. onejob does not watch the files, because it cannot know when
+someone is done with changing them.
 
 **Runner sets and limits.** They apply at once. If a `max` is lower, machines
 that are not needed are deleted and jobs are left to finish. A `max` of 0
@@ -205,6 +210,134 @@ onejob then empties the old one while it uses the new one.
 [Restart](#what-is-not-configured-anymore). A new name whose tag is the same as
 that of something that was removed is refused, because their machines could not
 be told apart.
+
+## Status and health
+
+`onejob status` shows an operator what onejob does, why jobs wait, and which
+machines may cost money for nothing. A health check over HTTP tells a supervisor
+or an alert whether onejob works. Both only look. They never change what the
+pool or a provider does, and they send no request to a service.
+
+### Where the status comes from
+
+The state is collected when someone asks for it, from one part after another:
+the daemon, the pool, the jobs providers and the compute providers. Each has a
+lock of its own and returns a copy at once, and no two locks are held together.
+The same state answers everyone for a second, and there is only one collection
+at a time. The number of those who ask therefore does not matter to the pool.
+
+The number of running jobs of a queue is the number of its machines that have a
+runner. This is correct after a restart too, before the jobs provider has
+reported the demand of the queue.
+
+The reasons why jobs wait come from the same code that decides where machines
+are created, so they cannot tell another story. The jobs and compute providers
+can say more about themselves, as described under
+[Adding a provider](#adding-a-provider).
+
+Errors of calls to services are in the status, as they are in the log. These are
+left out:
+
+- Secrets and scripts, which are not in the log either.
+- Errors of a check of a machine, because they can have output of the setup
+  script. The status only says that there is one in the log.
+- The name of a queue that only the machine knows, unless the jobs provider
+  serves a queue of that name for the same runner set. This happens after a
+  restart, and a job can write any name there. The status then says `unknown`.
+
+Every name and error is cleaned on both sides: control characters, line breaks
+and other characters that are not visible are replaced. No text can therefore
+control the terminal. One with more than 300 characters loses its middle,
+because an error ends with its cause.
+
+### How `onejob status` finds the process
+
+`onejob run` listens on the Unix socket `status.sock` in a directory of its own,
+`/tmp/onejob-UID-HASH`. UID is the number of the user, and HASH comes from the
+absolute path of the config. Only this user can open the directory and the
+socket.
+
+- The name only depends on the user and on the path that `--config` has. The
+  command never reads the config or a secret. It therefore works in a terminal
+  for a process that systemd runs, and also while the config is broken, which is
+  when it is needed most.
+- The path must be the same one. Links are not followed, because a config can be
+  a link whose target changes.
+- The directory is locked for as long as onejob listens. Only the process with
+  that lock makes or removes the socket, so a second one with the same config
+  leaves it alone. What is left of a process that was killed is used again.
+- If onejob cannot listen, it logs an error, goes on, and tries again every 10
+  seconds. Its machines need it more than anyone needs the status.
+- `/tmp` must be the same one for both. With `PrivateTmp=` in systemd or in a
+  container, run the command in the same namespace.
+- Another user of the computer can make the directory first. onejob then does
+  not use it and logs an error. This only keeps the status from working.
+
+The command gets JSON over HTTP, waits for at most 5 seconds and refuses an
+answer of another format. `--json` shows that JSON. Its field `format` is 1.
+Fields and codes of problems can be added without another format, so a program
+has to ignore those that it does not know. Every other change gets another
+number. The text of a problem and the output without `--json` can change at any
+time. A field that is missing is not known or does not apply.
+
+onejob answers until the calls in progress have ended, so the status also shows
+what a stop waits for. A config that was refused is in the status until another
+one was accepted.
+
+### Health check
+
+With the setting `health.address`, onejob answers `GET` and `HEAD` requests for
+two paths. The answer is 200 with `ok`, or 503 with `fail`, and says nothing
+else.
+
+**`/livez`** is for a supervisor that starts onejob again. It fails if the pool
+has not ended a turn for a minute. A turn usually comes every 10 seconds and
+never waits for a service, so slow calls, a slow start, a reload or a service
+that is down cannot cause this. It does not fail while onejob stops. The answer
+needs no lock, so it also comes if onejob hangs. It does not notice the
+following:
+
+- A call to a provider that never ends although its time is up. If that is a
+  list, `/readyz` fails.
+- A stop that hangs. How long it may take is up to the supervisor.
+
+**`/readyz`** is for an alert. It fails if `/livez` does, or if one of these
+lasts for 5 minutes:
+
+- The machines of a compute config cannot be listed. It only counts while a
+  runner set uses the compute config and its `max` is not 0. The time begins
+  again when it is used again. Pausing it while its service is down therefore
+  ends the alert.
+- A jobs provider gets no answer at all from its CI system. One queue that works
+  is enough, so a repository that GitHub refuses is no outage while another one
+  works. The time begins with the last answer, or with the first request of the
+  queue that is last in the slow start, if that is later. Until then, all that
+  have asked could be ones that GitHub refuses. An outage while repositories
+  still wait for their first request is therefore found later: up to about 7 and
+  a half minutes after a start with 60 queues, and 14 and a half with 200. Each
+  new queue begins the time again. A change during the slow start puts new
+  queues at the end of the line, where those that they replace still count, so
+  several changes add up. Without any queue, the time begins when the list of
+  repositories fails, or with the last answer for a queue if that is later.
+
+Once onejob stops, it asks no service anymore, and the silence after that is no
+outage, here and in the status. An outage from before the stop is still shown.
+Only a list of machines that was in progress can still end it.
+
+Do not let a supervisor restart onejob because of `/readyz`. A restart does not
+repair a service. A pool that is full, a config that was refused and a machine
+that cannot be deleted are only in the status.
+
+An address that is in use keeps onejob neither from starting nor from using a
+new config. onejob logs an error, shows it in the status, and tries again every
+10 seconds. A host name is refused, because looking it up would wait for a
+service. An IPv4 address does not listen on IPv6.
+
+There is no encryption and no password, and everyone who can reach the address
+can ask. Each request has little time, and there are at most 64 connections at a
+time. Someone who keeps all of them busy makes the check fail, so that a
+supervisor restarts onejob. Use an address that only the supervisor can reach,
+such as `127.0.0.1`.
 
 ## Life of a machine
 
@@ -421,10 +554,10 @@ because the job may already have a machine. The warning is repeated after a
 restart, or if the set had a compute config in between that was not paused.
 
 Once no machine is left, the log says once that the compute config can be
-removed. This is not before `ready_timeout` after the start or after the last
-moment at which it could get a machine, which is usually the pause, because a
-machine can appear late. Raising `max` and setting it to 0 again starts that
-time again, but another change of the config does not.
+removed, and `onejob status` shows it. This is not before `ready_timeout` after
+the start or after the last moment at which it could get a machine, which is
+usually the pause, because a machine can appear late. Raising `max` and setting
+it to 0 again starts that time again, but another change of the config does not.
 
 ### Capacity
 
@@ -669,9 +802,9 @@ To remove one so that a restart or a crash in between does no harm:
 
 1. Set its `max` to 0, [apply](#reading-the-config-again) that, and keep
    everything else. This [pauses](#pausing-a-compute-config) the config.
-2. Wait until the log says that the config can be removed. This happens once no
-   machine is left, and not earlier than `ready_timeout` after the start or the
-   first step, which is 10 minutes by default.
+2. Wait until the log or `onejob status` says that the config can be removed.
+   This happens once no machine is left, and not earlier than `ready_timeout`
+   after the start or the first step, which is 10 minutes by default.
 3. If an earlier process was killed while it created a machine, look at the
    compute service. That machine may still appear later.
 4. Remove the config and all targets on it in one change, because a target on a
@@ -1209,8 +1342,10 @@ Errors of the library can contain credentials: the URL of the message queue, or
 parts of an answer that could not be decoded. The provider replaces every error
 by one of its own. It says what failed and has the HTTP status, the network
 error or the time that a rate limit lasts, but no URL and no text from GitHub.
-If GitHub refuses a request, the error also says to check where the App is
-installed, its permissions and the name in the configuration.
+For a queue that cannot get jobs, the status leaves out that time, because it
+has the time of the next attempt. If GitHub refuses a request, the error also
+says to check where the App is installed, its permissions and the name in the
+configuration.
 
 ### Capacity and waiting jobs
 
@@ -1220,8 +1355,9 @@ taken, the capacity of a queue in the pool is the number of machines that it
 holds, so a job that waits would be hidden, and the queue would not get in line.
 The provider therefore reports one more than the capacity in the pool. The pool
 then sees that the queue waits, but not always how many jobs it has. The others
-appear when the capacity rises. That can take another 50 seconds, because the
-new capacity is only sent with the next poll.
+appear when the capacity rises. Until then, the number of waiting jobs in the
+status is too low. That can take another 50 seconds, because the new capacity is
+only sent with the next poll.
 
 GitHub does not know that scale sets share machines, so it assigns jobs that
 have to wait for one. If no runner takes such a job within 5 minutes, GitHub
@@ -1490,6 +1626,12 @@ Each check ends by itself, in one of these ways:
 A check that has no result after 60 seconds ends as not certain, so that the
 others run too. A wrong `data_center` can also show as an error for `network`,
 because the network is then in another data center.
+
+What a check found is in the [status](#status-and-health), with the time of the
+check if it is not repeated, until Krystal accepts a request for a machine that
+proves it wrong. This also applies to a check that began before that and ends
+after it. Why the groups are not ready is there in the same way, always with the
+time, because a refusal is not repeated before a job needs the next machine.
 
 No result stops onejob or keeps it from creating machines. Machines that run
 need the daemon, and other compute configs may work. Krystal refuses a machine
@@ -1772,6 +1914,21 @@ provider how new settings are taken over:
 A compute provider can help the operator in two ways. A check can say why a
 machine is not ready, without any text from the machine. The error of a deletion
 can say that it only needs more time.
+
+Both kinds of provider can tell more for the [status](#status-and-health), with
+an optional interface. Its method returns at once, without a request, and its
+texts have no secret and nothing from a machine. This also applies to the errors
+of all other methods except for the check of a machine, because the status shows
+them:
+
+- `jobs.Reporter` says which queues are connected, since when and why others
+  fail, and since when the CI system has not answered at all. Time in which the
+  provider has not asked for all queues yet does not count. For a provider that
+  polls, connected means that the last poll worked. Without it, the status has
+  no numbers of queues, and `/readyz` does not notice that the provider has no
+  connection.
+- `compute.Reporter` has problems that no call of the pool shows, such as a
+  wrong setting that a check found.
 
 Calls must end when they are told to, because onejob waits for them before it
 stops. Settings that only one provider has stay in the configuration of that

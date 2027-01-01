@@ -69,6 +69,7 @@ func TestChanges(t *testing.T) {
 		{"linux-large: => linux-other:", []string{
 			"jobs.personal.runner_sets.linux-large (removed)", "jobs.personal.runner_sets.linux-other (new)",
 		}},
+		{"ssh: => health: {address: 127.0.0.1:9180}\nssh:", []string{"health.address"}},
 		{"personal: => work:", []string{"jobs.personal (removed)", "jobs.work (new)"}},
 	} {
 		t.Run(tt.change, func(t *testing.T) {

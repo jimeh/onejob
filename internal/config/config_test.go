@@ -232,6 +232,22 @@ func TestValid(t *testing.T) {
 				return g.Organization == "octo" && g.RunnerGroup == "Big Builders" && g.Discover == "" && len(g.Repositories) == 0
 			},
 		},
+		"no health check": {minimalYAML, minimalTOML, func(c Config) bool { return !c.HealthAddress.IsValid() }},
+		"health check": {
+			"health: {address: 127.0.0.1:9180}\n" + minimalYAML,
+			"[health]\naddress = \"127.0.0.1:9180\"\n" + minimalTOML,
+			func(c Config) bool { return c.HealthAddress.String() == "127.0.0.1:9180" },
+		},
+		"health check on IPv6": {
+			"health: {address: '[::]:65535'}\n" + minimalYAML,
+			"[health]\naddress = \"[::]:65535\"\n" + minimalTOML,
+			func(c Config) bool { return c.HealthAddress.String() == "[::]:65535" },
+		},
+		"IPv4 health check written as IPv6": {
+			"health: {address: '[::ffff:127.0.0.1]:9180'}\n" + minimalYAML,
+			"[health]\naddress = \"[::ffff:127.0.0.1]:9180\"\n" + minimalTOML,
+			func(c Config) bool { return c.HealthAddress.String() == "127.0.0.1:9180" },
+		},
 		"a name that looks like a number": {
 			strings.ReplaceAll(minimalYAML, "london", `"2404"`),
 			strings.ReplaceAll(strings.ReplaceAll(minimalTOML, `"london"`, `"2404"`), "london", "2404"),
@@ -267,6 +283,13 @@ func TestProblems(t *testing.T) {
 		},
 		"unknown in the pool": {
 			"compute:\n => pool: {interval: 1s}\ncompute:\n", "[ssh] => [pool]\ninterval = \"1s\"\n[ssh]", `pool: unknown setting "interval"`,
+		},
+		"unknown in the health check": {
+			"ssh: => health: {address: '127.0.0.1:1', port: 1}\nssh:",
+			"[ssh] => [health]\naddress = \"127.0.0.1:1\"\nport = 1\n[ssh]", `health: unknown setting "port"`,
+		},
+		"no address for the health check": {
+			"ssh: => health: {}\nssh:", "[ssh] => [health]\n[ssh]", "health.address: is missing",
 		},
 		"unknown in a compute config": {
 			"max: 8 => max: 8\n    maxx: 8", "max = 8 => max = 8\nmaxx = 8", `compute.london: unknown setting "maxx"`,
@@ -521,6 +544,18 @@ func TestProblems(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestHealthAddressProblems(t *testing.T) {
+	const want = "health.address: must be an IP address with a port, such as 127.0.0.1:9180 or [::1]:9180"
+	for _, address := range []string{
+		"127.0.0.1", ":9180", "localhost:9180", "127.0.0.1:0", "127.0.0.1:65536", "127.0.0.1:http", "::1:9180", "127.0.0.1:9180/",
+	} {
+		_, _, problem := load(t, filepath.Join(secrets(t), "a.yaml"), "health: {address: '"+address+"'}\n"+minimalYAML)
+		if !strings.HasSuffix(problem, want) || strings.Contains(problem, "\n") {
+			t.Errorf("%q: error = %s", address, problem)
+		}
 	}
 }
 

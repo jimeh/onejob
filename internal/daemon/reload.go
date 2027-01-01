@@ -9,6 +9,7 @@ import (
 	"reflect"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/jimeh/onejob/internal/access/ssh"
 	"github.com/jimeh/onejob/internal/config"
@@ -54,6 +55,7 @@ func (d *Daemon) reload(
 	}
 	if reflect.DeepEqual(next.config, d.parts.config) {
 		d.log.Info("the config was read again, and nothing changed")
+		d.noteReload()
 	} else if !d.apply(ctx, next, added) {
 		d.release(key)
 		return added
@@ -63,11 +65,23 @@ func (d *Daemon) reload(
 	return added
 }
 
-// refuse logs each problem of a config that is not used.
+// refuse logs each problem of a config that is not used, and keeps them for the status.
 func (d *Daemon) refuse(err error) {
+	var problems []string
 	for line := range strings.Lines(err.Error()) {
-		d.log.Error("the new config is not used, and the old one stays in use", "error", strings.TrimSpace(line))
+		problem := strings.TrimSpace(line)
+		d.log.Error("the new config is not used, and the old one stays in use", "error", problem)
+		problems = append(problems, problem)
 	}
+	d.shown.update(func(f *facts) { f.refused, f.refusal = time.Now(), problems })
+}
+
+// noteReload notes that the parts of the last config are in use.
+func (d *Daemon) noteReload() {
+	d.shown.update(func(f *facts) {
+		f.reloaded, f.refused, f.refusal = time.Now(), time.Time{}, nil
+		f.config = d.parts.pool
+	})
 }
 
 // apply makes the next parts the ones in use, and puts those that have to run now into
@@ -132,6 +146,7 @@ func (d *Daemon) apply(ctx context.Context, next, added *parts) bool {
 	maps.Copy(d.drivers, next.compute)
 	maps.Copy(d.providers, next.jobs)
 	d.parts = next
+	d.noteReload()
 	d.log.Info("the new config is in use", "changed", strings.Join(config.Changes(old.config, next.config), ", "))
 	return true
 }

@@ -58,14 +58,15 @@ func (p *Pool) expire(now time.Time) {
 		if reason := p.unusable(m, now); reason != "" {
 			if m.phase == booting {
 				// The setup may be broken, or the machine cannot be reached.
-				log := m.log
+				log, failure := m.log, "its machine was never ready: "+reason
 				// If the machine stopped, the cause is its setup and not what the last
 				// check found.
 				if m.reason != "" && m.State != compute.StateStopped {
 					log = log.With("last_check", m.reason)
+					failure += ": " + m.reason
 				}
 				log.Warn("machine was never ready", "reason", reason)
-				p.fail(m.set, m.target, now)
+				p.fail(m.set, m.target, now, failure)
 				if m.State == compute.StateStopped {
 					m.failed = true
 					m.target.restUntil = now.Add(p.cfg.CreateGrace)
@@ -268,7 +269,7 @@ type want struct {
 func (p *Pool) grow(ctx context.Context, now time.Time) {
 	coming := map[*set]int{}
 	for _, s := range p.sets {
-		coming[s] = p.count(p.reliable(s, now), idle, booting, creating, lost)
+		coming[s] = p.coming(s, now)
 	}
 
 	// The machine for a place that is not free yet is only created in a later step,

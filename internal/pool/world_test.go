@@ -6,6 +6,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/base32"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -289,6 +290,9 @@ func (w *world) start(demands ...any) testPool {
 		p.stop()
 		if strings.Contains(logs.String(), secret) {
 			w.t.Error("the script of a runner was logged")
+		}
+		if state, err := json.Marshal(p.Status()); err != nil || strings.Contains(string(state), secret) {
+			w.t.Errorf("the status has the script of a runner, or the error %v", err)
 		}
 	})
 	return p

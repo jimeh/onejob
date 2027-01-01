@@ -376,6 +376,16 @@ or `ERROR`, and two signs that everything works:
   Krystal, for each compute config without a `group`. With a `group`, there is
   no such line.
 
+In another terminal, look at what onejob does:
+
+```sh
+bin/onejob status --config ~/.config/onejob/onejob.yaml
+```
+
+Each compute config should be `ok`, all queues should be connected, and there
+should be no problems. With many repositories, it takes a while until all are
+connected. See [What does onejob do?](#what-does-onejob-do) for more.
+
 If the log says `check the client ID and the private key`, also check the name
 in the config, the permissions of the App and where it is installed.
 
@@ -414,8 +424,8 @@ bin/onejob check --config ~/.config/onejob/onejob.yaml && pkill -HUP -x onejob
 With systemd, as described below, use `sudo systemctl reload onejob` in place of
 `pkill`. The log then says `the new config is in use` with the settings that
 changed. If it says `the new config is not used, and the old one stays in use`,
-it also has the reason. Correct that before onejob starts again. With most
-mistakes, it does not start, but it does with these:
+it also has the reason, and so does `onejob status`. Correct that before onejob
+starts again. With most mistakes, it does not start, but it does with these:
 
 - With another SSH key, onejob cannot reach the machines from before. It only
   finds those in a `group` from the config.
@@ -466,17 +476,51 @@ applies a change of the config. After an update of onejob, use
 command worked, add the line with `ExecReload`, run
 `sudo systemctl daemon-reload`, and restart onejob once.
 
+### What does onejob do?
+
+`onejob status` shows the compute configs, runner sets and machines, and then
+the problems that onejob knows, such as why jobs wait or that a machine cannot
+be deleted:
+
+```sh
+bin/onejob status --config ~/.config/onejob/onejob.yaml
+```
+
+- Run it as the same user and with the same path of the config as `onejob run`.
+  It does not read the config, so it also works after a mistake in there. For
+  another user, put `sudo -u USER` in front of it and write the path without
+  `~`.
+- It finds the process by a socket in `/tmp`. If the unit of systemd has
+  `PrivateTmp=` or onejob runs in a container, run the command in there too.
+- After an update of onejob, restart the daemon before you use it.
+- It exits with 0 if onejob answers, also if there are problems. `--json` is for
+  programs, and [Design](design.md#how-onejob-status-finds-the-process) says
+  what they can rely on.
+- The number of waiting jobs can be too low. GitHub does not show all of them
+  while the machines are busy.
+
+For a supervisor or an alert, set [`health.address`](configuration.md#health).
+This checks it:
+
+```sh
+curl http://127.0.0.1:9180/livez
+curl http://127.0.0.1:9180/readyz
+```
+
+systemd does not ask such an address. Docker and Kubernetes can, or any program
+for monitoring. Let them restart onejob only because of `/livez`.
+
 ### Stopping
 
 onejob stops after SIGTERM or SIGINT (Ctrl-C), and then exits with 0. Jobs that
 run go on, and the next start takes their machines over. Machines that exist
 cost money while onejob is stopped, because nothing deletes them.
 
-It first waits for its calls in progress. Creating a machine can take 2 and a
-half minutes, so let a supervisor wait for at least 3 minutes before it ends the
-process by force, such as with `TimeoutStopSec=3min` in systemd or
-`stop_grace_period: 3m` in Docker Compose. Otherwise a machine may stay behind
-that onejob does not know yet.
+It first waits for its calls in progress, and `onejob status` still works then.
+Creating a machine can take 2 and a half minutes, so let a supervisor wait for
+at least 3 minutes before it ends the process by force, such as with
+`TimeoutStopSec=3min` in systemd or `stop_grace_period: 3m` in Docker Compose.
+Otherwise a machine may stay behind that onejob does not know yet.
 
 If onejob exits with 1, it failed or the config is wrong. A supervisor should
 start it again, because one reason is a part that ended unexpectedly. The exit

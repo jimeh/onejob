@@ -157,6 +157,30 @@ When machines are replaced. The whole table is optional.
   longer than `max_idle`. A job that starts at once has at least the difference
   between both.
 
+## `health`
+
+An optional check over HTTP that says whether onejob works. Without this table,
+onejob does not listen on any address.
+
+| Setting   | Default  | Meaning                                             |
+| --------- | -------- | --------------------------------------------------- |
+| `address` | required | An IP address with a port, such as `127.0.0.1:9180` |
+
+It answers with 200 or 503, and nothing else about onejob:
+
+- `/livez` fails if onejob hangs. A supervisor can then start it again.
+- `/readyz` also fails if onejob has had no connection to a service that it
+  needs for 5 minutes. Use it for an alert, but not for a restart, which would
+  not help.
+
+There is no password and no encryption. Everyone who can reach the address can
+ask, and could also keep it so busy that a supervisor restarts onejob. So use
+`127.0.0.1` or `[::1]` if you can. `0.0.0.0` listens on all IPv4 addresses, and
+`[::]` on all IPv6 addresses. Host names are an error.
+
+If onejob cannot listen there, it logs an error, runs on and tries again. See
+[Health check](design.md#health-check) for what each of them covers.
+
 ## `compute`
 
 The places where machines are created. Each has a name of your choice, and at
@@ -203,12 +227,13 @@ it while there are machines.
 There can be several, also in the same organization. Two of them must never have
 the same `group`.
 
-To remove one, first set its `max` to 0, and wait until the log says that it can
-be removed. Then remove it together with all targets on it. If you remove it at
-once, onejob deletes its machines as long as it runs. But after a restart or a
-crash, nothing deletes them, and they stay and cost money. The token must also
-stay valid until the log says that the compute config that was removed has no
-machine left. After the steps above, that only takes a few seconds.
+To remove one, first set its `max` to 0, and wait until the log or
+`onejob status` says that it can be removed. Then remove it together with all
+targets on it. If you remove it at once, onejob deletes its machines as long as
+it runs. But after a restart or a crash, nothing deletes them, and they stay and
+cost money. The token must also stay valid until the log says that the compute
+config that was removed has no machine left. After the steps above, that only
+takes a few seconds.
 
 The config must be valid without it:
 

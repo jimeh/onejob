@@ -1,7 +1,10 @@
 // Package jobs defines what onejob needs from a CI system.
 package jobs
 
-import "context"
+import (
+	"context"
+	"time"
+)
 
 // Queue is the smallest scope that a runner can be registered for, in one runner
 // set. For GitHub that is one repository or one organization, and the scale set in
@@ -17,7 +20,9 @@ type Queue struct {
 // Provider connects onejob to one CI system.
 //
 // Methods must be safe for concurrent use. They must return soon after their
-// context is canceled, because the pool waits for them.
+// context is canceled, because the pool waits for them. Their errors are shown in the
+// log and in the status, so they must contain no credentials and no output of a machine
+// or a job.
 type Provider interface {
 	// Run reports the demand of every queue to the pool until ctx is canceled.
 	Run(ctx context.Context, pool Pool) error
@@ -69,6 +74,44 @@ type Provider interface {
 	// queues and runner sets that it does not serve anymore. Otherwise their runners
 	// that wait would hold their machines.
 	RemoveRunner(ctx context.Context, queue Queue, name string) (bool, error)
+}
+
+// Reporter is a Provider that can tell how it is connected to the CI system. It is
+// optional, and only for people and alerts.
+type Reporter interface {
+	// Report returns at once and sends no request. Its texts must not contain credentials.
+	Report() Report
+}
+
+// Report is the state of the connection to a CI system.
+type Report struct {
+	// Queues are all queues that the provider serves now.
+	Queues []QueueReport
+	// Unreachable is since when the provider has asked the CI system and got no useful
+	// answer at all. It is zero if it has got one lately, or while it has not asked yet for
+	// everything that it serves now.
+	Unreachable time.Time
+	// Problems are others than those of queues, such as that the list of repositories
+	// cannot be read.
+	Problems []string
+}
+
+// QueueReport is the state of the connection for one queue.
+type QueueReport struct {
+	Queue Queue
+	// Connected means that the last attempt to ask for jobs succeeded, or that a session is
+	// open.
+	Connected bool
+	// Answered is when the CI system last answered, or zero if it never did.
+	Answered time.Time
+	// Failing is since when all attempts fail, and Failure is why the last one did. They are
+	// empty if it succeeded or if there was none yet. Queues that fail for the same reason
+	// should have the same Failure, because the status groups them by it.
+	Failing time.Time
+	Failure string
+	// NextAttempt is when the provider tries again, or for the first time. It is zero if it
+	// does not wait.
+	NextAttempt time.Time
 }
 
 // Pool is the view that a Provider has of the machines shared by all queues.

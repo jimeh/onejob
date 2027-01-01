@@ -93,6 +93,14 @@ func (p provider) Start(ctx context.Context, m compute.Machine, queue string, r 
 	return p.access.Start(ctx, target(m), queue, r)
 }
 
+// Problems implements compute.Reporter. There are none if the driver is no Reporter.
+func (p provider) Problems() []string {
+	if r, ok := p.Driver.(compute.Reporter); ok {
+		return r.Problems()
+	}
+	return nil
+}
+
 func convert(m Machine) compute.Machine {
 	if m.State == compute.StateRunning && !m.Address.IsValid() {
 		m.State = compute.StatePending

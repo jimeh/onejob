@@ -12,6 +12,10 @@ pool:
   max_idle: 4h
   max_lifetime: 12h
 
+# An optional check over HTTP that says whether onejob works:
+# health:
+#   address: 127.0.0.1:9180
+
 compute:
   london:
     max: 8

@@ -131,6 +131,7 @@ func (w *workers) update(ctx context.Context) {
 	reported := map[jobs.Queue]bool{}
 	for _, r := range stopped {
 		delete(w.running, r.id)
+		r.setTurn(time.Time{})
 		if wanted[r.id] == nil {
 			w.pool.SetDemand(r.id, 0)
 		} else {
@@ -140,7 +141,8 @@ func (w *workers) update(ctx context.Context) {
 	for id, q := range wanted {
 		if w.running[id] == nil {
 			w.start(ctx, &worker{
-				queue: q, pool: w.pool, pace: w.pace, answered: time.Now(), reported: reported[id],
+				queue: q, provider: w.provider, pool: w.pool, pace: w.pace,
+				answered: time.Now(), reported: reported[id],
 			})
 		}
 	}
@@ -150,7 +152,9 @@ func (w *workers) start(ctx context.Context, added *worker) {
 	ctx, cancel := context.WithCancel(ctx)
 	done := make(chan struct{})
 	w.running[added.id] = &running{added, cancel, done}
+	added.observe(func(o *observation) { *o = observation{answered: o.answered} })
 	begin := w.pace.next()
+	added.setTurn(begin)
 	go func() {
 		defer close(done)
 		defer cancel()
@@ -187,8 +191,9 @@ func (p *pace) next() time.Time {
 // worker reports the demand of one queue. Nothing else does while it runs.
 type worker struct {
 	*queue
-	pool jobs.Pool
-	pace *pace
+	provider *Provider
+	pool     jobs.Pool
+	pace     *pace
 	// keyChanged is closed if the key of the App has changed since the last attempt began.
 	keyChanged <-chan struct{}
 	// answered is when GitHub last opened a session or answered a poll, or when the
@@ -212,6 +217,7 @@ func (w *worker) run(ctx context.Context) {
 		if err == nil {
 			err = w.listen(ctx, session)
 		}
+		w.noteFailure(ctx, err)
 		if session != nil {
 			// If this fails, GitHub refuses the next session for a while.
 			_, _ = call(context.WithoutCancel(ctx), closeTimeout, "close the session",
@@ -270,7 +276,7 @@ func (w *worker) open(ctx context.Context) (*scaleset.MessageSessionClient, erro
 		return session, errors.New("github: the session has no statistics")
 	}
 	w.log.Info("listening for jobs")
-	w.answered = time.Now()
+	w.noteAnswer()
 	w.reported = true
 	w.pool.SetDemand(w.id, statistics.TotalAssignedJobs)
 	return session, nil
@@ -319,7 +325,7 @@ func (w *worker) listen(ctx context.Context, session *scaleset.MessageSessionCli
 		if err != nil {
 			return err
 		}
-		w.answered = time.Now()
+		w.noteAnswer()
 		if message != nil {
 			if err := w.handle(ctx, session, message); err != nil {
 				return err
@@ -384,6 +390,7 @@ func (b *backoff) next(err error) time.Duration {
 // the demand again. A worker that never had a session has nothing to give up.
 func (w *worker) wait(ctx context.Context, end time.Time) {
 	for {
+		w.observe(func(o *observation) { o.next = end })
 		until, old := end, w.answered.Add(keepDemand)
 		givesUp := w.reported && !old.After(end)
 		if givesUp {
