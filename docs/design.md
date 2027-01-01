@@ -315,8 +315,10 @@ lasts for 5 minutes:
   have asked could be ones that GitHub refuses. An outage while repositories
   still wait for their first request is therefore found later: up to about 7 and
   a half minutes after a start with 60 queues, and 14 and a half with 200. Each
-  new queue begins the time again. Without any queue, only the list of
-  repositories counts.
+  new queue begins the time again. A change during the slow start puts new
+  queues at the end of the line, where those that they replace still count, so
+  several changes add up. Without any queue, the time begins when the list of
+  repositories fails, or with the last answer for a queue if that is later.
 
 Once onejob stops, it asks no service anymore, and the silence after that is no
 outage, here and in the status. An outage from before the stop is still shown.

@@ -58,11 +58,8 @@ func (p *Provider) silentSince() time.Time {
 	for _, s := range p.serving {
 		for set := range p.images {
 			q := s.queues[set]
-			if q == nil {
-				continue // It is about to be made, or cannot be.
-			}
-			if q.turn.IsZero() {
-				return time.Time{}
+			if q == nil || q.turn.IsZero() {
+				return time.Time{} // Its worker is about to start.
 			}
 			if q.turn.After(since) {
 				since = q.turn

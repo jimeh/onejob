@@ -308,6 +308,25 @@ func TestReportOutageAfterChangeBack(t *testing.T) {
 	})
 }
 
+// Until Run has made the queue of a new repository, it waits for its turn like one that is made.
+func TestReportBeforeQueueIsMade(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := newFake(t)
+		f.answer = func(string, *http.Request) (*http.Response, error) {
+			return response(http.StatusServiceUnavailable, ""), nil
+		}
+		cfg := f.config()
+		p := f.provider(cfg)
+		stop := f.run(p)
+		f.after(10 * time.Minute)
+		f.wantReachable(p, "before the change", 0)
+		stop() // So nothing makes the queue.
+		cfg.Repositories = append(cfg.Repositories, "octo/new")
+		p.Update(f.provider(cfg))
+		f.wantReachable(p, "after the change", -1)
+	})
+}
+
 // One queue less is no outage, but then only the list of repositories can show that GitHub
 // works.
 func TestReportDiscoveryAlone(t *testing.T) {
