@@ -102,7 +102,7 @@ func (p *Provider) change(s settings, loaded bool) {
 		p.listFailing, p.listFailure = time.Time{}, "" // It was about something else.
 	}
 	if s.app != p.app {
-		p.answered = time.Time{}
+		p.asking = time.Time{} // No worker has this App yet.
 	}
 	p.settings = s
 	p.serve()

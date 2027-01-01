@@ -3,6 +3,7 @@ package github
 import (
 	"fmt"
 	"net/http"
+	"slices"
 	"strings"
 	"testing"
 	"testing/synctest"
@@ -69,19 +70,12 @@ func TestReportSlowStart(t *testing.T) {
 // The new workers are at the end of the line that the old ones made. Nothing asks GitHub
 // before their turn, so its silence until then says nothing.
 func TestReportSlowStartAgain(t *testing.T) {
-	names := func(prefix string) []string {
-		var names []string
-		for i := range 200 {
-			names = append(names, fmt.Sprintf("octo/%s-%d", prefix, i))
-		}
-		return names
-	}
 	for name, tt := range map[string]struct {
 		at, back time.Duration // of the change, and of the end of a break if there is one
 		change   func(cfg *Config)
 	}{
 		"another App":               {at: time.Second, change: func(cfg *Config) { cfg.ClientID = "other" }},
-		"other repositories":        {at: time.Second, change: func(cfg *Config) { cfg.Repositories = names("new") }},
+		"other repositories":        {at: time.Second, change: func(cfg *Config) { cfg.Repositories = repositories("new", 200) }},
 		"retired for a moment":      {at: time.Second, back: 2 * time.Second},
 		"retired for a long time":   {at: 20 * time.Minute, back: time.Hour},
 		"another App after a while": {at: time.Hour, change: func(cfg *Config) { cfg.ClientID = "other" }},
@@ -90,7 +84,7 @@ func TestReportSlowStartAgain(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				f := newFake(t)
 				cfg := f.config()
-				cfg.Repositories = names("old")
+				cfg.Repositories = repositories("old", 200)
 				p := f.provider(cfg)
 				defer f.run(p)()
 				f.after(tt.at)
@@ -117,17 +111,28 @@ func TestReportSlowStartAgain(t *testing.T) {
 	}
 }
 
-// The refused one is the only one that has asked for a while. Its failure is the newest thing
-// that is known, but it still says nothing about GitHub.
+// repositories returns as many names as the number says.
+func repositories(prefix string, n int) []string {
+	var names []string
+	for i := range n {
+		names = append(names, fmt.Sprintf("octo/%s-%d", prefix, i))
+	}
+	return names
+}
+
+// The failure of the refused one says nothing about GitHub, also if it is the only one that
+// asks for many minutes because all that work were replaced.
 func TestReportRefusedAmongNew(t *testing.T) {
 	const refused = "octo/refused"
-	for name, tt := range map[string]struct {
-		later time.Duration // between the refusal and the change
-		added int           // how many repositories replace those that work
-	}{
-		"right after the refusal": {0, 120},
-		// It is the last one that waits, and then the only other one that asks.
-		"by a single one": {10 * time.Second, 1},
+	both := []string{"octo/works", refused}
+	line := repositories("old", 120) // They take more than 5 minutes to begin.
+	more := slices.Concat(line, both)
+	all := append(repositories("new", 120), refused)
+	// Each step replaces the repositories. Within one, the order of the workers is random.
+	for name, steps := range map[string][][]string{
+		"all others are new":     {both, more, all},
+		"the only other is new":  {both, more, {refused, "octo/new"}},
+		"it has its turn before": {line[:20], slices.Concat(line[:20], both[1:]), slices.Concat(line, both[1:]), all},
 	} {
 		t.Run(name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
@@ -142,39 +147,128 @@ func TestReportRefusedAmongNew(t *testing.T) {
 					return nil, nil
 				}
 				cfg := f.config()
-				cfg.Repositories = []string{refused}
-				for i := range 120 {
-					cfg.Repositories = append(cfg.Repositories, fmt.Sprintf("octo/old-%d", i))
-				}
+				cfg.Repositories = steps[0]
 				p := f.provider(cfg)
 				defer f.run(p)()
 				at := time.Duration(0)
-				// The order is random. Without any answer, the refusal would be all that is known.
-				answered := func() bool {
-					for _, q := range reports(p) {
-						if q.Connected {
-							return true
-						}
-					}
-					return false
-				}
-				for ; reports(p)[refused].Failing.IsZero() || !answered(); at += 100 * time.Millisecond {
+				for _, names := range steps[1:] {
+					at += 3 * time.Second // The first one has its answer.
 					f.after(at)
+					cfg.Repositories = names
+					p.Update(f.provider(cfg))
 				}
-				at += tt.later
-				f.after(at)
-				cfg.Repositories = []string{refused}
-				for i := range tt.added {
-					cfg.Repositories = append(cfg.Repositories, fmt.Sprintf("octo/new-%d", i))
-				}
-				p.Update(f.provider(cfg))
-				for end := at + 7*time.Minute; at < end; at += time.Second {
+				for end := at + 9*time.Minute; at < end; at += time.Second {
 					f.after(at)
 					f.wantReachable(p, fmt.Sprintf("at %v", at), -1)
 				}
 			})
 		})
 	}
+}
+
+// An answer from before a change must not hide that no new worker gets one, although some of
+// them still wait for their turn.
+func TestReportOutageAfterChange(t *testing.T) {
+	const queues = 120
+	for name, tt := range map[string]struct {
+		at, back time.Duration // when GitHub fails and the repositories change, and when a break ends
+		first    time.Duration // when the first new worker asks
+	}{
+		"behind the line of the old ones": {at: time.Second, first: (queues - startBurst + 1) * startInterval},
+		"after a while":                   {at: time.Hour, first: time.Hour},
+		"after a break":                   {at: time.Hour, back: 2 * time.Hour, first: 2 * time.Hour},
+	} {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				f := newFake(t)
+				works := true
+				f.answer = func(request string, _ *http.Request) (*http.Response, error) {
+					f.mu.Lock()
+					defer f.mu.Unlock()
+					if !works && request == "open session" { // The old ones can still close theirs.
+						return response(http.StatusServiceUnavailable, ""), nil
+					}
+					return nil, nil
+				}
+				cfg := f.config()
+				cfg.Repositories = repositories("old", queues)
+				p := f.provider(cfg)
+				defer f.run(p)()
+				f.after(tt.at)
+				f.edit(func() { works = false })
+				if tt.back > 0 {
+					p.Retire()
+					f.after(tt.back)
+				}
+				cfg.Repositories = repositories("new", queues)
+				p.Update(f.provider(cfg))
+				f.after(tt.first + pollTimeout)
+				f.wantReachable(p, "not long enough", -1)
+				for _, later := range []time.Duration{time.Second, 2 * time.Minute, 10 * time.Minute} {
+					f.after(tt.first + pollTimeout + later)
+					f.wantReachable(p, fmt.Sprintf("%v later", later), tt.first)
+				}
+			})
+		})
+	}
+}
+
+// A new worker at the end of a long line must not put off an outage of those that worked.
+func TestReportOutageWhileOneWaits(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := newFake(t)
+		works := true
+		f.answer = func(string, *http.Request) (*http.Response, error) {
+			f.mu.Lock()
+			defer f.mu.Unlock()
+			if !works {
+				return response(http.StatusServiceUnavailable, ""), nil
+			}
+			return nil, nil
+		}
+		cfg := f.config()
+		cfg.Repositories = repositories("old", 120)
+		p := f.provider(cfg)
+		defer f.run(p)()
+		f.after(time.Second)
+		cfg.Repositories = append(cfg.Repositories, "octo/new")
+		p.Update(f.provider(cfg))
+		f.after(2 * time.Second)
+		f.edit(func() { works = false })
+		f.after(5 * time.Minute)
+		if at := p.Report().Unreachable; at.IsZero() || at.Sub(f.began) > time.Minute {
+			t.Errorf("unreachable since %v, want the last answer", at)
+		}
+	})
+}
+
+// One queue less is no outage, but then only the list of repositories can show that GitHub
+// works.
+func TestReportDiscoveryAlone(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := newFake(t)
+		f.installed = []*fakeRepository{}
+		f.answer = func(request string, _ *http.Request) (*http.Response, error) {
+			if request == "list repositories" {
+				return response(http.StatusServiceUnavailable, ""), nil
+			}
+			return nil, nil
+		}
+		cfg := f.discovering()
+		p := f.provider(cfg)
+		defer f.run(p)()
+		f.after(pollTimeout)
+		f.wantReachable(p, "not long enough", -1)
+		f.after(pollTimeout + time.Second)
+		f.wantReachable(p, "long enough", 0)
+		// An answer for a queue that is not served anymore is one too.
+		p.mu.Lock()
+		p.answered = f.began.Add(time.Minute)
+		p.mu.Unlock()
+		f.wantReachable(p, "after an answer", -1)
+		f.after(pollTimeout + time.Minute + time.Second)
+		f.wantReachable(p, "long after an answer", time.Minute)
+	})
 }
 
 // One that is refused is enough if there is no other.

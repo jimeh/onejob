@@ -11,9 +11,6 @@ import (
 // observation is what the worker of a queue saw last. It is only for Report. See
 // jobs.QueueReport for the fields.
 type observation struct {
-	// asked is when the worker began its first attempt. It is zero while none of this queue
-	// has asked GitHub, so that its silence until then does not count.
-	asked     time.Time
 	connected bool
 	answered  time.Time
 	failing   time.Time
@@ -29,24 +26,10 @@ func (p *Provider) Report() jobs.Report {
 	defer p.mu.Unlock()
 	now := time.Now()
 	var r jobs.Report
-	// first is when a worker first asked. firstSound is the same without the queues that fail
-	// although GitHub has answered another one since they last worked, because that can be
-	// their own fault.
-	var first, firstSound time.Time
-	waiting := false // whether a worker has not asked yet
 	for _, s := range p.serving {
 		for set := range p.images {
 			report := jobs.QueueReport{Queue: jobs.Queue{RunnerSet: set, Name: s.name}}
-			q := s.queues[set] // Making one here would be too slow.
-			if q == nil || q.seen.asked.IsZero() {
-				waiting = true
-			} else {
-				first = earliest(first, q.seen.asked)
-				if q.seen.failing.IsZero() || !q.seen.answered.Before(p.answered) {
-					firstSound = earliest(firstSound, q.seen.asked)
-				}
-			}
-			if q != nil {
+			if q := s.queues[set]; q != nil { // Making one here would be too slow.
 				report.Connected, report.Answered = q.seen.connected, q.seen.answered
 				report.Failing, report.Failure = q.seen.failing, q.seen.failure
 				if q.seen.next.After(now) {
@@ -56,32 +39,22 @@ func (p *Provider) Report() jobs.Report {
 			r.Queues = append(r.Queues, report)
 		}
 	}
-	// The others only count if they are all that there is.
-	if waiting || !firstSound.IsZero() {
-		first = firstSound
+	silent := p.asking
+	if len(r.Queues) == 0 {
+		silent = p.listFailing
 	}
-	silent := first
-	if p.answered.After(first) {
-		silent = p.answered
-	}
-	switch {
-	case len(r.Queues) == 0:
-		r.Unreachable = p.listFailing
-	case !first.IsZero() && now.Sub(silent) > pollTimeout:
-		r.Unreachable = silent
+	if !silent.IsZero() {
+		if p.answered.After(silent) {
+			silent = p.answered
+		}
+		if now.Sub(silent) > pollTimeout {
+			r.Unreachable = silent
+		}
 	}
 	if !p.listFailing.IsZero() {
 		r.Problems = append(r.Problems, "cannot get the repositories from GitHub: "+p.listFailure)
 	}
 	return r
-}
-
-// earliest returns the earlier time. The first one is zero if there is none yet.
-func earliest(a, b time.Time) time.Time {
-	if a.IsZero() || b.Before(a) {
-		return b
-	}
-	return a
 }
 
 // noteListFailure does nothing if ctx is canceled, because the list can be about another
@@ -104,23 +77,12 @@ func (w *worker) observe(update func(*observation)) {
 	update(&w.seen)
 }
 
-// noteAttempt notes that the worker asks GitHub now.
-func (w *worker) noteAttempt() {
-	w.observe(func(o *observation) {
-		if o.asked.IsZero() {
-			o.asked = time.Now()
-		}
-	})
-}
-
 // noteAnswer notes that GitHub opened a session or answered a poll.
 func (w *worker) noteAnswer() {
 	w.answered = time.Now()
 	w.observe(func(o *observation) {
-		*o = observation{asked: o.asked, connected: true, answered: w.answered}
-		if w.app == w.provider.app { // An answer to the last App says nothing about this one.
-			w.provider.answered = w.answered
-		}
+		*o = observation{connected: true, answered: w.answered}
+		w.provider.answered = w.answered
 	})
 }
 

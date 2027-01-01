@@ -309,10 +309,10 @@ lasts for 5 minutes:
   again when it is used again. Pausing it while its service is down therefore
   ends the alert.
 - A jobs provider gets no answer at all from its CI system. One queue that works
-  is enough. The time begins with the last answer, or with the first request for
-  the queues that it serves now if that was later. A wait before that, such as
-  during a slow start, does not count. A repository that fails although GitHub
-  answered another one since then only counts if all others fail too.
+  is enough, and a repository that GitHub refuses is no outage. The time begins
+  with the last answer. If a change of the config or of the repositories leaves
+  no queue connected, it begins with the first request for a new one, which can
+  have to wait during a slow start.
 
 Once onejob stops, it asks no service anymore, and the silence after that is no
 outage, here and in the status. An outage from before the stop is still shown.
