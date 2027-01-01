@@ -415,8 +415,15 @@ With systemd, as described below, use `sudo systemctl reload onejob` in place of
 `pkill`. The log then says `the new config is in use` with the settings that
 changed. If it says `the new config is not used, and the old one stays in use`,
 it also has the reason. Correct that before onejob starts again. With most
-mistakes, it does not start. But with another SSH key, or another organization
-or group for a compute config, it starts and does not find its machines.
+mistakes, it does not start, but it does with these:
+
+- With another SSH key, onejob cannot reach the machines from before. It only
+  finds those in a `group` from the config.
+- With another `organization` for a compute config, it finds none of them.
+- With another `group` or without one, it still finds them, except for those
+  from an older version or from before the SSH key changed.
+
+Machines that onejob does not find stay and cost money until you delete them.
 
 Jobs go on, and there is no need to wait for them.
 [Configuration](configuration.md#applying-a-change) says what needs more care. A
@@ -428,7 +435,7 @@ onejob stays in the foreground. If you close its terminal, it goes on without a
 visible log, and `pkill -TERM -x onejob` stops it. The terminal sends the signal
 SIGHUP when it closes, so onejob also reads its config again. To start it with
 the computer and to keep its log, let systemd run it. Stop the one in the
-terminal first, and then run this in the Git checkout:
+terminal first, and then run this in the directory of onejob:
 
 ```sh
 sudo tee /etc/systemd/system/onejob.service > /dev/null <<EOF
@@ -453,9 +460,10 @@ sudo systemctl enable --now onejob
 ```
 
 `journalctl -u onejob -f` shows the log, and `sudo systemctl reload onejob`
-applies a change of the config. If your unit is from before this command worked,
-add the line with `ExecReload`, run `sudo systemctl daemon-reload`, and restart
-onejob once.
+applies a change of the config. After an update of onejob, use
+`sudo systemctl restart onejob` instead. If your unit is from before this
+command worked, add the line with `ExecReload`, run
+`sudo systemctl daemon-reload`, and restart onejob once.
 
 ### Stopping
 

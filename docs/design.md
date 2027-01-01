@@ -573,9 +573,11 @@ The same applies after a [change of the config](#reading-the-config-again) for
 the compute configs that the runner set has then. If it loses one whose first
 list has not ended, it also waits for the end of that list, successful or not.
 This is the same if the compute config was removed, or if the runner set was
-removed and is back. If a set gets a `max` and has to wait while a runner is
-prepared for one of its machines, the runner is not started and the machine is
-deleted.
+removed and is back.
+
+A runner can be in preparation while a change makes a set with a `max` wait for
+the list of a compute config. That runner is not started, and its machine is
+deleted. This happens if the set gets its first `max` or another compute config.
 
 ### What is not configured anymore
 
