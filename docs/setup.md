@@ -46,10 +46,12 @@ On macOS, use `shasum -a 256` in place of `sha256sum`. The programs are not
 signed by Apple, so macOS refuses to start one that a browser downloaded.
 
 With the [command line program of GitHub](https://cli.github.com), you can also
-check that the workflow of this repository built the file:
+check that the release workflow of this repository built the file:
 
 ```sh
-gh attestation verify "../onejob_${version}_$system.tar.gz" --repo jimeh/onejob
+gh attestation verify "../onejob_${version}_$system.tar.gz" --repo jimeh/onejob \
+  --signer-workflow jimeh/onejob/.github/workflows/release.yml \
+  --source-ref refs/heads/main
 ```
 
 To update onejob, do the same again in the same place, and restart it. Read the

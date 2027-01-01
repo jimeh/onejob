@@ -93,7 +93,7 @@ try_program() {
 }
 
 publish() {
-  local folder=$1 tag=$2 commit=$3 repo=$GITHUB_REPOSITORY found drafts id want got
+  local folder=$1 tag=$2 commit=$3 repo=$GITHUB_REPOSITORY found releases id want got
   cd "$folder"
   check_sums
   want=$(sha256sum -- * | awk '{ print $2, "sha256:" $1, "uploaded" }' | sort)
@@ -101,11 +101,14 @@ publish() {
 
   found=$(gh api "repos/$repo/git/ref/tags/$tag" --jq .object.sha)
   [[ $found == "$commit" ]] || fail "The tag $tag is now at $found and not at $commit."
-  # Only the newest ones, so that this does not grow with every release.
-  drafts=$(gh api "repos/$repo/releases?per_page=100" \
-    --jq '.[] | select(.draft) | "\(.tag_name) \(.id)"')
-  id=$(awk -v tag="$tag" '$1 == tag { print $2 }' <<<"$drafts")
-  [[ $id =~ ^[0-9]+$ ]] || fail "There is not exactly one draft of the release $tag: ${id:-none}"
+  # Also counts a published one, because the upload could replace its files. Only
+  # looks at the newest, so that this does not grow with every release.
+  releases=$(gh api "repos/$repo/releases?per_page=100" \
+    --jq '.[] | "\(.tag_name) \(.draft) \(.id)"')
+  found=$(awk -v tag="$tag" '$1 == tag { print $2, $3 }' <<<"$releases")
+  [[ $found =~ ^true\ [0-9]+$ ]] ||
+    fail "There is not exactly one release $tag that is a draft: ${found:-none}"
+  id=${found#true }
 
   # It replaces what an earlier run left.
   gh release upload "$tag" --repo "$repo" --clobber -- *

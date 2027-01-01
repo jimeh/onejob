@@ -52,7 +52,7 @@ Never change a published release. Make a new version instead.
 
 ## Settings of the repository
 
-The workflows need these settings:
+These settings are needed:
 
 - **The release bot**, which is a GitHub App, is installed on the repository. It
   can write contents, issues and pull requests. Checks would not run for a pull
@@ -67,3 +67,8 @@ The workflows need these settings:
   one, which `semantic-pr` does not check. release-please also reads the
   description of a commit, where a line such as `BREAKING CHANGE: ...` changes
   the version.
+- **The ruleset of `main`** only allows squash merging, and requires the check
+  `semantic-pr`. Otherwise a commit whose title nobody checked can change the
+  version, or be missing from the changelog.
+- **Immutable releases** are turned on, so that nobody can change the files or
+  the tag of a published release.
