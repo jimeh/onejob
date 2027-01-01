@@ -420,8 +420,9 @@ mistakes, it does not start, but it does with these:
 - With another SSH key, onejob cannot reach the machines from before. It only
   finds those in a `group` from the config.
 - With another `organization` for a compute config, it finds none of them.
-- With another `group` or without one, it still finds them, except for those
-  from an older version or from before the SSH key changed.
+- With another `group` or without one, it still finds those that have the tag of
+  this SSH key. Machines from a version without such tags, or from before the
+  SSH key changed, are only found in a `group` from the config.
 
 Machines that onejob does not find stay and cost money until you delete them.
 
