@@ -3,13 +3,14 @@ package ssh
 import (
 	"context"
 	"crypto/ecdsa"
+	"crypto/ed25519"
 	"crypto/elliptic"
 	"crypto/rand"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/netip"
-	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -23,10 +24,24 @@ import (
 	"github.com/jimeh/onejob/internal/jobs"
 )
 
+// newKey returns a key in the format of the configuration.
+func newKey(t *testing.T) string {
+	t.Helper()
+	_, key, err := ed25519.GenerateKey(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	text, err := marshalKey(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(text)
+}
+
 // newProvider returns a provider with a key of its own.
 func newProvider(t *testing.T) *Provider {
 	t.Helper()
-	p, err := New(Config{KeyFile: filepath.Join(t.TempDir(), "key"), AllowedSources: everyone})
+	p, err := New(Config{Key: newKey(t), AllowedSources: everyone})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -297,8 +312,10 @@ func TestNotReachable(t *testing.T) {
 	check := func(t *testing.T, p *Provider, m access.Machine) {
 		t.Helper()
 		status, err := p.Check(t.Context(), m)
-		if err != nil || status.Ready {
-			t.Errorf("Check = %+v, %v, want not ready", status, err)
+		port := fmt.Sprintf("port %d ", p.port)
+		if err != nil || status.Ready || !strings.Contains(status.Reason, port) ||
+			!strings.Contains(status.Reason, "allowed sources") {
+			t.Errorf("Check = %+v, %v, want not ready, with the port and what to check", status, err)
 		}
 		if err := p.Start(t.Context(), m, "queue", jobs.Runner{}); !errors.Is(err, errUnreachable) {
 			t.Errorf("Start: error = %v, want %v", err, errUnreachable)

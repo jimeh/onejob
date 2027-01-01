@@ -10,6 +10,10 @@ import (
 	"github.com/jimeh/onejob/internal/jobs"
 )
 
+// deletionTime is how long a deletion may take before the log has an error, if the
+// provider says that it only needs more time.
+const deletionTime = 10 * time.Minute
+
 func (p *Pool) list(ctx context.Context, s *service) {
 	began := time.Now()
 	clear(s.deleted)
@@ -168,6 +172,10 @@ func (p *Pool) check(ctx context.Context, m *machine) {
 	p.call(ctx, p.cfg.CallTimeout, &m.busy, func(ctx context.Context) {
 		status, err = m.service.provider.Check(ctx, target)
 	}, func() {
+		if err != nil {
+			status = compute.Status{}
+		}
+		p.noteReason(m, status.Reason)
 		switch {
 		case err != nil:
 			m.log.Warn("cannot check machine", "error", err)
@@ -192,6 +200,22 @@ func (p *Pool) check(ctx context.Context, m *machine) {
 	})
 }
 
+// noteReason keeps why a machine is not ready, and warns once if that lasts. The
+// cause may be a setting that keeps onejob from reaching all machines. A machine that
+// was found would otherwise hold its place without a word.
+func (p *Pool) noteReason(m *machine, reason string) {
+	m.reason = reason
+	switch now := time.Now(); {
+	case reason == "":
+		m.reasonSince, m.warned = time.Time{}, false
+	case m.reasonSince.IsZero():
+		m.reasonSince = now
+	case !m.warned && now.Sub(m.reasonSince) >= p.cfg.ReadyTimeout/2:
+		m.warned = true
+		m.log.Warn("machine is still not ready", "reason", reason)
+	}
+}
+
 // newRunner prepares a runner for the machine and then starts it.
 func (p *Pool) newRunner(ctx context.Context, m *machine, q *queue) {
 	var runner jobs.Runner
@@ -209,6 +233,7 @@ func (p *Pool) newRunner(ctx context.Context, m *machine, q *queue) {
 			m.log.Error("cannot prepare runner", "queue", q.name, "error", err)
 			m.phase = idle
 			m.queue = ""
+			q.returned()
 			q.failedAt = time.Now()
 			q.retryAt = p.pause()
 			return
@@ -270,12 +295,19 @@ func (p *Pool) removeRunner(ctx context.Context, m *machine, now time.Time) {
 }
 
 func (p *Pool) delete(ctx context.Context, m *machine) {
+	if m.deletingSince.IsZero() {
+		m.deletingSince = time.Now()
+	}
 	var err error
 	p.call(ctx, p.cfg.CallTimeout, &m.busy, func(ctx context.Context) {
 		err = m.service.provider.Delete(ctx, m.ID)
 	}, func() {
 		if err != nil {
-			m.log.Error("cannot delete machine", "error", err)
+			if errors.Is(err, compute.ErrDeleting) && time.Since(m.deletingSince) < deletionTime {
+				m.log.Info("machine is not deleted yet", "error", err)
+			} else {
+				m.log.Error("cannot delete machine", "error", err)
+			}
 			m.retryAt = p.pause()
 			return
 		}

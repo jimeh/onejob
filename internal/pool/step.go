@@ -17,7 +17,7 @@ func (p *Pool) step(ctx context.Context, now time.Time) {
 		p.track(q, now)
 	}
 	p.queues = slices.DeleteFunc(p.queues, func(q *queue) bool {
-		return q.demand == 0 && p.covered(q.set, q.name) == 0 && !p.recent(q.failedAt, now)
+		return q.demand == 0 && p.covered(q.set, q.name) == 0 && q.needed() == 0 && !p.recent(q.failedAt, now)
 	})
 	p.retire(ctx, now)
 	p.assign(ctx, now)
@@ -49,7 +49,13 @@ func (p *Pool) expire(now time.Time) {
 		if reason := p.unusable(m, now); reason != "" {
 			if m.phase == booting {
 				// The setup may be broken, or the machine cannot be reached.
-				m.log.Warn("machine was never ready", "reason", reason)
+				log := m.log
+				// If the machine stopped, the cause is its setup and not what the last
+				// check found.
+				if m.reason != "" && m.State != compute.StateStopped {
+					log = log.With("last_check", m.reason)
+				}
+				log.Warn("machine was never ready", "reason", reason)
 				p.fail(m.set, m.target, now)
 				if m.State == compute.StateStopped {
 					m.failed = true
@@ -77,8 +83,8 @@ func (p *Pool) unusable(m *machine, now time.Time) string {
 	return ""
 }
 
-// track updates the place of a queue in the line, and since when it has more
-// runners than jobs.
+// track updates the place of a queue in the line, since when it has more runners
+// than jobs, and how many of its jobs waited lately.
 func (p *Pool) track(q *queue, now time.Time) {
 	covered := p.covered(q.set, q.name)
 
@@ -94,6 +100,25 @@ func (p *Pool) track(q *queue, now time.Time) {
 	} else if q.surplusSince.IsZero() {
 		q.surplusSince = now
 	}
+
+	if n := len(q.waited); n > 0 {
+		q.waited[n-1].at = now // It was so until now.
+	}
+	for i := range q.waited {
+		// A job that got a machine does not need another one.
+		q.waited[i].jobs = max(0, q.waited[i].jobs-max(0, covered-q.covered))
+	}
+	// More than can have a machine makes no difference, and could be a long list.
+	limit := 0
+	for _, service := range q.set.services {
+		limit += service.max
+	}
+	current := waited{min(p.waiting(q), limit), now}
+	q.waited = slices.DeleteFunc(q.waited, func(w waited) bool {
+		return w.jobs <= current.jobs || now.Sub(w.at) >= p.cfg.RetireAfter
+	})
+	q.waited = append(q.waited, current)
+	q.covered = covered
 }
 
 // retire takes back machines from queues that have more runners than jobs. Such
@@ -207,7 +232,7 @@ func (p *Pool) shrink(now time.Time) {
 			p.trim(of(s), s.max-p.taken(of(s)))
 		}
 		if !p.held(s) {
-			p.trim(p.reliable(s, now), p.waitingIn(s)+s.min)
+			p.trim(p.reliable(s, now), p.neededIn(s)+s.min)
 		}
 	}
 }
@@ -341,7 +366,7 @@ func (p *Pool) roomMaker(now time.Time) func([]*target) bool {
 	needed := map[*set]int{}
 	for _, q := range p.queues {
 		if !p.recent(q.failedAt, now) {
-			needed[q.set] += p.waiting(q)
+			needed[q.set] += q.needed()
 		}
 	}
 	planned := map[*service]int{}

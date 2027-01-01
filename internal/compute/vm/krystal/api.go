@@ -180,6 +180,13 @@ func isAnswer(err error, status int, code string) bool {
 	return ok && e.status == status && e.code == code
 }
 
+// isRefusal reports whether Krystal answered that the request failed. A request beyond
+// the limit is none, because it can succeed later.
+func isRefusal(err error) bool {
+	e, ok := errors.AsType[*apiError](err)
+	return ok && e.status != http.StatusTooManyRequests
+}
+
 // isGone reports whether a machine does not exist, and isTrashed whether it is in
 // the trash.
 func isGone(err error) bool {

@@ -67,7 +67,8 @@ type Provider interface {
 type Pool interface {
 	// SetDemand reports how many jobs the queue has for onejob in total, both
 	// waiting and running. It replaces the previous value, so that a missed or
-	// repeated update corrects itself. A queue that is gone has a demand of 0.
+	// repeated update corrects itself. It may be too low for a moment, but not for
+	// a minute. A queue that is gone has a demand of 0.
 	SetDemand(queue Queue, jobs int)
 
 	// Capacity returns how many jobs the queue may hold in total, both waiting

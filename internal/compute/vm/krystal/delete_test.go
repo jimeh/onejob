@@ -352,6 +352,122 @@ func TestDeleteTakesEffectLate(t *testing.T) {
 	}
 }
 
+// The time of a call can run out at every point. The error says that the deletion only
+// needs more time if this call has seen that, and if no answer says that it failed.
+func TestDeleteNeedsMoreTime(t *testing.T) {
+	hang := func(from int) func(int, exchange, *http.Request) (*http.Response, error) {
+		return func(n int, next exchange, req *http.Request) (*http.Response, error) {
+			if n < from {
+				return next()
+			}
+			<-req.Context().Done()
+			return nil, req.Context().Err()
+		}
+	}
+	limited := func(from int) func(int, exchange, *http.Request) (*http.Response, error) {
+		return func(n int, next exchange, _ *http.Request) (*http.Response, error) {
+			if n < from {
+				return next()
+			}
+			return text(429, "slow down"), nil
+		}
+	}
+	// late answers right when the time of the call ends.
+	late := func(from, status int, body string) func(int, exchange, *http.Request) (*http.Response, error) {
+		return func(n int, next exchange, req *http.Request) (*http.Response, error) {
+			if n < from {
+				return next()
+			}
+			<-req.Context().Done()
+			return text(status, body), nil
+		}
+	}
+	const denied = `{"error":{"code":"permission_denied"}}`
+	const failedTask = `{"task":{"id":"task_1","status":"failed"}}`
+	for name, tt := range map[string]struct {
+		state   string
+		age     time.Duration
+		prepare func(c *cloud)
+		time    time.Duration
+		want    bool
+	}{
+		"boots":          {"allocating", time.Minute, nil, 25 * time.Second, true},
+		"still stops":    {"started", time.Hour, nil, 15 * time.Second, true},
+		"the purge runs": {"stopped", time.Hour, nil, 7 * time.Second, true},
+		"the task fails": {"stopped", time.Hour, func(c *cloud) { c.intercept["task"] = always(200, failedTask) }, 12 * time.Second, true},
+		"the purge is not queued": {
+			"stopped", time.Hour,
+			func(c *cloud) { c.intercept["purge"] = always(406, `{"error":{"code":"task_queueing_error"}}`) },
+			25 * time.Second, true,
+		},
+		"the deletion has no effect": {
+			"stopped", time.Hour, func(c *cloud) { c.intercept["delete"] = always(200, "{}") }, 5 * time.Second, true,
+		},
+		"in a request after the deletion": {
+			"stopped", time.Hour, func(c *cloud) { c.intercept["get"] = hang(2) }, 20 * time.Second, true,
+		},
+		"in the request for the task": {
+			"stopped", time.Hour, func(c *cloud) { c.intercept["task"] = hang(1) }, 20 * time.Second, true,
+		},
+		"in the delay after a 429": {
+			"stopped", time.Hour, func(c *cloud) { c.intercept["get"] = limited(2) }, 20 * time.Second, true,
+		},
+
+		"beyond the limit at the end": {
+			"stopped", time.Hour, func(c *cloud) { c.intercept["get"] = late(2, 429, "slow down") }, 20 * time.Second, true,
+		},
+
+		"the look at it is refused at the end": {
+			"stopped", time.Hour, func(c *cloud) { c.intercept["get"] = late(2, 403, denied) }, 20 * time.Second, false,
+		},
+		"the purge is refused at the end": {
+			"stopped", time.Hour, func(c *cloud) { c.intercept["purge"] = late(1, 403, denied) }, 20 * time.Second, false,
+		},
+		"the look at the task is refused at the end": {
+			"stopped", time.Hour, func(c *cloud) { c.intercept["task"] = late(1, 403, denied) }, 20 * time.Second, false,
+		},
+		"Krystal fails at the end": {
+			"stopped", time.Hour, func(c *cloud) { c.intercept["get"] = late(2, 500, "") }, 20 * time.Second, false,
+		},
+
+		"in the first request": {
+			"stopped", time.Hour, func(c *cloud) { c.intercept["get"] = hang(1) }, 20 * time.Second, false,
+		},
+		"in the first delay": {
+			"stopped", time.Hour, func(c *cloud) { c.intercept["get"] = limited(1) }, 20 * time.Second, false,
+		},
+		"in the request to delete it": {
+			"stopped", time.Hour, func(c *cloud) { c.intercept["delete"] = hang(1) }, 20 * time.Second, false,
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				c, d := newCloud(t)
+				m := c.add(newName(), tt.state, tt.age)
+				if tt.prepare != nil {
+					tt.prepare(c)
+				}
+				err := d.Delete(limit(t, tt.time), m.id)
+				if !errors.Is(err, context.DeadlineExceeded) || errors.Is(err, compute.ErrDeleting) != tt.want {
+					t.Errorf("error = %v, want the end of the context, and that it needs more time: %v", err, tt.want)
+				}
+			})
+		})
+	}
+
+	t.Run("refused after the deletion", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			c, d := newCloud(t)
+			m := c.add(newName(), "stopped", time.Hour)
+			c.intercept["purge"] = always(403, `{"error":{"code":"permission_denied"}}`)
+			err := d.Delete(limit(t, time.Minute), m.id)
+			if err == nil || errors.Is(err, compute.ErrDeleting) {
+				t.Errorf("error = %v, want only that the purge was refused", err)
+			}
+		})
+	})
+}
+
 // The error must not name a reason that is over.
 func TestDeleteReason(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
