@@ -6,6 +6,8 @@ require (
 	github.com/actions/scaleset v0.5.0
 	github.com/golang-jwt/jwt/v5 v5.3.1
 	github.com/krystal/go-katapult v0.2.14
+	github.com/pelletier/go-toml/v2 v2.4.3
+	go.yaml.in/yaml/v4 v4.0.0
 	golang.org/x/crypto v0.62.0
 )
 

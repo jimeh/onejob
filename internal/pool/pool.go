@@ -96,6 +96,17 @@ type queue struct {
 	// surplusSince is when the queue got more runners than jobs. It is zero if
 	// it does not have more.
 	surplusSince time.Time
+	// waited has how many jobs waited lately, and when that was last so. The numbers
+	// fall and the times rise, so the first one is the highest of the last minute,
+	// and the last one is the current one.
+	waited []waited
+	// covered is how many jobs had a machine when track last looked.
+	covered int
+}
+
+type waited struct {
+	jobs int
+	at   time.Time
 }
 
 // New returns a pool that does nothing until Run is called.

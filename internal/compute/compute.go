@@ -14,6 +14,10 @@ import (
 // the request.
 var ErrNotCreated = errors.New("no machine was created")
 
+// ErrDeleting is wrapped by the error of Provider.Delete if the deletion is on its
+// way and only needs more time than the call had.
+var ErrDeleting = errors.New("the deletion needs more time")
+
 // Provider manages the machines of one compute config: it creates and deletes
 // them, looks at them from the inside and starts runners on them.
 //
@@ -54,7 +58,8 @@ type Provider interface {
 
 	// Delete permanently removes a machine and everything billed with it, such
 	// as disks, IP addresses and trash. Deleting a machine that is already gone
-	// succeeds, and a delete that failed halfway can be repeated.
+	// succeeds, and a delete that failed halfway can be repeated. An error that
+	// wraps ErrDeleting is not a problem yet, as long as a later call succeeds.
 	Delete(ctx context.Context, id string) error
 
 	// Check reports whether a machine is ready and which queue it was given to.
@@ -135,4 +140,7 @@ type Status struct {
 	// no record. A job with root access can change or remove the record, so a
 	// machine without one may still have run a job.
 	Queue string
+	// Reason is why the machine is not ready, if the provider knows something that
+	// helps the operator. It is safe to log, and never has text from the machine.
+	Reason string
 }

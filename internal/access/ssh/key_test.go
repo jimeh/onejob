@@ -7,10 +7,8 @@ import (
 	"crypto/elliptic"
 	"crypto/rand"
 	"encoding/pem"
-	"errors"
 	"net/netip"
-	"os"
-	"path/filepath"
+	"strings"
 	"testing"
 
 	gossh "golang.org/x/crypto/ssh"
@@ -26,18 +24,14 @@ func TestAllowedSources(t *testing.T) {
 		"with host bits": {netip.MustParsePrefix("192.0.2.5/24")},
 	} {
 		t.Run(name, func(t *testing.T) {
-			file := filepath.Join(t.TempDir(), "key")
-			if _, err := New(Config{KeyFile: file, AllowedSources: sources}); err == nil {
+			if _, err := New(Config{Key: newKey(t), AllowedSources: sources}); err == nil {
 				t.Error("no error")
-			}
-			if _, err := os.Stat(file); !errors.Is(err, os.ErrNotExist) {
-				t.Errorf("the key file was created (error: %v)", err)
 			}
 		})
 	}
 }
 
-func TestKeyFile(t *testing.T) {
+func TestKey(t *testing.T) {
 	encode := func(block *pem.Block, err error) string {
 		t.Helper()
 		if err != nil {
@@ -57,87 +51,33 @@ func TestKeyFile(t *testing.T) {
 	inconsistent := bytes.Clone(ed25519Key)
 	inconsistent[ed25519.SeedSize] ^= 1 // The public key starts here.
 
-	t.Run("created and loaded again", func(t *testing.T) {
-		dir := t.TempDir()
-		name := filepath.Join(dir, "key")
-		first, err := New(Config{KeyFile: name, AllowedSources: everyone})
-		if err != nil {
-			t.Fatal(err)
-		}
-		info, err := os.Stat(name)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if got := info.Mode(); got != 0o600 {
-			t.Errorf("mode = %v, want 0600", got)
-		}
-		if entries, _ := os.ReadDir(dir); len(entries) != 1 {
-			t.Errorf("%d files, want only the key", len(entries))
-		}
-		second, err := New(Config{KeyFile: name, AllowedSources: everyone})
-		if err != nil {
-			t.Fatal(err)
-		}
-		if !first.key.Equal(second.key) {
-			t.Error("another key after loading it again")
-		}
-	})
+	for name, tt := range map[string]struct{ key, want string }{
+		"valid":                    {valid, ""},
+		"without a last line feed": {strings.TrimSpace(valid), ""},
 
-	t.Run("behind a symbolic link", func(t *testing.T) {
-		dir := t.TempDir()
-		target, link := filepath.Join(dir, "target"), filepath.Join(dir, "link")
-		if err := os.Symlink(target, link); err != nil {
-			t.Fatal(err)
-		}
-		if _, err := New(Config{KeyFile: link, AllowedSources: everyone}); err == nil {
-			t.Error("no error although the link is broken")
-		}
-		if err := os.WriteFile(target, []byte(valid), 0o400); err != nil {
-			t.Fatal(err)
-		}
-		if _, err := New(Config{KeyFile: link, AllowedSources: everyone}); err != nil {
-			t.Error(err)
-		}
-	})
-
-	for name, tt := range map[string]struct {
-		content string
-		mode    os.FileMode
-	}{
-		"readable by the group": {valid, 0o640},
-		"readable by others":    {valid, 0o604},
-		"garbage":               {"garbage", 0o600},
-		"empty":                 {"", 0o600},
-		"not Ed25519":           {encode(gossh.MarshalPrivateKey(ecdsaKey, "")), 0o600},
+		"garbage":     {"canary", "not a private Ed25519 key"},
+		"a PEM block": {"-----BEGIN canary-----\nAAAA\n-----END canary-----\n", "not a private Ed25519 key"},
+		"empty":       {"", "not a private Ed25519 key"},
+		"not Ed25519": {encode(gossh.MarshalPrivateKey(ecdsaKey, "")), "not a private Ed25519 key"},
 		"with another public key": {
-			encode(gossh.MarshalPrivateKey(ed25519.PrivateKey(inconsistent), "")), 0o600,
+			encode(gossh.MarshalPrivateKey(ed25519.PrivateKey(inconsistent), "")), "does not belong",
 		},
 		"with a passphrase": {
-			encode(gossh.MarshalPrivateKeyWithPassphrase(ed25519Key, "", []byte("passphrase"))), 0o600,
+			encode(gossh.MarshalPrivateKeyWithPassphrase(ed25519Key, "", []byte("canary"))), "has a passphrase",
 		},
 	} {
 		t.Run(name, func(t *testing.T) {
-			file := filepath.Join(t.TempDir(), "key")
-			if err := os.WriteFile(file, []byte(tt.content), 0o600); err != nil {
-				t.Fatal(err)
-			}
-			if err := os.Chmod(file, tt.mode); err != nil { // without the umask
-				t.Fatal(err)
-			}
-			if _, err := New(Config{KeyFile: file, AllowedSources: everyone}); err == nil {
-				t.Error("no error")
-			}
-			if got, err := os.ReadFile(file); err != nil || string(got) != tt.content {
-				t.Errorf("the file was changed (error: %v)", err)
+			p, err := New(Config{Key: tt.key, AllowedSources: everyone})
+			switch {
+			case tt.want == "" && (err != nil || !p.key.Equal(ed25519Key)):
+				t.Errorf("error = %v, want a provider with the key", err)
+			case tt.want != "" && (err == nil || !strings.Contains(err.Error(), tt.want)):
+				t.Errorf("error = %v, want %q", err, tt.want)
+			case err != nil && strings.Contains(err.Error(), "canary"):
+				t.Errorf("the error has a part of the key: %v", err)
 			}
 		})
 	}
-
-	t.Run("directory", func(t *testing.T) {
-		if _, err := New(Config{KeyFile: t.TempDir(), AllowedSources: everyone}); err == nil {
-			t.Error("no error")
-		}
-	})
 }
 
 // The expected key must never change. Machines that exist have the host key that

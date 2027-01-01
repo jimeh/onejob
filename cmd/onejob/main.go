@@ -1,0 +1,130 @@
+// Command onejob runs each CI job on a fresh machine.
+package main
+
+import (
+	"context"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"log/slog"
+	"os"
+	"os/signal"
+	"strings"
+	"syscall"
+
+	"github.com/jimeh/onejob/internal/config"
+	"github.com/jimeh/onejob/internal/daemon"
+)
+
+const usage = `onejob runs each CI job on a fresh virtual machine.
+
+Usage:
+
+  onejob run --config FILE    Run the daemon until it gets SIGINT or SIGTERM.
+  onejob check --config FILE  Check the config file without any request.
+  onejob help                 Show this help.
+
+The name of FILE must end in .yaml, .yml or .toml.
+`
+
+// Exit codes.
+const (
+	exitOK     = 0
+	exitFailed = 1
+	exitUsage  = 2
+)
+
+func main() { os.Exit(execute(os.Args[1:], os.Stdout, os.Stderr)) }
+
+func execute(args []string, stdout, stderr io.Writer) int {
+	command, path, err := parseArgs(args)
+	switch {
+	case errors.Is(err, flag.ErrHelp):
+		_, _ = io.WriteString(stdout, usage)
+		return exitOK
+	case err != nil:
+		_, _ = fmt.Fprintf(stderr, "onejob: %v\n\n%s", err, usage)
+		return exitUsage
+	}
+
+	if err := command(path, stdout, stderr); err != nil {
+		for line := range strings.Lines(err.Error()) {
+			_, _ = fmt.Fprintf(stderr, "onejob: %s\n", strings.TrimSpace(line))
+		}
+		return exitFailed
+	}
+	return exitOK
+}
+
+type command func(path string, stdout, stderr io.Writer) error
+
+// parseArgs returns flag.ErrHelp if the user asked for help.
+func parseArgs(args []string) (command, string, error) {
+	if len(args) == 0 {
+		return nil, "", errors.New("the command is missing")
+	}
+	var c command
+	switch args[0] {
+	case "help", "-h", "-help", "--help":
+		return nil, "", flag.ErrHelp
+	case "run":
+		c = run
+	case "check":
+		c = check
+	default:
+		return nil, "", fmt.Errorf("unknown command %q", args[0])
+	}
+
+	flags := flag.NewFlagSet("onejob", flag.ContinueOnError)
+	flags.SetOutput(io.Discard)
+	path := flags.String("config", "", "")
+	if err := flags.Parse(args[1:]); err != nil {
+		return nil, "", err
+	}
+	switch {
+	case flags.NArg() > 0:
+		return nil, "", fmt.Errorf("unexpected argument %q", flags.Arg(0))
+	case *path == "":
+		return nil, "", errors.New("--config is missing")
+	}
+	return c, *path, nil
+}
+
+func check(path string, stdout, stderr io.Writer) error {
+	cfg, warnings, err := config.Load(path)
+	for _, warning := range warnings {
+		_, _ = fmt.Fprintf(stderr, "onejob: warning: %s\n", warning)
+	}
+	if err != nil {
+		return err
+	}
+	if _, err := daemon.New(cfg, slog.New(slog.DiscardHandler)); err != nil {
+		return err
+	}
+	_, err = fmt.Fprintf(stdout, "%s is valid. This did not test the credentials or any connection.\n", path)
+	return err
+}
+
+func run(path string, _, stderr io.Writer) error {
+	// SIGHUP would end the process at once, and so would SIGPIPE at the next line of the
+	// log if nobody reads it anymore. Both could cut the creation of a machine in half.
+	signal.Ignore(syscall.SIGHUP, syscall.SIGPIPE)
+	// Further signals have no effect, for the same reason.
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+
+	log := slog.New(slog.NewTextHandler(stderr, nil))
+	cfg, warnings, err := config.Load(path)
+	for _, warning := range warnings {
+		log.Warn(warning)
+	}
+	if err != nil {
+		return err
+	}
+	d, err := daemon.New(cfg, log)
+	if err != nil {
+		return err
+	}
+	return d.Run(ctx)
+}

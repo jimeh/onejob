@@ -55,13 +55,13 @@ var startProgram string
 
 // Config is the configuration of a Provider.
 type Config struct {
-	// KeyFile is the private key of onejob, an Ed25519 key in the format of
-	// OpenSSH without a passphrase. It is created if it does not exist.
+	// Key is the private key of onejob, an Ed25519 key in the format of OpenSSH
+	// without a passphrase. It is never logged.
 	//
-	// It must persist. With a new key, onejob cannot reach any machine that
+	// It must stay the same. With a new key, onejob cannot reach any machine that
 	// already exists, and each of them stays until it stops or reaches the maximum
 	// lifetime.
-	KeyFile string
+	Key string
 	// AllowedSources are the addresses from which onejob reaches the machines.
 	// The machines accept no other traffic from outside.
 	//
@@ -86,7 +86,7 @@ type Provider struct {
 
 var _ access.Provider = (*Provider)(nil)
 
-// New returns a provider that uses the key in cfg.KeyFile.
+// New returns a provider that uses the key in cfg.
 func New(cfg Config) (*Provider, error) {
 	if len(cfg.AllowedSources) == 0 {
 		return nil, errors.New("ssh: no allowed sources")
@@ -99,9 +99,9 @@ func New(cfg Config) (*Provider, error) {
 			return nil, fmt.Errorf("ssh: allowed source %q has bits set after its length", source)
 		}
 	}
-	key, err := loadKey(cfg.KeyFile)
+	key, err := parseKey(cfg.Key)
 	if err != nil {
-		return nil, fmt.Errorf("ssh: key file: %w", err)
+		return nil, err
 	}
 	signer, err := gossh.NewSignerFromSigner(key)
 	if err != nil {
@@ -167,7 +167,9 @@ func (e exitError) Error() string {
 func (p *Provider) Check(ctx context.Context, m access.Machine) (compute.Status, error) {
 	out, err := p.run(ctx, m, commonProgram+checkProgram, "", p.token)
 	if errors.Is(err, errUnreachable) {
-		return compute.Status{}, nil
+		return compute.Status{Reason: fmt.Sprintf("cannot connect to port %d over SSH; if this lasts, "+
+			"check that the allowed sources have the address of onejob as the machines see it, "+
+			"and that the firewall of the compute service lets it through", p.port)}, nil
 	}
 	if err != nil {
 		return compute.Status{}, err
