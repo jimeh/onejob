@@ -60,20 +60,29 @@ func (p *Pool) down(s *service, now time.Time) bool {
 // service that cannot be listed only counts if the set has a maximum and still uses it.
 // Otherwise one that is gone for good would stop the set forever.
 func (s *set) unseen() bool {
-	return slices.ContainsFunc(s.services, func(service *service) bool {
-		return !service.answered() || !service.listed && s.max > 0
-	}) || slices.ContainsFunc(s.former, func(service *service) bool { return !service.answered() })
+	return s.unanswered() || s.max > 0 &&
+		slices.ContainsFunc(s.services, func(service *service) bool { return !service.listed })
+}
+
+// unanswered reports whether the first List of a service that may have machines of the
+// runner set has not ended.
+func (s *set) unanswered() bool {
+	return slices.ContainsFunc(slices.Concat(s.services, s.former), func(service *service) bool {
+		return !service.answered()
+	})
 }
 
 // held reports whether a runner set must wait after a restart or a change of the config,
 // because one of its queues may already have a machine for its job, or because the set may
 // already have as many machines as it can.
 func (p *Pool) held(s *set) bool {
-	if s.unseen() {
-		return true
-	}
-	// The first check of a machine that List found settles whether it runs the job
-	// that a queue seems to wait for, or sets retryAt if it could not tell.
+	return s.unseen() || p.unchecked(s)
+}
+
+// unchecked reports whether a machine of a runner set waits for its first check after
+// List found it. That settles whether it runs the job that a queue seems to wait for, or
+// sets retryAt if it could not tell.
+func (p *Pool) unchecked(s *set) bool {
 	return slices.ContainsFunc(p.machines, func(m *machine) bool {
 		return m.set == s && m.phase == unknown && m.canCheck() && m.retryAt.IsZero()
 	})
@@ -85,12 +94,13 @@ func (p *Pool) held(s *set) bool {
 // the first of its kind, so that they take turns and each of them is tried.
 //
 // Targets that are avoided are left out if there is any other, even if that is
-// full. Those that failed recently are also left out if there is any other.
+// full. Those that failed recently are also left out if there is any other. One on a
+// service that is paused is always left out, and does not count as another one.
 func (p *Pool) usable(s *set, now time.Time) (good, old, recent []*target) {
 	var avoided []*target
 	for _, t := range s.targets {
 		switch {
-		case !t.service.listed, !t.service.failingSince.IsZero(), p.resting(t, now):
+		case t.service.paused(), !t.service.listed, !t.service.failingSince.IsZero(), p.resting(t, now):
 		case t.failedAt.IsZero():
 			good = append(good, t)
 		case p.recent(t.failedAt, now):

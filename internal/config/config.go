@@ -103,7 +103,7 @@ func (cfg *Config) readPool(t table) {
 }
 
 func (cfg *Config) readCompute(name string, t table) {
-	cfg.Pool.Compute[name] = pool.Compute{Max: int(t.number("max", required, 1, math.MaxInt32))}
+	cfg.Pool.Compute[name] = pool.Compute{Max: int(t.number("max", required, 0, math.MaxInt32))}
 	t.table("krystal", required, func(t table) {
 		token, _ := t.secret("token", "")
 		c := krystal.Config{

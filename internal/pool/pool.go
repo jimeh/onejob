@@ -50,7 +50,7 @@ type service struct {
 	// removed is set while the config only has the service because it may still have
 	// machines. No runner set uses it then.
 	removed bool
-	// since is when the service was added, removed, or last used.
+	// since is when the service was added, removed, or last able to get a machine.
 	since time.Time
 
 	listing bool // a List is in progress
@@ -82,16 +82,27 @@ type set struct {
 	removed bool
 	// failedAt is when a machine of any target last failed to work.
 	failedAt time.Time
+	warned   bool // the log says that jobs wait because all services are paused
 }
 
 // answered reports whether the first List has ended, successfully or not.
 func (s *service) answered() bool { return s.listed || !s.failingSince.IsZero() }
 
+// paused reports whether the service may not have any machine.
+func (s *service) paused() bool { return s.max == 0 }
+
+// paused reports whether the runner set cannot get a machine, because all of its
+// services are paused.
+func (s *set) paused() bool {
+	return !slices.ContainsFunc(s.services, func(service *service) bool { return !service.paused() })
+}
+
 // target is what the pool knows about a target of one runner set. Another set
 // with the same target has its own, because the setup script can be what fails.
 //
-// It is replaced if its description or the setup script of the set changes. A machine is
-// therefore only used if its target is still one of its set.
+// It is replaced if its description or the setup script of the set changes, or while its
+// service is paused. A machine is therefore only used if its target is still one of its
+// set.
 type target struct {
 	service     *service
 	variant     string

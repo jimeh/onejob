@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"log/slog"
 	"maps"
+	"math"
 	"slices"
 	"strings"
 	"time"
@@ -62,7 +63,8 @@ type Compute struct {
 	// old one, with the same IDs, and understand their handles. Providers must be
 	// comparable, such as pointers, and one that stays must be equal to itself.
 	Provider compute.Provider
-	// Max is the number of its machines that may exist in total.
+	// Max is the number of its machines that may exist in total. With 0, the config is
+	// paused: it is only emptied, and its targets are not used.
 	Max int
 	// Place says where the machines are, in words that an error can show. It is
 	// optional. Reconfigure refuses another place for a config that it still has,
@@ -155,8 +157,8 @@ func newServices(cfg Config) ([]*service, error) {
 		if c.Provider == nil {
 			return nil, fmt.Errorf("pool: compute config %q: the provider is missing", name)
 		}
-		if c.Max < 1 {
-			return nil, fmt.Errorf("pool: compute config %q: max is %d, but must be at least 1", name, c.Max)
+		if c.Max < 0 {
+			return nil, fmt.Errorf("pool: compute config %q: max is %d, but must not be negative", name, c.Max)
 		}
 		s := &service{
 			name:          name,
@@ -219,7 +221,7 @@ func newSet(
 	}
 
 	s := &set{name: name, min: cfg.Min, max: cfg.Max}
-	limit := 0
+	limit, paused := 0, false
 	for i, t := range cfg.Targets {
 		at := slices.IndexFunc(services, func(s *service) bool { return s.name == t.Compute })
 		switch {
@@ -236,6 +238,7 @@ func newSet(
 		if !slices.Contains(s.services, services[at]) {
 			s.services = append(s.services, services[at])
 			limit += services[at].max
+			paused = paused || services[at].paused()
 		}
 		services[at].used = true
 	}
@@ -243,11 +246,17 @@ func newSet(
 	if cfg.Max < 0 {
 		return nil, fmt.Errorf("max is %d, but must not be negative", cfg.Max)
 	}
+	if paused {
+		limit = math.MaxInt // Nobody knows what its max was before, and min was fine then.
+	}
 	if cfg.Max > 0 {
 		limit = min(limit, cfg.Max)
 	}
-	if cfg.Min < 0 || cfg.Min > limit {
-		return nil, fmt.Errorf("min is %d, but must be from 0 to max (%d)", cfg.Min, limit)
+	if cfg.Min < 0 {
+		return nil, fmt.Errorf("min is %d, but must not be negative", cfg.Min)
+	}
+	if cfg.Min > limit {
+		return nil, fmt.Errorf("min is %d, but the limits only allow %d", cfg.Min, limit)
 	}
 	return s, nil
 }

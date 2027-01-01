@@ -104,9 +104,9 @@
         "required": ["max", "krystal"],
         "properties": {
           "max": {
-            "description": "How many of its machines may exist at a time. Each machine runs one job.",
+            "description": "How many of its machines may exist at a time. Each machine runs one job. 0 empties and pauses the compute config.",
             "type": "integer",
-            "minimum": 1,
+            "minimum": 0,
             "maximum": 2147483647
           },
           "krystal": {
