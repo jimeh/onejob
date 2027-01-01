@@ -90,6 +90,11 @@ func (d *Driver) prepare(ctx context.Context) (string, error) {
 		p.err = d.checkAssociation(ctx)
 	} else {
 		p.group, p.err = d.makeGroups(ctx)
+		if isMissingScope(p.err) {
+			// Krystal also names scopes that are only enough to look for the groups.
+			p.err = fmt.Errorf("%w; without a group in the config, the token needs the scopes "+
+				"virtual_machine_groups and security_groups", p.err)
+		}
 	}
 	p.ended = time.Now()
 	d.prepared = p

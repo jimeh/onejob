@@ -79,8 +79,8 @@ func TestPrepare(t *testing.T) {
 		},
 		"scope for the groups": {
 			cfg:    func(c *Config) { c.Group = "" },
-			cloud:  answers(403, scope("virtual_machine_groups"), "groups"),
-			errors: []string{"403 scope_not_granted: virtual_machine_groups"},
+			cloud:  answers(403, scope("virtual_machine_groups:read"), "groups"),
+			errors: []string{"the token needs the scopes virtual_machine_groups and security_groups"},
 		},
 		"wrong token": {
 			cloud: answers(403, `{"error":{"code":"invalid_api_token"}}`,
