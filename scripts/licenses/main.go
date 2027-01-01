@@ -29,14 +29,29 @@ var allowed = []string{
 	"Apache-2.0", "BSD-1-Clause", "BSD-2-Clause", "BSD-3-Clause", "GooglePatentsFile", "ISC", "MIT",
 }
 
+// read are license files with more text than the licenses in them, which somebody has
+// read. The version is part of it, because the next one can have other terms.
+var read = []string{
+	// It says which files have which of its two licenses.
+	"gopkg.in/yaml.v3 v3.0.1: LICENSE",
+}
+
+// maxUnknown is how many characters of a license file can be unknown. That is enough for
+// a title and a name, but not for another condition.
+const maxUnknown = 50
+
 var (
 	licenseName = regexp.MustCompile(`(?i)licen[cs]e|copying`)
 	textName    = regexp.MustCompile(`(?i)licen[cs]e|copying|notice|patents|copyright`)
+	// The license of a module is not in such a file.
+	thirdParty = regexp.MustCompile(`(?i)third|3rd`)
 
-	comment   = regexp.MustCompile(`(?m)(^[ \t]*//.*\n)+|(?s:/\*.*?\*/)`)
-	slashes   = regexp.MustCompile(`(?m)^[ \t]*// ?`)
-	copyright = regexp.MustCompile(`(?i)copyright`)
-	reference = regexp.MustCompile(`can be found\s+\w+\s+the LICENSE\s+file`)
+	// The license of Go, which is always included, has all that this comment says.
+	goHeader = regexp.MustCompile(`^Copyright [\d, -]+ The Go Authors\. +All rights reserved\.\s+` +
+		`Use of this source code is governed by a BSD-style\s+` +
+		`license that can be found \w+ the LICENSE file\.?\s*$`)
+	spdx     = regexp.MustCompile(`SPDX-License-Identifier:(.*)`)
+	spdxName = regexp.MustCompile(`[\w.+-]+`)
 )
 
 func main() {
@@ -55,8 +70,8 @@ type component struct {
 	root string
 	// own is true for the module of onejob, whose license is a file of its own.
 	own bool
-	// dirs are those of the compiled packages and the ones above them. A license
-	// there applies to the packages.
+	// dirs are those of the compiled files and the ones above them. A license there
+	// applies to the files.
 	dirs    map[string]bool
 	sources map[string]bool
 	texts   []*text
@@ -66,8 +81,8 @@ type component struct {
 type text struct {
 	body  string
 	files []string
-	// license is true if the name of a file says that it has the license.
-	license bool
+	// license is true for a license file, and main if that is the one of the component.
+	license, main bool
 }
 
 func generate(dir string) ([]byte, error) {
@@ -89,28 +104,21 @@ func generate(dir string) ([]byte, error) {
 			files := strings.Join(t.files, ", ")
 			fmt.Fprintf(&out, "\n%s\n%s\n%s\n\n%s\n", strings.Repeat("=", 80), name, files, t.body)
 
-			found := licensecheck.Scan([]byte(t.body))
-			for _, match := range found.Match {
-				if !slices.Contains(allowed, match.ID) {
-					problems = append(problems, fmt.Errorf("%s: the license %s in %s is not one of those allowed", name, match.ID, files))
+			names, unknown := t.scan(name+": "+files, cited, complete)
+			for _, id := range names {
+				if !slices.Contains(allowed, id) {
+					problems = append(problems, fmt.Errorf("%s: the license %s in %s is not one of those allowed", name, id, files))
 				}
-				// The usual notice of Apache-2.0 has the same ID as its text.
-				if match.IsURL || match.ID == "Apache-2.0" && !strings.Contains(t.body, "END OF TERMS AND CONDITIONS") {
-					cited[match.ID] = name + ": " + files
-				} else {
-					complete[match.ID] = true
+				if t.main && id != "GooglePatentsFile" {
+					licensed = true
 				}
 			}
-			if t.license {
-				licensed = true
-				// The site pkg.go.dev has the same limit.
-				if found.Percent < 75 {
-					problems = append(problems, fmt.Errorf("%s: the license in %s is not recognized", name, files))
-				}
+			if t.license && unknown > maxUnknown && !slices.Contains(read, name+": "+t.files[0]) {
+				problems = append(problems, fmt.Errorf("%s: %s has text that is not recognized", name, files))
 			}
 		}
 		if !licensed {
-			problems = append(problems, fmt.Errorf("%s: there is no license", name))
+			problems = append(problems, fmt.Errorf("%s: its main directory has no license that is recognized", name))
 		}
 	}
 	for _, id := range slices.Sorted(maps.Keys(cited)) {
@@ -119,6 +127,34 @@ func generate(dir string) ([]byte, error) {
 		}
 	}
 	return out.Bytes(), errors.Join(problems...)
+}
+
+// scan returns the names of the licenses in a text, and how many of its characters do not
+// belong to one. It records which licenses the text refers to, and which it has in full.
+func (t *text) scan(name string, cited map[string]string, complete map[string]bool) (names []string, unknown int) {
+	end := 0
+	skip := func(to int) { unknown += len(strings.TrimSpace(t.body[end:max(end, to)])) }
+	for _, match := range licensecheck.Scan([]byte(t.body)).Match {
+		skip(match.Start)
+		end = match.End
+		names = append(names, match.ID)
+		// The usual notice of Apache-2.0 has the same name as its text.
+		if match.IsURL || match.ID == "Apache-2.0" && !strings.Contains(t.body, "END OF TERMS AND CONDITIONS") {
+			cited[match.ID] = name
+		} else {
+			complete[match.ID] = true
+		}
+	}
+	skip(len(t.body))
+	for _, line := range spdx.FindAllStringSubmatch(t.body, -1) {
+		for _, id := range spdxName.FindAllString(line[1], -1) {
+			if id != "AND" && id != "OR" {
+				names = append(names, id)
+				cited[id] = name
+			}
+		}
+	}
+	return names, unknown
 }
 
 // compiled finds what GoReleaser compiles, for all platforms together.
@@ -185,18 +221,20 @@ type listed struct {
 		Path, Version, Dir string
 		Main               bool
 	}
-	GoFiles, CgoFiles, SFiles, HFiles []string
+	GoFiles, CgoFiles, SFiles, HFiles, EmbedFiles []string
 }
 
 func (c *component) add(p listed) {
-	for dir := p.Dir; ; dir = filepath.Dir(dir) {
-		c.dirs[dir] = true
-		if dir == c.root || dir == filepath.Dir(dir) {
-			break
+	for _, name := range slices.Concat(p.GoFiles, p.CgoFiles, p.SFiles, p.HFiles, p.EmbedFiles) {
+		file := filepath.Join(p.Dir, name)
+		c.sources[file] = true
+		// Embedded files can be in another directory than the package.
+		for dir := filepath.Dir(file); !c.dirs[dir]; dir = filepath.Dir(dir) {
+			c.dirs[dir] = true
+			if dir == c.root {
+				break
+			}
 		}
-	}
-	for _, name := range slices.Concat(p.GoFiles, p.CgoFiles, p.SFiles, p.HFiles) {
-		c.sources[filepath.Join(p.Dir, name)] = true
 	}
 }
 
@@ -228,7 +266,11 @@ func (c *component) read() error {
 			}
 			// This one is only for a file that Go links with GOEXPERIMENT=boringcrypto.
 			if path := c.path(file); path != "src/crypto/internal/boring/LICENSE" {
-				c.found(string(data), path, licenseName.MatchString(name))
+				t := c.found(string(data), path)
+				if licenseName.MatchString(name) {
+					t.license = true
+					t.main = t.main || dir == c.root && !thirdParty.MatchString(name)
+				}
 			}
 		}
 	}
@@ -237,17 +279,56 @@ func (c *component) read() error {
 		if err != nil {
 			return err
 		}
-		for _, notice := range comment.FindAllString(string(data), -1) {
-			// A comment that only refers to the license file has nothing to add to it.
-			if count := len(copyright.FindAllString(notice, 2)); count > 1 || count == 1 && !reference.MatchString(notice) {
-				c.found(slashes.ReplaceAllString(notice, ""), c.path(source), false)
+		for _, notice := range comments(string(data)) {
+			if isLegal(notice) && !goHeader.MatchString(notice) {
+				c.found(notice, c.path(source))
 			}
 		}
 	}
 	return nil
 }
 
-func (c *component) found(body, path string, license bool) {
+// comments returns the comments of a file in Go, assembly or a script. Lines of comments
+// that follow each other are one.
+func comments(source string) []string {
+	var found []string
+	var current strings.Builder
+	end := func() {
+		if current.Len() > 0 {
+			found = append(found, current.String())
+			current.Reset()
+		}
+	}
+	block := false
+	for line := range strings.Lines(source) {
+		trimmed := strings.TrimLeft(line, " \t")
+		switch {
+		case block || strings.HasPrefix(trimmed, "/*"):
+			if !block {
+				end()
+			}
+			current.WriteString(line)
+			if block = !strings.Contains(line, "*/"); !block {
+				end()
+			}
+		case strings.HasPrefix(trimmed, "//") || strings.HasPrefix(trimmed, "#"):
+			current.WriteString(strings.TrimPrefix(strings.TrimLeft(trimmed, "/#"), " "))
+		default:
+			end()
+		}
+	}
+	end()
+	return found
+}
+
+func isLegal(comment string) bool {
+	comment = strings.ToLower(comment)
+	return slices.ContainsFunc([]string{"copyright", "license", "licence", "redistribut", "permission is"}, func(word string) bool {
+		return strings.Contains(comment, word)
+	})
+}
+
+func (c *component) found(body, path string) *text {
 	body = strings.Trim(body, "\n")
 	i := slices.IndexFunc(c.texts, func(t *text) bool { return t.body == body })
 	if i < 0 {
@@ -255,10 +336,10 @@ func (c *component) found(body, path string, license bool) {
 		c.texts = append(c.texts, &text{body: body})
 	}
 	t := c.texts[i]
-	t.license = t.license || license
 	if !slices.Contains(t.files, path) {
 		t.files = append(t.files, path)
 	}
+	return t
 }
 
 // path returns the path of a file in the component, which is the same on every computer.

@@ -40,12 +40,14 @@ tools use are not in it.
 
 The program [`scripts/licenses`](../scripts/licenses/main.go) makes the file in
 each build, from what `.goreleaser.yaml` compiles for all platforms. Nothing has
-to be committed when a dependency changes. It fails if it does not recognize a
-license, or does not allow it. `mise run check` runs it too, so this shows in
-the pull request that adds or updates the dependency. Then read the license:
+to be committed when a dependency changes. It fails if a module has no license
+in its main directory, or if it does not recognize or allow one.
+`mise run check` runs it too, so this shows in the pull request that adds or
+updates the dependency. Then read the license:
 
 - If an MIT project can publish programs with it, and only has to include the
-  text, add its name to `allowed` in that program.
+  text, add its name to `allowed` in that program. If only some text in a
+  license file is not recognized, add the file to `read`.
 - Otherwise do not use the dependency, or that version of it.
 
 Run `mise run lint:licenses` to try it again and to read the file.
