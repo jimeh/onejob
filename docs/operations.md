@@ -35,7 +35,11 @@ PROBLEMS
 
 - **Waiting** is the number of jobs that have no machine yet, also if one boots
   for them. It can be too low, because GitHub does not show all waiting jobs
-  while the machines are busy.
+  while the machines are busy. `unknown` means that onejob does not know the
+  number of any queue: GitHub has not told it since the start or has not
+  answered for more than 5 minutes, or no repository is served. With a plus
+  sign, such as `1+`, the number of some queues is not known, and the others
+  have that many.
 - **Running** is the number of machines that have a runner, and **idle** the
   number of those that are ready for one.
 - A **queue** is one repository or one organization in one runner set. It is
@@ -361,6 +365,17 @@ Check
 It can take up to 15 minutes until onejob tries again. To try at once after you
 changed something at GitHub, restart onejob.
 
+### GitHub still has a session
+
+The log and the status say `cannot open a session: HTTP 409`. GitHub only allows
+one session for each queue, and another one is open:
+
+- After onejob was killed, it is the one of the process before. It ends after
+  about a minute, and onejob tries again every 10 seconds. There is nothing to
+  do.
+- If it takes longer, another onejob serves the same queue, such as one on
+  another computer. Stop one of them, or give their runner sets different names.
+
 ### A setting for Krystal is wrong
 
 The log says `a setting is wrong, and no machine can be created with it`, with
@@ -392,6 +407,24 @@ default.
 
 If the log says that the setup script failed, it has the last lines of its
 output.
+
+### A runner cannot be removed
+
+The log says `cannot remove runner`, and after 5 minutes the status says
+`the runner of machine NAME cannot be removed`. onejob asks GitHub about a
+runner if its queue has more machines than jobs, or if it is not clear whether
+the runner works. Without an answer, it keeps the machine, because a job may run
+there. Such a job goes on, and onejob deletes the machine once it has powered
+off, or when it reaches `max_lifetime`.
+
+The reason is behind it:
+
+- `this queue is not configured` means that the machine is from before a restart
+  and its repository is not in the config anymore. There is nothing to do. Every
+  machine powers off after its job, but one without a job stays until
+  `max_lifetime`, which is 12 hours by default.
+- With any other reason, onejob asks again until it gets an answer. See
+  [GitHub refuses onejob](#github-refuses-onejob) if GitHub refuses it.
 
 ### Machines are left at Krystal
 

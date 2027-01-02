@@ -157,25 +157,26 @@ system stay open, idle machines stay, and jobs run on. This happens in the
 following order:
 
 1. onejob reads the config. The log has an error for each problem.
-2. The SSH key must be the same one. Its public key identifies the installation,
+2. The parts are built and check their settings as at the start, without any
+   request.
+3. The SSH key must be the same one. Its public key identifies the installation,
    so with another key, onejob could not reach its machines and may not find
    them. This is the only setting that needs a restart.
-3. onejob locks the file with the key, if that is another file now. If another
+4. onejob locks the file with the key, if that is another file now. If another
    process has it, that is an error.
-4. The parts and the pool check their settings as at the start, without any
-   request.
-5. Everything is applied in one step, while the pool does nothing else. The
+5. The pool checks its settings, also against what it still has from before.
+6. Everything is applied in one step, while the pool does nothing else. The
    providers get their new settings in the same step. A machine is therefore
    never created with parts of two configs, and a jobs provider cannot report
    the demand of a queue whose runner set the pool does not know yet.
-6. New jobs providers start, and the groups and settings at Krystal are
+7. New jobs providers start, and the groups and settings at Krystal are
    [prepared and checked](#checks-at-the-start) where something changed. If the
    address of the [health check](#health-check) changed, onejob listens there
    and not on the old one anymore.
 
-The first four steps change nothing. If one of them fails, the whole config is
+The first five steps change nothing. If one of them fails, the whole config is
 refused and the old one stays in use, because a part of a config could be
-something that nobody wanted. The fifth step cannot fail. Nothing waits for a
+something that nobody wanted. The sixth step cannot fail. Nothing waits for a
 service, so a service that is down delays neither this nor a stop. A wrong token
 or name therefore shows in the log afterwards, as after a start.
 
