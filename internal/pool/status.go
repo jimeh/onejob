@@ -49,9 +49,8 @@ func (s ServiceStatus) Paused() bool { return !s.Removed && s.Max == 0 }
 type SetStatus struct {
 	Jobs, Name string
 	Min, Max   int
-	// Waiting is how many jobs have no machine yet, and Running and Idle are how many
-	// machines are in these states.
-	Waiting, Running, Idle int
+	// Running and Idle are how many machines are in these states.
+	Running, Idle int
 }
 
 // QueueStatus is the state of a queue.
@@ -189,7 +188,7 @@ func (p *Pool) Status() Status {
 	for _, set := range p.sets {
 		s.Sets = append(s.Sets, SetStatus{
 			Jobs: set.provider, Name: set.name, Min: set.min, Max: set.max,
-			Waiting: waiting[set], Running: p.running(of(set)), Idle: p.count(of(set), idle),
+			Running: p.running(of(set)), Idle: p.count(of(set), idle),
 		})
 		if waiting[set] > p.coming(set, now) {
 			s.Reasons = append(s.Reasons, p.reasons(set, now)...)

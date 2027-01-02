@@ -63,7 +63,7 @@ func usual() *snapshot {
 				ListedAt: before(3 * time.Second), NeededSince: before(3 * time.Hour),
 			}},
 			Sets: []pool.SetStatus{
-				{Jobs: "personal", Name: "linux", Waiting: 1, Running: 2, Max: 6},
+				{Jobs: "personal", Name: "linux", Running: 2, Max: 6},
 				{Jobs: "personal", Name: "linux-large"},
 			},
 			Queues: []pool.QueueStatus{
@@ -129,7 +129,8 @@ PROBLEMS
 			s.daemon = facts{started: before(5 * time.Second)}
 			s.pool = pool.Status{
 				Services: []pool.ServiceStatus{{Name: "london", Max: 4, Used: true, Since: before(5 * time.Second)}},
-				Sets:     []pool.SetStatus{{Jobs: "personal", Name: "linux", Waiting: 1}},
+				Sets:     []pool.SetStatus{{Jobs: "personal", Name: "linux"}},
+				Queues:   []pool.QueueStatus{{Jobs: "personal", Set: "linux", Name: "octo/alpha", Waiting: 1}},
 				Reasons:  []pool.Reason{{Jobs: "personal", Set: "linux", Cause: pool.SetUnlisted, Compute: "london"}},
 			}
 			queues := connections(10, repositories("linux", 60)...)
@@ -316,7 +317,8 @@ PROBLEMS
 `},
 		{"stopping, with two jobs providers", func(s *snapshot) {
 			s.daemon.stopping = before(12 * time.Second)
-			s.pool.Sets = append(s.pool.Sets, pool.SetStatus{Jobs: "work", Name: "linux", Waiting: 1})
+			s.pool.Sets = append(s.pool.Sets, pool.SetStatus{Jobs: "work", Name: "linux"})
+			s.pool.Queues = append(s.pool.Queues, pool.QueueStatus{Jobs: "work", Set: "linux", Name: "octo/gamma", Waiting: 1})
 			s.pool.Reasons = []pool.Reason{{Jobs: "work", Set: "linux", Cause: pool.TargetFull, Compute: "london", Variant: "small"}}
 		}, `
 onejob is stopping since 12s and waits for calls in progress
@@ -471,11 +473,16 @@ func TestStatusWaiting(t *testing.T) {
 		},
 		"none is known, but the pool has a job": {
 			served: []jobs.QueueReport{served("a", false)}, pool: []pool.QueueStatus{inPool("a", 1)},
-			text: "1+", set: 1, queues: map[string]int{"a": missing},
+			text: "unknown", set: missing, queues: map[string]int{"a": missing},
 		},
 		"some are known": {
 			served: []jobs.QueueReport{served("a", true), served("b", false)}, pool: []pool.QueueStatus{inPool("a", 2)},
 			text: "2+", set: 2, queues: map[string]int{"a": 2, "b": missing},
+		},
+		"some are known, and the pool has a job of another one": {
+			served: []jobs.QueueReport{served("a", true), served("b", false)},
+			pool:   []pool.QueueStatus{inPool("a", 2), inPool("b", 3)},
+			text:   "2+", set: 2, queues: map[string]int{"a": 2, "b": missing},
 		},
 		"some are known, without a job": {
 			served: []jobs.QueueReport{served("a", true), served("b", false)},
@@ -484,6 +491,11 @@ func TestStatusWaiting(t *testing.T) {
 		"all are known": {
 			served: []jobs.QueueReport{served("a", true), served("b", true)}, pool: []pool.QueueStatus{inPool("a", 2)},
 			text: "2", set: 2, queues: map[string]int{"a": 2, "b": 0},
+		},
+		"all are known, with a job each": {
+			served: []jobs.QueueReport{served("a", true), served("b", true)},
+			pool:   []pool.QueueStatus{inPool("a", 2), inPool("b", 3)},
+			text:   "5", set: 5, queues: map[string]int{"a": 2, "b": 3},
 		},
 		"all are known, without a job": {
 			served: []jobs.QueueReport{served("a", true)},
@@ -494,17 +506,15 @@ func TestStatusWaiting(t *testing.T) {
 			text: "0+", set: 0, queues: map[string]int{"a": missing, "old": 0},
 		},
 		"the provider does not tell": {
-			silent: true, pool: []pool.QueueStatus{inPool("a", 3)},
-			text: "3", set: 3, queues: map[string]int{"a": 3},
+			silent: true, pool: []pool.QueueStatus{inPool("a", 3), inPool("b", 1)},
+			text: "4", set: 4, queues: map[string]int{"a": 3, "b": 1},
 		},
 		"the provider does not tell, without a job": {silent: true, text: "0", set: 0},
 	} {
 		t.Run(name, func(t *testing.T) {
-			set := pool.SetStatus{Jobs: "ci", Name: "linux"}
-			for _, q := range tt.pool {
-				set.Waiting += q.Waiting
-			}
-			s := &snapshot{at: testTime, pool: pool.Status{Sets: []pool.SetStatus{set}, Queues: tt.pool}}
+			s := &snapshot{at: testTime, pool: pool.Status{
+				Sets: []pool.SetStatus{{Jobs: "ci", Name: "linux"}}, Queues: tt.pool,
+			}}
 			if !tt.silent {
 				s.reports = map[string]jobs.Report{"ci": {Queues: tt.served}}
 			}
@@ -543,6 +553,93 @@ func TestStatusWaiting(t *testing.T) {
 			}
 			if !maps.Equal(queues, tt.queues) {
 				t.Errorf("queues = %v, want %v", queues, tt.queues)
+			}
+		})
+	}
+}
+
+// changingJobs serves a queue whose demand changes around a report. The reports of a
+// collection come before and after the state of the pool.
+type changingJobs struct {
+	fakeJobs
+	known         bool
+	before, after map[int]func() // by the number of the report
+	reports       int
+}
+
+func (c *changingJobs) Report() jobs.Report {
+	c.reports++
+	if change := c.before[c.reports]; change != nil {
+		change()
+	}
+	report := jobs.Report{Queues: []jobs.QueueReport{
+		{Queue: jobs.Queue{RunnerSet: "set", Name: "a"}, DemandKnown: c.known},
+	}}
+	if change := c.after[c.reports]; change != nil {
+		change()
+	}
+	return report
+}
+
+// The parts are asked one after another, and a demand can change in between.
+func TestCollectWhileDemandChanges(t *testing.T) {
+	const missing = -1
+	for name, tt := range map[string]struct {
+		known, changes bool // whether the demand is known at first, and whether that changes
+		second         bool // the change comes right before the second report
+		want           int
+	}{
+		"known all the time":                      {known: true, want: 2},
+		"never known":                             {want: missing},
+		"given up before the pool is asked":       {known: true, changes: true, want: missing},
+		"given up after the pool was asked":       {known: true, changes: true, second: true, want: missing},
+		"first reported before the pool is asked": {changes: true, want: missing},
+		"first reported after the pool was asked": {changes: true, second: true, want: missing},
+	} {
+		t.Run(name, func(t *testing.T) {
+			ci := &changingJobs{fakeJobs: fakeJobs{run: untilCanceled}}
+			d, err := newDaemon(&parts{pool: pool.Config{
+				Compute: map[string]pool.Compute{"one": {Provider: &fakeCompute{}, Max: 1}},
+				Jobs: map[string]pool.Jobs{"ci": {Provider: ci, RunnerSets: map[string]pool.RunnerSet{
+					"set": {Targets: []pool.Target{{Compute: "one", Variant: "small"}}},
+				}}},
+			}}, slog.New(slog.DiscardHandler))
+			if err != nil {
+				t.Fatal(err)
+			}
+			// It does both in the same order as the provider for GitHub.
+			report := func() {
+				d.pool.For("ci").SetDemand(jobs.Queue{RunnerSet: "set", Name: "a"}, 2)
+				ci.known = true
+			}
+			giveUp := func() {
+				ci.known = false
+				d.pool.For("ci").SetDemand(jobs.Queue{RunnerSet: "set", Name: "a"}, 0)
+			}
+			change := report
+			if tt.known {
+				report()
+				change = giveUp
+			}
+			switch {
+			case tt.changes && tt.second:
+				ci.before = map[int]func(){2: change}
+			case tt.changes:
+				ci.after = map[int]func(){1: change}
+			}
+
+			s := d.collect().status("")
+			if ci.reports != 2 || len(s.RunnerSets) != 1 || len(s.Queues) != 1 {
+				t.Fatalf("%d reports, runner sets = %+v, queues = %+v", ci.reports, s.RunnerSets, s.Queues)
+			}
+			for what, waiting := range map[string]*int{"runner set": s.RunnerSets[0].Waiting, "queue": s.Queues[0].Waiting} {
+				got := missing
+				if waiting != nil {
+					got = *waiting
+				}
+				if got != tt.want {
+					t.Errorf("%s: %d jobs wait, want %d", what, got, tt.want)
+				}
 			}
 		})
 	}

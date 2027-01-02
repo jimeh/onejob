@@ -297,7 +297,7 @@ func TestUpdateKeyAfterRefusal(t *testing.T) {
 		f.after(20*time.Minute + 30*time.Second) // The next attempts are 12 minutes away.
 		f.wantSessions()
 		f.wantRemove(p, "octo/r1", "any", false, "HTTP 401")
-		f.silent(func() { f.wantRemove(p, "octo/r1", "any", false, "GitHub refused") })
+		f.silent(func() { f.wantRemove(p, "octo/r1", "any", false, "HTTP 401") })
 
 		cfg := f.listing(repositories...)
 		cfg.PrivateKey = newKey()
@@ -365,7 +365,7 @@ func TestUpdateKeyDuringRemoveRunner(t *testing.T) {
 					return
 				}
 				time.Sleep(5 * time.Minute)
-				f.silent(func() { f.wantRemove(p, testQueue.Name, "new", false, "GitHub refused or limited") })
+				f.silent(func() { f.wantRemove(p, testQueue.Name, "new", false, "rate limit") })
 			})
 		})
 	}

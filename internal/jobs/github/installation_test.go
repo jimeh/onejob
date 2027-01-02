@@ -95,7 +95,7 @@ func TestLookupAnswers(t *testing.T) {
 		// The library tries this 5 times.
 		"limited": {
 			slices.Repeat([]answer{{status: 429, headers: []string{"Retry-After", "70"}}}, 5),
-			"rate limit, try again after 1m10s",
+			"cannot look up the runner: rate limit",
 		},
 		"limited in the body": {
 			[]answer{{status: 403, body: `{"message":"You have exceeded a secondary rate limit."}`}},

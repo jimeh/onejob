@@ -29,6 +29,8 @@ var (
 // decoded.
 type callError struct {
 	text string // without the wait
+	// reason is the end of the text, which does not say what was tried.
+	reason string
 	// kind is one of the errors above, the error of the context, or nil.
 	kind error
 	// wait is how long GitHub wants to get no requests after errRateLimit. It is
@@ -46,6 +48,13 @@ func (e *callError) Error() string {
 	return e.text
 }
 func (e *callError) Unwrap() error { return e.kind }
+
+// withoutWait returns the error without the time that is another one in each answer.
+func (e *callError) withoutWait() *callError {
+	quiet := *e
+	quiet.wait = 0
+	return &quiet
+}
 
 // pause returns how long GitHub should get no more requests of the same kind, or 0
 // if the error does not tell.
@@ -142,7 +151,7 @@ func newCallError(ctx context.Context, what string, err error) error {
 		reason = strings.TrimSpace(reason)
 	}
 	return &callError{
-		text: "github: cannot " + what + ": " + reason, kind: kind, wait: wait, refused: refused,
+		text: "github: cannot " + what + ": " + reason, reason: reason, kind: kind, wait: wait, refused: refused,
 	}
 }
 

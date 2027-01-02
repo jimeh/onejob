@@ -114,7 +114,7 @@ func (p *Provider) allowQuestions(a *app) {
 	for _, s := range p.scopes {
 		if s.app == a {
 			for _, q := range s.queues {
-				q.retryAt = time.Time{}
+				q.retryAt, q.refusal = time.Time{}, nil
 			}
 		}
 	}

@@ -94,10 +94,10 @@ func (p *Pool) unusable(m *machine, now time.Time) string {
 }
 
 // track updates since when a queue has more runners than jobs, how many of its jobs
-// waited lately, and its place in the line, which it keeps as long as one of those got no
-// machine.
+// waited lately, and its place in the line. It keeps the place as long as one of those got no
+// machine, or if jobs waited all the time since track last looked.
 func (p *Pool) track(q *queue, now time.Time) {
-	covered := p.covered(q.set, q.name)
+	covered, waiting := p.covered(q.set, q.name), p.waiting(q)
 
 	if q.jobs() >= covered {
 		q.surplusSince = time.Time{}
@@ -105,8 +105,10 @@ func (p *Pool) track(q *queue, now time.Time) {
 		q.surplusSince = now
 	}
 
+	waitedBefore := false
 	if n := len(q.waited); n > 0 {
 		q.waited[n-1].at = now // It was so until now.
+		waitedBefore = q.waited[n-1].jobs > 0
 	}
 	for i := range q.waited {
 		// A job that got a machine does not need another one.
@@ -116,22 +118,16 @@ func (p *Pool) track(q *queue, now time.Time) {
 	q.waited = slices.DeleteFunc(q.waited, func(w waited) bool {
 		return now.Sub(w.at) >= p.cfg.RetireAfter
 	})
-	// A job that comes now must not take over the place of one that waited too long ago.
-	if q.needed() == 0 {
+	// A job that comes now must not take over the place of one that waited too long ago. But if
+	// jobs waited before and others seem to have come just as machines turned out to have
+	// runners, nobody knows which ones still wait.
+	if q.needed() == 0 && (!waitedBefore || waiting == 0) {
 		q.place = 0
 	}
 
-	// Much more than can have a machine makes no difference, and could be a long list. One
-	// more keeps the place while all compute configs are paused, and when one machine turns
-	// out to have a runner although others still wait.
-	limit := 1
-	for _, service := range q.set.services {
-		limit += service.max
-	}
-	current := waited{min(p.waiting(q), limit), now}
-	q.waited = slices.DeleteFunc(q.waited, func(w waited) bool { return w.jobs <= current.jobs })
-	q.waited = append(q.waited, current)
-	if q.place == 0 && p.waiting(q) > 0 {
+	q.waited = slices.DeleteFunc(q.waited, func(w waited) bool { return w.jobs <= waiting })
+	q.waited = append(q.waited, waited{waiting, now})
+	if q.place == 0 && waiting > 0 {
 		p.places++
 		q.place = p.places
 	}

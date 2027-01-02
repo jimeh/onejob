@@ -153,6 +153,8 @@ type queue struct {
 	// limited the rate. It is zero if GitHub did not. The lock of the provider guards
 	// it, and also the fields below.
 	retryAt time.Time
+	// refusal is the error of RemoveRunner until then. It is nil if retryAt is zero.
+	refusal *callError
 	// turn is when the worker of the queue makes its first attempt, which can be in the
 	// future. It is zero if the queue has no worker.
 	turn time.Time
@@ -391,54 +393,79 @@ func (q *queue) register(ctx context.Context, name string) (string, error) {
 	return config, nil
 }
 
-// RemoveRunner implements jobs.Provider.
+// RemoveRunner implements jobs.Provider. Its error is the same one for as long as GitHub
+// refuses requests or limits the rate for the same reason, whether it sent a request or not,
+// because the pool logs each text that is new.
 func (p *Provider) RemoveRunner(ctx context.Context, id jobs.Queue, name string) (bool, error) {
 	q, err := p.queueOfRunner(id)
 	if err != nil {
 		return false, err
 	}
-	admitted, keyChanged := p.mayAsk(q)
-	if !admitted {
-		return false, errors.New("github: cannot look up the runner: GitHub refused or limited earlier requests")
+	a, err := p.mayAsk(q)
+	if err != nil {
+		return false, err
 	}
 	removed, err := q.remove(ctx, name)
 
 	failed, ok := errors.AsType[*callError](err)
+	var pause time.Duration
+	if ok {
+		pause = failed.pause()
+		failed = failed.withoutWait()
+		err = failed
+	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	select {
-	case <-keyChanged:
+	case <-a.keyChanged:
 		return removed, err // The answer says nothing about the new key.
 	default:
 	}
 	if !ok {
-		q.retryAt = time.Time{}
-	} else if pause := failed.pause(); pause > 0 {
-		// Another call can have found out about a longer one.
-		if at := time.Now().Add(pause); at.After(q.retryAt) {
-			q.retryAt = at
-		}
+		q.retryAt, q.refusal = time.Time{}, nil
+		return removed, err
+	}
+	// Another call can have found out about a longer pause.
+	at := time.Now().Add(pause)
+	longer := pause > 0 && at.After(q.retryAt)
+	if longer {
+		q.retryAt = at
+	}
+	switch {
+	case errors.Is(failed, context.Canceled): // It was stopped, which is no answer.
+	case q.refusal != nil && q.refusal.reason == failed.reason:
+		// Another request can be the one that fails now, but the reason is what counts.
+		return removed, q.refusal
+	case longer, a.probe && !q.retryAt.IsZero(): // Any other call began before the refusal.
+		q.refusal = failed
 	}
 	return removed, err
 }
 
-// mayAsk reports whether RemoveRunner can send requests for a queue. After GitHub
+// admission lets a call of RemoveRunner send requests.
+type admission struct {
+	// probe is true if the call finds out whether GitHub still refuses or limits requests.
+	probe bool
+	// keyChanged is closed once the App has another key than at the admission.
+	keyChanged <-chan struct{}
+}
+
+// mayAsk returns an error if RemoveRunner must not send requests for a queue. After GitHub
 // refused one or limited the rate, only a single call at a time finds out whether it
 // still does. The pool asks every 10 seconds about each machine, and all queues share
 // the requests.
-//
-// If it can, the channel is closed once the App has another key than now.
-func (p *Provider) mayAsk(q *queue) (admitted bool, keyChanged <-chan struct{}) {
+func (p *Provider) mayAsk(q *queue) (admission, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	now := time.Now()
 	if now.Before(q.retryAt) {
-		return false, nil
+		return admission{}, q.refusal
 	}
-	if !q.retryAt.IsZero() {
+	a := admission{probe: !q.retryAt.IsZero(), keyChanged: q.app.keyChanged()}
+	if a.probe {
 		q.retryAt = now.Add(refusedDelay)
 	}
-	return true, q.app.keyChanged()
+	return a, nil
 }
 
 func (q *queue) remove(ctx context.Context, name string) (bool, error) {

@@ -492,14 +492,15 @@ func TestPlaceInLine(t *testing.T) {
 	// Both targets fail and then rest until the same look at everything, so only the line
 	// decides who tries again first.
 	bubble(t, "an attempt fails during the dip", func(t *testing.T) {
-		w := newWorld(t, shared(1, RunnerSet{}, RunnerSet{}))
+		w := newWorld(t, shared(0, RunnerSet{}, RunnerSet{}))
 		w.takes = map[string]time.Duration{"Create": time.Second}
 		w.setBefore("Create", refuse)
 		p := w.start()
 		pass(11 * time.Second)
-		p.SetDemand("a", 1)
+		p.SetDemand("a", 1) // It gets a place, but no attempt while all is paused.
 		p.SetDemand("a", 0)
 		p.SetDemand("other:b", 1) // Its attempt puts it behind "a".
+		w.mustReconfigure(p, setMax("one", 1))
 		pass(2 * time.Second)
 		p.SetDemand("a", 1)
 		pass(500 * time.Millisecond)
@@ -513,6 +514,87 @@ func TestPlaceInLine(t *testing.T) {
 		w.setBefore("Create", nil)
 		w.wantTurns(p, map[string]int{"a": 1, "other:b": 1}, "", "other:b", "a")
 	})
+}
+
+// Machines that List found turn out to have runners of a queue, maybe several at once and more
+// than the compute config may have now. They say nothing about its other jobs.
+func TestPlaceWhenMachinesAreFound(t *testing.T) {
+	for name, tt := range map[string]struct {
+		limit  int // of the compute config at first
+		found  int // the machines of "a"
+		demand int // of "a" when they are found
+		dips   bool
+		next   int // the demand of "a" a few seconds later
+		want   []string
+	}{
+		"another job waits":                        {limit: 1, found: 1, demand: 2, next: 2, want: []string{"a", "other:b"}},
+		"another job waits, several machines":      {limit: 1, found: 5, demand: 6, next: 6, want: []string{"a", "other:b"}},
+		"another job waits while all is paused":    {limit: 0, found: 1, demand: 2, next: 2, want: []string{"a", "other:b"}},
+		"several machines while all is paused":     {limit: 0, found: 3, demand: 4, next: 4, want: []string{"a", "other:b"}},
+		"during a dip":                             {limit: 1, found: 3, demand: 4, dips: true, next: 4, want: []string{"a", "other:b"}},
+		"during a dip while all is paused":         {limit: 0, found: 1, demand: 2, dips: true, next: 2, want: []string{"a", "other:b"}},
+		"every job has one, and another one comes": {limit: 1, found: 2, demand: 2, next: 3, want: []string{"other:b", "a"}},
+	} {
+		bubble(t, name, func(t *testing.T) {
+			w := newWorld(t, shared(tt.limit, RunnerSet{}, RunnerSet{}))
+			for i := range tt.found {
+				w.add(fmt.Sprintf("old-%d", i), withRunner("a", true))
+			}
+			h, release := hold()
+			w.setBefore("Check", h)
+			p := w.start("a", tt.demand, "other:b", 1)
+			pass(5 * time.Second)
+			if tt.dips {
+				p.SetDemand("a", 0)
+			}
+			release()
+			pass(time.Second)
+			p.SetDemand("a", tt.demand)
+			pass(time.Second)
+			p.SetDemand("a", tt.next)
+			w.mustReconfigure(p, setMax("one", 1))
+			pass(20 * time.Second)
+			for i := range tt.found {
+				w.finish(w.named(fmt.Sprintf("old-%d", i)))
+			}
+			p.SetDemand("a", tt.next-tt.found)
+			w.wantTurns(p, map[string]int{"a": tt.next - tt.found, "other:b": 1}, "", tt.want...)
+		})
+	}
+}
+
+// The pool does not run here, so that it looks at all changes at once.
+func TestPlaceWhenCountedAtOnce(t *testing.T) {
+	for name, tt := range map[string]struct {
+		before, found, after int // the demands of "a", and its machines that are found in between
+		want                 []string
+	}{
+		"others still wait":                {before: 4, found: 3, after: 4, want: []string{"a", "b"}},
+		"one job has a machine, one comes": {before: 1, found: 1, after: 2, want: []string{"a", "b"}},
+		"all have a machine":               {before: 3, found: 3, after: 3, want: []string{"b"}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			w := newWorld(t, single(0, 1))
+			pool, err := New(w.providers(w.cfg))
+			if err != nil {
+				t.Fatal(err)
+			}
+			p := testPool{Pool: pool}
+			p.SetDemand("a", tt.before)
+			p.SetDemand("b", 1)
+			for range tt.found {
+				p.newMachine(compute.Machine{}, assigned, p.services[0], p.sets[0]).queue = "a"
+			}
+			p.SetDemand("a", tt.after)
+			var got []string
+			for _, q := range p.inOrder(func(*queue) bool { return true }) {
+				got = append(got, q.name)
+			}
+			if !slices.Equal(got, tt.want) {
+				t.Errorf("line = %q, want %q", got, tt.want)
+			}
+		})
+	}
 }
 
 // wantTurns checks which queues get the next machines, one after another. Each has its job

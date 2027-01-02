@@ -3,7 +3,9 @@ package github
 import (
 	"context"
 	"log/slog"
+	"net/http"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -173,5 +175,70 @@ func TestPoolWhenLookupFailsAfterRestart(t *testing.T) {
 		f.send(set, 0, "")
 		f.after(45 * time.Minute)
 		f.wantEvents([]string{"delete machine"}, "41m0s delete machine of octo")
+	})
+}
+
+// The pool asks about each machine every 10 seconds, and the log has one warning for each
+// machine and cause.
+func TestPoolWarnsOnceForEachCause(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := newFake(t)
+		f.addScaleSetIn(organizationHome, "small").assigned = 2
+		machines := &fakeMachines{github: f, queues: map[string]string{}}
+		stop := f.runPool(f.provider(f.organizing("")), machines)
+		f.after(30 * time.Second)
+		f.edit(func() {
+			for i := range f.runners {
+				f.runners[i].busy = true
+			}
+		})
+		stop()
+		if len(machines.machines) != 2 {
+			t.Fatalf("machines = %+v, want two", machines.machines)
+		}
+
+		f.setInstallation(0)
+		provider := f.provider(f.organizing(""))
+		p, stop := f.runPoolWith(provider, f.poolConfig(provider, machines))
+		defer stop()
+		attempts := 0
+		want := func(when string, n int, cause string) {
+			t.Helper()
+			synctest.Wait()
+			for _, m := range p.Status().Machines {
+				if !strings.Contains(m.Failure, cause) {
+					t.Errorf("%s: the status says %q, want %q", when, m.Failure, cause)
+				}
+				got := 0
+				for line := range strings.Lines(f.log.String()) {
+					if strings.Contains(line, "cannot remove runner") && strings.Contains(line, "machine="+m.Name) {
+						got++
+					}
+				}
+				if got != n {
+					t.Errorf("%s: %d warnings for %s, want %d", when, got, m.Name, n)
+				}
+			}
+		}
+		f.after(time.Hour)
+		want("while GitHub refuses", 1, "cannot look up the runner: HTTP 404")
+
+		f.edit(func() {
+			f.installations["octo"] = 12
+			f.answer = func(request string, _ *http.Request) (*http.Response, error) {
+				if request != "get runner" {
+					return nil, nil
+				}
+				f.mu.Lock()
+				defer f.mu.Unlock()
+				attempts++
+				return response(http.StatusForbidden, "", "Retry-After", strconv.Itoa(60+attempts)), nil
+			}
+		})
+		f.after(2 * time.Hour)
+		want("while GitHub limits the rate", 2, "cannot look up the runner: rate limit")
+		if attempts < 20 {
+			t.Errorf("%d attempts while GitHub limits the rate, want about one each minute", attempts)
+		}
 	})
 }
