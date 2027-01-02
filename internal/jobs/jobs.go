@@ -99,6 +99,10 @@ type Report struct {
 // QueueReport is the state of the connection for one queue.
 type QueueReport struct {
 	Queue Queue
+	// DemandKnown means that the pool has the demand of the queue from the provider. It is
+	// false before the first report, and after the provider gave the demand up because the
+	// CI system did not answer for long. The status then shows no number of waiting jobs.
+	DemandKnown bool
 	// Connected means that the last attempt to ask for jobs succeeded, or that a session is
 	// open.
 	Connected bool

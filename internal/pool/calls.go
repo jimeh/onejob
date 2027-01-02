@@ -306,6 +306,9 @@ func (p *Pool) startRunner(ctx context.Context, m *machine, runner jobs.Runner) 
 	})
 }
 
+// removeRunner asks whether the runner of a machine can go. The log has a failure once, and
+// again only if it is another one or after a success, because this can go on for as long as
+// the machine exists.
 func (p *Pool) removeRunner(ctx context.Context, m *machine, now time.Time) {
 	m.askedAt = now
 	queue, provider := jobs.Queue{RunnerSet: m.set.name, Name: m.queue}, m.set.jobs
@@ -315,9 +318,17 @@ func (p *Pool) removeRunner(ctx context.Context, m *machine, now time.Time) {
 		removed, err = provider.RemoveRunner(ctx, queue, m.Name)
 	}, func() {
 		m.doubtful = err != nil
+		if err == nil {
+			m.notRemoved = ""
+		}
 		switch {
 		case err != nil:
-			m.log.Error("cannot remove runner", "queue", queue.Name, "error", err)
+			if text := err.Error(); text != m.notRemoved {
+				m.notRemoved = text
+				m.log.Warn("cannot remove runner, so its machine stays until it stops or is too old, "+
+					"or until a later attempt succeeds, and a job on it goes on",
+					"queue", queue.Name, "error", err)
+			}
 			m.noteFailure(err.Error())
 			m.retryAt = p.pause()
 		case removed:

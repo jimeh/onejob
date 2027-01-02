@@ -11,7 +11,8 @@ import (
 )
 
 // Format is the version of Status as JSON. Within one version, fields and codes are only
-// added.
+// added. Every field except for the format can be left out if it is not known or does not
+// apply.
 const Format = 1
 
 // Status is what onejob does at one moment. A time that is zero or a field that is left
@@ -68,9 +69,11 @@ type Compute struct {
 
 // RunnerSet is a runner set of the config.
 type RunnerSet struct {
-	Jobs    Text `json:"jobs"`
-	Name    Text `json:"name"`
-	Waiting int  `json:"waiting"`
+	Jobs Text `json:"jobs"`
+	Name Text `json:"name"`
+	// Waiting is the sum of the queues whose number is known. It is not there if that is
+	// none of them.
+	Waiting *int `json:"waiting,omitempty"`
 	Running int  `json:"running"`
 	Idle    int  `json:"idle"`
 	Min     int  `json:"min"`
@@ -86,8 +89,9 @@ type Queue struct {
 	Jobs      Text `json:"jobs"`
 	RunnerSet Text `json:"runner_set"`
 	Name      Text `json:"name"`
-	Waiting   int  `json:"waiting"`
-	Running   int  `json:"running"`
+	// Waiting is not there if the jobs provider does not know it yet, or not anymore.
+	Waiting *int `json:"waiting,omitempty"`
+	Running int  `json:"running"`
 	// Connected is not there if the jobs provider does not tell, or does not serve it.
 	Connected     *bool     `json:"connected,omitempty"`
 	AnsweredAt    time.Time `json:"answered_at,omitzero"`
@@ -122,8 +126,8 @@ type Machine struct {
 // Problem is something that an operator should know. The code is for programs, and the
 // text can change at any time.
 type Problem struct {
-	Code string `json:"code"`
-	Text Text   `json:"text"`
+	Code string   `json:"code"`
+	Text Sentence `json:"text"`
 }
 
 // SetLabel returns a function for the name of a runner set, which has the name of its jobs
@@ -146,8 +150,16 @@ func (s *Status) SetLabel() func(jobs, name Text) string {
 	}
 }
 
-// maxText is how many characters a Text has at most.
-const maxText = 300
+const (
+	// maxText is how many characters a Text has at most.
+	maxText = 300
+	// maxSentence is how many a Sentence has at most, which no problem reaches. The longest
+	// one is about queues that cannot get jobs. It has ten texts: the names of three queues,
+	// each with its jobs provider and its runner set, and the failure. With the words around
+	// them, these are about 3100 characters. Quotation marks can double the length of a name,
+	// but a problem with a name in them has only three other texts at most.
+	maxSentence = 4000
+)
 
 // Text is a text that came from somewhere else, such as a name or an error. Whatever it
 // has, it is one line of limited length that cannot control a terminal, both for the one
@@ -155,31 +167,54 @@ const maxText = 300
 type Text string
 
 // String returns the text in its safe form.
-func (t Text) String() string {
-	clean := strings.Map(func(r rune) rune {
-		if !unicode.IsPrint(r) { // This includes bytes that are not UTF-8.
-			return utf8.RuneError
-		}
-		return r
-	}, string(t))
-	runes := []rune(clean)
-	if len(runes) <= maxText {
-		return clean
-	}
-	// Errors begin with what failed and end with the cause, so the middle goes.
-	const end = maxText / 2
-	return string(runes[:maxText-end-1]) + "…" + string(runes[len(runes)-end:])
-}
+func (t Text) String() string { return oneLine(string(t), maxText) }
 
 // MarshalJSON implements json.Marshaler.
 func (t Text) MarshalJSON() ([]byte, error) { return json.Marshal(t.String()) }
 
 // UnmarshalJSON implements json.Unmarshaler.
-func (t *Text) UnmarshalJSON(data []byte) error {
+func (t *Text) UnmarshalJSON(data []byte) error { return readLine(data, t) }
+
+// Sentence is what onejob says with texts in it. It is as safe as a Text, but longer. The
+// one who makes it puts each part in as a Text, so that a long part only loses its own
+// middle. The limit of the sentence protects the one who reads it.
+type Sentence string
+
+// String returns the sentence in its safe form.
+func (s Sentence) String() string { return oneLine(string(s), maxSentence) }
+
+// MarshalJSON implements json.Marshaler.
+func (s Sentence) MarshalJSON() ([]byte, error) { return json.Marshal(s.String()) }
+
+// UnmarshalJSON implements json.Unmarshaler.
+func (s *Sentence) UnmarshalJSON(data []byte) error { return readLine(data, s) }
+
+// oneLine returns a text in its safe form, with so many characters at most.
+func oneLine(text string, limit int) string {
+	clean := strings.Map(func(r rune) rune {
+		if !unicode.IsPrint(r) { // This includes bytes that are not UTF-8.
+			return utf8.RuneError
+		}
+		return r
+	}, text)
+	runes := []rune(clean)
+	if len(runes) <= limit {
+		return clean
+	}
+	// Errors begin with what failed and end with the cause, so the middle goes.
+	end := limit / 2
+	return string(runes[:limit-end-1]) + "…" + string(runes[len(runes)-end:])
+}
+
+// readLine reads JSON into a text in its safe form.
+func readLine[T interface {
+	~string
+	String() string
+}](data []byte, into *T) error {
 	var text string
 	if err := json.Unmarshal(data, &text); err != nil {
 		return err
 	}
-	*t = Text(Text(text).String())
+	*into = T(T(text).String())
 	return nil
 }

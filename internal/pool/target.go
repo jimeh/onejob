@@ -31,9 +31,10 @@ func (p *Pool) avoidedUntil(t *target) time.Time {
 // fail records that a machine of a target did not work, and why. Failures while the target
 // is avoided, such as those of machines that were created together, count as one.
 //
-// The attempt used up the turn of the queues that wait, unless there is a good
-// target for which they can wait. Broken targets would otherwise keep the first
-// place in the line, and all others could never use the place that they share.
+// The attempt used up the turn of the queues that have a place in the line, unless there is
+// a good target for which they can wait. This includes those without a job that waits right
+// now, because the next one would take over their place. Broken targets would otherwise keep
+// the first place in the line, and all others could never use the place that they share.
 //
 // A target that the set does not have anymore says nothing about those that it has.
 func (p *Pool) fail(s *set, t *target, now time.Time, why string) {
@@ -46,14 +47,12 @@ func (p *Pool) fail(s *set, t *target, now time.Time, why string) {
 	t.failedAt = now
 	t.failure, t.failureAt = why, now
 	s.failedAt = now
-	if good, _, _ := p.usable(s, now); len(good) > 0 {
+	if good, _, _ := p.usable(s, now); len(good) > 0 || p.held(s) {
 		return
 	}
-	for _, q := range p.line() {
-		if q.set == s {
-			p.places++
-			q.place = p.places
-		}
+	for _, q := range p.inOrder(func(q *queue) bool { return q.set == s }) {
+		p.places++
+		q.place = p.places
 	}
 }
 

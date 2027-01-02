@@ -245,6 +245,28 @@ func TestAllPaused(t *testing.T) {
 		p.wantLogged(t, "paused again", 2, jobsWait, "runner_set=set")
 	})
 
+	bubble(t, "keeps its place after a moment without a job", func(t *testing.T) {
+		w := newWorld(t, shared(0, RunnerSet{}, RunnerSet{}))
+		p := w.start("a", 1, "other:b", 1)
+		pass(5 * time.Second)
+		p.SetDemand("a", 0)
+		pass(200 * time.Millisecond)
+		p.SetDemand("a", 1)
+		pass(5 * time.Second)
+		w.mustReconfigure(p, setMax("one", 1))
+		w.wantTurns(p, map[string]int{"a": 1, "other:b": 1}, "", "a", "other:b")
+	})
+
+	bubble(t, "no warning for a job that is gone", func(t *testing.T) {
+		w := newWorld(t, single(0, 0))
+		p := w.start("a", 1, "a", 0)
+		pass(5 * time.Minute)
+		p.wantLogged(t, "no job waits", 0, jobsWait)
+		p.SetDemand("a", 1)
+		pass(0)
+		p.wantLogged(t, "a job waits", 1, jobsWait)
+	})
+
 	bubble(t, "the job has a machine already", func(t *testing.T) {
 		w := newWorld(t, single(0, 0))
 		w.add("busy", withRunner("a", true))

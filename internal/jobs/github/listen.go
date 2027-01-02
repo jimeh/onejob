@@ -32,8 +32,8 @@ const (
 	// refusedDelay is how long RemoveRunner sends no request for a queue after GitHub
 	// refused one.
 	refusedDelay = time.Minute
-	// conflictDelay is the time between two attempts while GitHub still has the
-	// session of a process that was killed.
+	// conflictDelay is the time between two attempts while GitHub still has another
+	// session, such as that of a process that was killed.
 	conflictDelay = 10 * time.Second
 	// rateLimitDelay is used if GitHub does not say how long to wait.
 	rateLimitDelay = time.Minute
@@ -128,21 +128,17 @@ func (w *workers) update(ctx context.Context) {
 	if ctx.Err() != nil {
 		return // The demand stays as it is when onejob stops.
 	}
-	reported := map[jobs.Queue]bool{}
 	for _, r := range stopped {
 		delete(w.running, r.id)
 		r.setTurn(time.Time{})
 		if wanted[r.id] == nil {
-			w.pool.SetDemand(r.id, 0)
-		} else {
-			reported[r.id] = r.reported
+			r.dropDemand()
 		}
 	}
 	for id, q := range wanted {
 		if w.running[id] == nil {
 			w.start(ctx, &worker{
-				queue: q, provider: w.provider, pool: w.pool, pace: w.pace,
-				answered: time.Now(), reported: reported[id],
+				queue: q, provider: w.provider, pool: w.pool, pace: w.pace, answered: time.Now(),
 			})
 		}
 	}
@@ -199,9 +195,6 @@ type worker struct {
 	// answered is when GitHub last opened a session or answered a poll, or when the
 	// worker was made.
 	answered time.Time
-	// reported is true while the pool has a demand from this worker, or from the one
-	// before it.
-	reported bool
 	// check runs beside the sessions, and the first one starts it.
 	check      sync.WaitGroup
 	startCheck sync.Once
@@ -269,6 +262,11 @@ func (w *worker) open(ctx context.Context) (*scaleset.MessageSessionClient, erro
 			return w.client.MessageSessionClient(ctx, scaleSet.ID, "onejob")
 		})
 	if err != nil {
+		if e, ok := errors.AsType[*callError](err); ok && errors.Is(e, errConflict) {
+			// It is the same for every queue, because the status groups them by it.
+			e.text += ", because GitHub still has a session for this queue: that of an earlier process " +
+				"ends after about a minute, and if it takes longer, another onejob serves the same queue"
+		}
 		return nil, err
 	}
 	statistics := session.Session().Statistics
@@ -277,8 +275,7 @@ func (w *worker) open(ctx context.Context) (*scaleset.MessageSessionClient, erro
 	}
 	w.log.Info("listening for jobs")
 	w.noteAnswer()
-	w.reported = true
-	w.pool.SetDemand(w.id, statistics.TotalAssignedJobs)
+	w.setDemand(statistics.TotalAssignedJobs)
 	return session, nil
 }
 
@@ -354,7 +351,7 @@ func (w *worker) handle(
 		}
 	}
 	if message.Statistics != nil {
-		w.pool.SetDemand(w.id, message.Statistics.TotalAssignedJobs)
+		w.setDemand(message.Statistics.TotalAssignedJobs)
 	}
 	_, err := call(ctx, callTimeout, "acknowledge a message",
 		func(ctx context.Context) (struct{}, error) {
@@ -392,7 +389,7 @@ func (w *worker) wait(ctx context.Context, end time.Time) {
 	for {
 		w.observe(func(o *observation) { o.next = end })
 		until, old := end, w.answered.Add(keepDemand)
-		givesUp := w.reported && !old.After(end)
+		givesUp := w.hasReported() && !old.After(end)
 		if givesUp {
 			until = old
 		}
@@ -410,8 +407,7 @@ func (w *worker) wait(ctx context.Context, end time.Time) {
 		if !givesUp {
 			return
 		}
-		w.reported = false
-		w.pool.SetDemand(w.id, 0)
+		w.dropDemand()
 	}
 }
 

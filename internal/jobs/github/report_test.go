@@ -627,3 +627,149 @@ func TestReportRateLimit(t *testing.T) {
 		}
 	})
 }
+
+func TestReportDemandKnown(t *testing.T) {
+	// start returns a provider, and a function that changes whether GitHub opens sessions and
+	// answers polls.
+	start := func(t *testing.T) (*fakeGitHub, *Provider, func(works bool)) {
+		f := newFake(t)
+		refuses := false
+		f.answer = func(request string, r *http.Request) (*http.Response, error) {
+			f.mu.Lock()
+			refused := refuses && (request == "open session" || request == "poll")
+			f.mu.Unlock()
+			if refused {
+				return response(http.StatusServiceUnavailable, ""), nil
+			}
+			if request == "close session" { // A change has to wait for it.
+				sleepUntil(r.Context(), time.Now().Add(2*time.Second))
+			}
+			return nil, nil
+		}
+		p := f.provider(f.config())
+		return f, p, func(works bool) { f.edit(func() { refuses = !works }) }
+	}
+	want := func(t *testing.T, p *Provider, when string, known bool) {
+		t.Helper()
+		if q, ok := reports(p)["octo/alpha"]; !ok || q.DemandKnown != known {
+			t.Errorf("%s: %+v, want a known demand = %t", when, q, known)
+		}
+	}
+
+	t.Run("outage", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			f, p, answer := start(t)
+			want(t, p, "before it runs", false)
+			answer(false)
+			defer f.run(p)()
+			f.after(10 * time.Minute)
+			want(t, p, "before the first session", false)
+			answer(true)
+			f.after(12 * time.Minute)
+			want(t, p, "in a session", true)
+			answer(false)
+			f.after(15 * time.Minute)
+			want(t, p, "after a short outage", true)
+			f.after(25 * time.Minute)
+			want(t, p, "after the demand was given up", false)
+			answer(true)
+			f.after(27 * time.Minute)
+			want(t, p, "after the outage", true)
+		})
+	})
+
+	t.Run("served again", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			f, p, answer := start(t)
+			defer f.run(p)()
+			f.after(time.Minute)
+			want(t, p, "at first", true)
+			p.Retire()
+			f.after(2 * time.Minute)
+			answer(false)
+			p.Update(f.provider(f.config()))
+			want(t, p, "right after it is back", false)
+			f.after(3 * time.Minute)
+			want(t, p, "before its new session", false)
+			answer(true)
+			f.after(5 * time.Minute)
+			want(t, p, "in its new session", true)
+		})
+	})
+
+	// The pool keeps the demand until the new worker reports it or gives it up.
+	t.Run("another App", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			f, p, answer := start(t)
+			defer f.run(p)()
+			f.after(time.Minute)
+			answer(false)
+			cfg := f.config()
+			cfg.ClientID = "other"
+			p.Update(f.provider(cfg))
+			want(t, p, "right after the change", true)
+			f.after(time.Minute + time.Second)
+			want(t, p, "while the old session is closed", true)
+			f.after(5 * time.Minute)
+			want(t, p, "before the new session", true)
+			f.after(10 * time.Minute)
+			want(t, p, "after the demand was given up", false)
+			answer(true)
+			f.after(12 * time.Minute)
+			want(t, p, "in the new session", true)
+		})
+	})
+}
+
+// GitHub refuses a second session with the same status for two reasons, which need something
+// else from an operator.
+func TestReportConflict(t *testing.T) {
+	const hint = "github: cannot open a session: HTTP 409, because GitHub still has a session for this queue: " +
+		"that of an earlier process ends after about a minute, and if it takes longer, another onejob " +
+		"serves the same queue"
+
+	t.Run("open session", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			f := newFake(t)
+			for _, home := range []string{"octo/alpha", "octo/beta"} {
+				f.addScaleSetIn(home, "small").session = "other"
+			}
+			cfg := f.config()
+			cfg.Repositories = []string{"octo/alpha", "octo/beta"}
+			p := f.provider(cfg)
+			defer f.run(p)()
+			f.after(25 * time.Second)
+			for name, q := range reports(p) {
+				if q.Failure != hint || !q.NextAttempt.Equal(f.began.Add(30*time.Second)) {
+					t.Errorf("%s: %+v, want the hint and another attempt after 10 seconds", name, q)
+				}
+			}
+			if got := strings.Count(f.log.String(), `error="`+hint+`"`); got != 6 {
+				t.Errorf("%d lines with the hint, want 3 for each queue:\n%s", got, &f.log)
+			}
+			if len(hint) >= 300 {
+				t.Errorf("the hint has %d characters, so the status would cut it", len(hint))
+			}
+		})
+	})
+
+	for _, request := range []string{"get scale set", "create scale set", "poll"} {
+		t.Run(request, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				f := newFake(t)
+				f.answer = func(got string, _ *http.Request) (*http.Response, error) {
+					if got == request {
+						return response(http.StatusConflict, ""), nil
+					}
+					return nil, nil
+				}
+				p := f.provider(f.config())
+				defer f.run(p)()
+				f.after(time.Second)
+				if got := reports(p)["octo/alpha"].Failure; !strings.HasSuffix(got, ": HTTP 409") {
+					t.Errorf("failure = %q, want only the status", got)
+				}
+			})
+		})
+	}
+}

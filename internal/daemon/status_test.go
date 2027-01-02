@@ -6,6 +6,8 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
+	"regexp"
 	"slices"
 	"strings"
 	"sync"
@@ -13,6 +15,7 @@ import (
 	"testing"
 	"testing/synctest"
 	"time"
+	"unicode"
 
 	"github.com/jimeh/onejob/internal/compute"
 	"github.com/jimeh/onejob/internal/config"
@@ -27,11 +30,11 @@ func before(d time.Duration) time.Time { return testTime.Add(-d) }
 var testTime = time.Date(2026, 1, 2, 3, 4, 5, 6, time.FixedZone("somewhere", 3600))
 
 // connections returns the report for a number of queues, of which the first ones are
-// connected.
+// connected. The demand of all of them is known.
 func connections(connected int, queues ...jobs.Queue) []jobs.QueueReport {
 	var reports []jobs.QueueReport
 	for i, q := range queues {
-		r := jobs.QueueReport{Queue: q}
+		r := jobs.QueueReport{Queue: q, DemandKnown: true}
 		if i < connected {
 			r.Connected, r.Answered = true, before(20*time.Second)
 		}
@@ -129,7 +132,11 @@ PROBLEMS
 				Sets:     []pool.SetStatus{{Jobs: "personal", Name: "linux", Waiting: 1}},
 				Reasons:  []pool.Reason{{Jobs: "personal", Set: "linux", Cause: pool.SetUnlisted, Compute: "london"}},
 			}
-			s.reports = map[string]jobs.Report{"personal": {Queues: connections(10, repositories("linux", 60)...)}}
+			queues := connections(10, repositories("linux", 60)...)
+			for i := range queues[10:] {
+				queues[10+i].DemandKnown = false
+			}
+			s.reports = map[string]jobs.Report{"personal": {Queues: queues}}
 		}, `
 onejob is running since 5s
 
@@ -137,7 +144,7 @@ COMPUTE  MACHINES  STATE
 london   0 of 4    waiting for the first list
 
 RUNNER SET  WAITING  RUNNING  IDLE  QUEUES
-linux       1        0        0     10 of 60 connected
+linux       1+       0        0     10 of 60 connected
 
 MACHINE  RUNNER SET  QUEUE  STATE  AGE
   none
@@ -238,7 +245,7 @@ PROBLEMS
   machine onejob-3xamp1ea-3xamp1eb-aaaaaaaaaaa0 cannot be deleted since 1h: krystal: purge machine: 500
   machine onejob-3xamp1ea-3xamp1eb-aaaaaaaaaaa1 is not ready since 6m: cannot connect to port 22
   machine onejob-3xamp1ea-3xamp1eb-aaaaaaaaaaa2 cannot be checked since 6m, see the log
-  the runner of machine onejob-3xamp1ea-3xamp1eb-aaaaaaaaaaa3 cannot be removed since 5m: github: cannot look up the runner
+  the runner of machine onejob-3xamp1ea-3xamp1eb-aaaaaaaaaaa3 cannot be removed since 5m, so the machine stays, and a job on it goes on: github: cannot look up the runner
   machine onejob-3xamp1ea-3xamp1eb-aaaaaaaaaaa4 belongs to no runner set of the config, so it stays until it stops or is too old
   it is not clear whether machine onejob-3xamp1ea-3xamp1eb-aaaaaaaaaaa5 exists, because its creation failed 1m ago: krystal: create machine: timeout
 `},
@@ -283,7 +290,7 @@ london   3 of 4    cannot be listed
 
 RUNNER SET   WAITING  RUNNING  IDLE  QUEUES
 linux        1        2        0     1 of 6 connected
-linux-large  0        0        0     0 of 0 connected
+linux-large  unknown  0        0     0 of 0 connected
 
 MACHINE                                RUNNER SET  QUEUE       STATE    AGE
 onejob-3xamp1ea-3xamp1eb-aaaaaaaaaaa1  linux       octo/alpha  running  6m
@@ -348,7 +355,7 @@ func TestStatusJSON(t *testing.T) {
 	s.pool.Machines = s.pool.Machines[2:]
 	s.pool.Services[0].FailingSince, s.pool.Services[0].Failure = before(time.Minute), "no\nroute"
 	s.reports["personal"] = jobs.Report{Queues: []jobs.QueueReport{{
-		Queue: jobs.Queue{RunnerSet: "linux", Name: "octo/alpha"}, Failing: before(time.Second),
+		Queue: jobs.Queue{RunnerSet: "linux", Name: "octo/alpha"}, DemandKnown: true, Failing: before(time.Second),
 		Failure: "github: no", NextAttempt: testTime.Add(time.Second),
 	}}}
 	data, err := json.MarshalIndent(s.status("v1.2.3"), "", "  ")
@@ -433,6 +440,215 @@ func TestStatusJSON(t *testing.T) {
 	// Nothing may be null.
 	if data, err = json.Marshal((&snapshot{}).status("")); err != nil || strings.Contains(string(data), "null") {
 		t.Errorf("JSON of nothing = %s, error = %v", data, err)
+	}
+}
+
+// A number that is not known must not look like 0.
+func TestStatusWaiting(t *testing.T) {
+	served := func(name string, known bool) jobs.QueueReport {
+		return jobs.QueueReport{Queue: jobs.Queue{RunnerSet: "linux", Name: name}, DemandKnown: known}
+	}
+	inPool := func(name string, waiting int) pool.QueueStatus {
+		return pool.QueueStatus{Jobs: "ci", Set: "linux", Name: name, Waiting: waiting}
+	}
+	const missing = -1
+	for name, tt := range map[string]struct {
+		silent bool // the provider is no jobs.Reporter
+		served []jobs.QueueReport
+		pool   []pool.QueueStatus
+		text   string
+		set    int
+		queues map[string]int
+	}{
+		"no queue yet": {text: "unknown", set: missing},
+		"none is known": {
+			served: []jobs.QueueReport{served("a", false), served("b", false)},
+			text:   "unknown", set: missing, queues: map[string]int{"a": missing, "b": missing},
+		},
+		"none is known, but one has a machine": {
+			served: []jobs.QueueReport{served("a", false)}, pool: []pool.QueueStatus{inPool("a", 0)},
+			text: "unknown", set: missing, queues: map[string]int{"a": missing},
+		},
+		"none is known, but the pool has a job": {
+			served: []jobs.QueueReport{served("a", false)}, pool: []pool.QueueStatus{inPool("a", 1)},
+			text: "1+", set: 1, queues: map[string]int{"a": missing},
+		},
+		"some are known": {
+			served: []jobs.QueueReport{served("a", true), served("b", false)}, pool: []pool.QueueStatus{inPool("a", 2)},
+			text: "2+", set: 2, queues: map[string]int{"a": 2, "b": missing},
+		},
+		"some are known, without a job": {
+			served: []jobs.QueueReport{served("a", true), served("b", false)},
+			text:   "0+", set: 0, queues: map[string]int{"a": 0, "b": missing},
+		},
+		"all are known": {
+			served: []jobs.QueueReport{served("a", true), served("b", true)}, pool: []pool.QueueStatus{inPool("a", 2)},
+			text: "2", set: 2, queues: map[string]int{"a": 2, "b": 0},
+		},
+		"all are known, without a job": {
+			served: []jobs.QueueReport{served("a", true)},
+			text:   "0", set: 0, queues: map[string]int{"a": 0},
+		},
+		"one that is not served anymore": {
+			served: []jobs.QueueReport{served("a", false)}, pool: []pool.QueueStatus{inPool("old", 0)},
+			text: "0+", set: 0, queues: map[string]int{"a": missing, "old": 0},
+		},
+		"the provider does not tell": {
+			silent: true, pool: []pool.QueueStatus{inPool("a", 3)},
+			text: "3", set: 3, queues: map[string]int{"a": 3},
+		},
+		"the provider does not tell, without a job": {silent: true, text: "0", set: 0},
+	} {
+		t.Run(name, func(t *testing.T) {
+			set := pool.SetStatus{Jobs: "ci", Name: "linux"}
+			for _, q := range tt.pool {
+				set.Waiting += q.Waiting
+			}
+			s := &snapshot{at: testTime, pool: pool.Status{Sets: []pool.SetStatus{set}, Queues: tt.pool}}
+			if !tt.silent {
+				s.reports = map[string]jobs.Report{"ci": {Queues: tt.served}}
+			}
+			_, row, _ := strings.Cut(text(t, s), "\nlinux ")
+			if got := strings.Fields(row)[0]; got != tt.text {
+				t.Errorf("text = %q, want %q", got, tt.text)
+			}
+
+			data, err := json.Marshal(s.status(""))
+			if err != nil {
+				t.Fatal(err)
+			}
+			type line struct {
+				Name    string `json:"name"`
+				Waiting *int   `json:"waiting"`
+			}
+			var got struct {
+				Sets   []line `json:"runner_sets"`
+				Queues []line `json:"queues"`
+			}
+			if err := json.Unmarshal(data, &got); err != nil {
+				t.Fatal(err)
+			}
+			number := func(r line) int {
+				if r.Waiting == nil {
+					return missing
+				}
+				return *r.Waiting
+			}
+			if len(got.Sets) != 1 || number(got.Sets[0]) != tt.set {
+				t.Errorf("JSON = %s, want %d for the runner set", data, tt.set)
+			}
+			queues := map[string]int{}
+			for _, q := range got.Queues {
+				queues[q.Name] = number(q)
+			}
+			if !maps.Equal(queues, tt.queues) {
+				t.Errorf("queues = %v, want %v", queues, tt.queues)
+			}
+		})
+	}
+}
+
+// The longest answer of GitHub that names a cause in the middle.
+const refusal = "github: cannot open a session: HTTP 401, check the client ID and the private key, that " +
+	"the GitHub App is installed on the repository or account and has the permissions it needs, and that the " +
+	"name in the config is right"
+
+// What failed and the cause are in the sentence however many names come before them.
+func TestProblemKeepsCause(t *testing.T) {
+	s := usual()
+	r := jobs.Report{Queues: append(
+		connections(0, repositories("linux", 4)...), connections(0, repositories("linux-large", 4)...)...)}
+	for i := range r.Queues {
+		r.Queues[i].Failing, r.Queues[i].Failure = before(time.Minute), refusal
+	}
+	s.reports["personal"] = r
+	const want = "octo/alpha (linux), octo/alpha (linux-large), octo/beta (linux) and 5 more " +
+		"cannot get jobs since 1m: " + refusal
+	if got := text(t, s); !strings.Contains(got, "\n  "+want+"\n") {
+		t.Errorf("text:\n%s\nwant %s", got, want)
+	}
+	data, err := json.Marshal(s.status(""))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got status.Status
+	if err := json.Unmarshal(data, &got); err != nil || len(got.Problems) != 1 || string(got.Problems[0].Text) != want {
+		t.Errorf("problems = %q, error = %v, want %s", got.Problems, err, want)
+	}
+}
+
+// Every part can be too long, and each is cut on its own.
+func TestLongProblems(t *testing.T) {
+	// Each part has its own begin and end. Quotation marks double the length of a name that
+	// is put in quotation marks.
+	parts := 0
+	long := func() string {
+		parts++
+		return fmt.Sprintf("<%d\n%s %d>", parts, strings.Repeat(`"`, 500), parts)
+	}
+	s := usual()
+	s.health = long()
+	s.daemon.refused, s.daemon.refusal = before(time.Minute), []string{long()}
+	s.pool = pool.Status{Services: []pool.ServiceStatus{
+		{Name: long(), FailingSince: before(time.Minute), Failure: long()},
+		{Name: long(), Machines: 1, Removed: true, ListedAt: before(0)},
+	}}
+	s.problems = map[string][]string{long(): {long()}}
+	r := jobs.Report{Unreachable: before(time.Hour), Problems: []string{long()}}
+	failure := long()
+	for range maxNames {
+		r.Queues = append(r.Queues, jobs.QueueReport{
+			Queue: jobs.Queue{RunnerSet: long(), Name: long()}, Failing: before(time.Minute), Failure: failure,
+		})
+	}
+	s.reports = map[string]jobs.Report{long(): r}
+	for _, cause := range []pool.Cause{
+		pool.SetUnlisted, pool.TargetPaused, pool.TargetFailing, pool.TargetFull, pool.TargetRests,
+		pool.TargetAvoided, pool.QueueFailed,
+	} {
+		s.pool.Reasons = append(s.pool.Reasons, pool.Reason{
+			Cause: cause, Jobs: long(), Set: long(), Queue: long(), Compute: long(), Variant: long(), Failure: long(),
+		})
+	}
+	for trouble := range machineCodes {
+		s.pool.Machines = append(s.pool.Machines, pool.MachineStatus{
+			Name: long(), Jobs: long(), Set: long(), Trouble: trouble, Failure: long(),
+		})
+	}
+
+	data, err := json.Marshal(s.status(""))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var sent struct{ Problems []struct{ Code, Text string } }
+	if err := json.Unmarshal(data, &sent); err != nil {
+		t.Fatal(err)
+	}
+	lines, begin := text(t, s), regexp.MustCompile(`<(\d+)`)
+	got := map[string]int{} // how many parts the sentences of each kind have
+	for _, p := range sent.Problems {
+		if !strings.Contains(lines, "\n  "+p.Text+"\n") || strings.ContainsFunc(p.Text, unicode.IsControl) {
+			t.Errorf("%s is not one line of the text: %s", p.Code, p.Text)
+		}
+		found := begin.FindAllStringSubmatch(p.Text, -1)
+		got[p.Code] += len(found)
+		for _, part := range found {
+			if !strings.Contains(p.Text, " "+part[1]+">") {
+				t.Errorf("%s has no end of part %s: %s", p.Code, part[1], p.Text)
+			}
+		}
+		if cuts := strings.Count(p.Text, "…"); cuts != len(found) {
+			t.Errorf("%s has %d cuts in %d parts: %s", p.Code, cuts, len(found), p.Text)
+		}
+	}
+	want := map[string]int{
+		codeReload: 1, codeListing: 2, codeCompute: 2, codeUnreachable: 1, codeJobs: 2, codeRemoved: 1, codeHealth: 1,
+		codeQueues: 3*maxNames + 1, codeWaiting: 7*2 + 13,
+		"machine_not_deleted": 2, "machine_without_runner_set": 1, "machine_unclear": 2, "machine_not_ready": 2,
+		"machine_not_checked": 1, "runner_not_removed": 2,
+	}
+	if !maps.Equal(got, want) {
+		t.Errorf("parts = %v, want %v", got, want)
 	}
 }
 
@@ -539,7 +755,7 @@ func TestStopKeepsOutage(t *testing.T) {
 					}
 					var got, want []status.Problem
 					if tt.before {
-						want = []status.Problem{{Code: codeUnreachable, Text: status.Text(
+						want = []status.Problem{{Code: codeUnreachable, Text: status.Sentence(
 							fmt.Sprintf("jobs provider \"ci\" has no answer since %s", s.ago(began)))}}
 					}
 					if got = s.status("").Problems; !slices.Equal(got, want) {

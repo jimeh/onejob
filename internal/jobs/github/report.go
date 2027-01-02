@@ -29,7 +29,8 @@ func (p *Provider) Report() jobs.Report {
 	silent := p.silentSince()
 	for _, s := range p.serving {
 		for set := range p.images {
-			report := jobs.QueueReport{Queue: jobs.Queue{RunnerSet: set, Name: s.name}}
+			id := jobs.Queue{RunnerSet: set, Name: s.name}
+			report := jobs.QueueReport{Queue: id, DemandKnown: p.reported[id]}
 			if q := s.queues[set]; q != nil { // Making one here would be too slow.
 				report.Connected, report.Answered = q.seen.connected, q.seen.answered
 				report.Failing, report.Failure = q.seen.failing, q.seen.failure
@@ -99,6 +100,30 @@ func (w *worker) setTurn(at time.Time) {
 	w.provider.mu.Lock()
 	defer w.provider.mu.Unlock()
 	w.turn = at
+}
+
+// setDemand reports the demand of the queue to the pool.
+func (w *worker) setDemand(demand int) {
+	w.pool.SetDemand(w.id, demand)
+	w.provider.mu.Lock()
+	defer w.provider.mu.Unlock()
+	w.provider.reported[w.id] = true
+}
+
+// dropDemand takes the demand of the queue back from the pool.
+func (w *worker) dropDemand() {
+	w.provider.mu.Lock()
+	delete(w.provider.reported, w.id)
+	w.provider.mu.Unlock()
+	w.pool.SetDemand(w.id, 0)
+}
+
+// hasReported returns whether the pool has a demand from this worker, or from the one
+// before it.
+func (w *worker) hasReported() bool {
+	w.provider.mu.Lock()
+	defer w.provider.mu.Unlock()
+	return w.provider.reported[w.id]
 }
 
 // noteAnswer notes that GitHub opened a session or answered a poll.

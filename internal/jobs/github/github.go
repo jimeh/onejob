@@ -107,6 +107,9 @@ type Provider struct {
 	scopes map[string]*scope
 	// serving has those that are served.
 	serving []*scope
+	// reported has the queues whose demand the pool has from a worker. It is not a part of a
+	// queue, because the demand stays when the queue gets another App.
+	reported map[jobs.Queue]bool
 	// answered is when GitHub last opened a session or answered a poll, also for a queue that
 	// is not served anymore.
 	answered time.Time
@@ -224,11 +227,12 @@ func newProvider(cfg Config, client *http.Client) (*Provider, error) {
 			organization:   cfg.Organization,
 			group:          cfg.RunnerGroup,
 		},
-		log:     cfg.Logger,
-		scopes:  map[string]*scope{},
-		loaded:  cfg.Discover == "",
-		apps:    map[string]*app{},
-		offered: map[string]bool{},
+		log:      cfg.Logger,
+		scopes:   map[string]*scope{},
+		reported: map[jobs.Queue]bool{},
+		loaded:   cfg.Discover == "",
+		apps:     map[string]*app{},
+		offered:  map[string]bool{},
 		newClient: func() *http.Client {
 			if client == nil {
 				return newHTTPClient()

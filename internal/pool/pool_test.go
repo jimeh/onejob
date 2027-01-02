@@ -372,6 +372,172 @@ func TestLine(t *testing.T) {
 	})
 }
 
+// A queue keeps its place while a job of it waited at any time in the last minute, because
+// the demand can be too low for a moment.
+func TestPlaceInLine(t *testing.T) {
+	const off = "" // the machine of the queue "busy" powers off
+	type change struct {
+		at     time.Duration
+		queue  string
+		demand int
+	}
+	// "busy" has the only machine when the changes begin. The pool looks at everything at
+	// each change, and every 10 seconds.
+	for name, tt := range map[string]struct {
+		changes []change
+		want    []string // who gets the next machines
+	}{
+		"the first one dips": {[]change{
+			{0, "a", 1},
+			{time.Second, "b", 1},
+			{2 * time.Second, "a", 0},
+			{2200 * time.Millisecond, "a", 1},
+			{5 * time.Second, "busy", 0},
+			{6 * time.Second, off, 0},
+		}, []string{"a", "b"}},
+		"another job right before the minute is over": {[]change{
+			{0, "a", 1},
+			{2 * time.Second, "a", 0},
+			{40 * time.Second, "b", 1},
+			{61 * time.Second, "a", 1},
+			{65 * time.Second, "busy", 0},
+			{66 * time.Second, off, 0},
+		}, []string{"a", "b"}},
+		// The pool looks at 60 and at 70 seconds, so nothing has noticed the end of the
+		// minute when the job comes.
+		"another job right after the minute": {[]change{
+			{0, "a", 1},
+			{2 * time.Second, "a", 0},
+			{40 * time.Second, "b", 1},
+			{65 * time.Second, "a", 1},
+			{66 * time.Second, "busy", 0},
+			{67 * time.Second, off, 0},
+		}, []string{"b", "a"}},
+		"another job long after the minute": {[]change{
+			{0, "a", 1},
+			{2 * time.Second, "a", 0},
+			{40 * time.Second, "b", 1},
+			{95 * time.Second, "a", 1},
+			{96 * time.Second, "busy", 0},
+			{97 * time.Second, off, 0},
+		}, []string{"b", "a"}},
+		"another job of a queue that got its machine": {[]change{
+			{0, "b", 1},
+			{time.Second, "busy", 2},
+			{5 * time.Second, "busy", 1},
+			{6 * time.Second, off, 0},
+		}, []string{"b", "busy"}},
+		"its job ends while another one waits": {[]change{
+			{0, "busy", 2},
+			{time.Second, "b", 1},
+			{5 * time.Second, "busy", 1},
+			{15 * time.Second, off, 0},
+		}, []string{"busy", "b"}},
+	} {
+		bubble(t, name, func(t *testing.T) {
+			w := newWorld(t, single(0, 1))
+			p := w.start("busy", 1)
+			pass(time.Minute)
+			job, began, demand := w.takeJob("busy"), time.Now(), map[string]int{}
+			for _, c := range tt.changes {
+				pass(c.at - time.Since(began))
+				if c.queue == off {
+					w.finish(job)
+					continue
+				}
+				p.SetDemand(c.queue, c.demand)
+				demand[c.queue] = c.demand
+			}
+			w.wantTurns(p, demand, "busy", tt.want...)
+		})
+	}
+
+	// The queue neither holds up the one behind it nor loses its place to one that comes
+	// later.
+	bubble(t, "a machine is ready during the dip", func(t *testing.T) {
+		w := newWorld(t, single(0, 1))
+		p := w.start("a", 1, "b", 1)
+		pass(25 * time.Second)
+		p.SetDemand("a", 0)
+		pass(bootTime - 25*time.Second)
+		if got := w.queuesOf("Start"); !slices.Equal(got, []string{"b"}) {
+			t.Fatalf("machines went to %q, want b at once", got)
+		}
+		p.SetDemand("c", 1)
+		pass(time.Second)
+		p.SetDemand("a", 1)
+		w.finish(w.takeJob("b"))
+		p.SetDemand("b", 0)
+		w.wantTurns(p, map[string]int{"a": 1, "c": 1}, "b", "a", "c")
+	})
+
+	bubble(t, "a queue that dips all the time", func(t *testing.T) {
+		w := newWorld(t, single(0, 1))
+		p := w.start("a", 5, "b", 5)
+		want := []string{"a", "b", "a", "b", "a", "b"}
+		for i := range want {
+			for range 20 { // in which the machine boots and its job runs
+				pass(2900 * time.Millisecond)
+				p.SetDemand("a", 1)
+				pass(100 * time.Millisecond)
+				p.SetDemand("a", 5)
+			}
+			if got := w.queuesOf("Start"); !slices.Equal(got, want[:i+1]) {
+				t.Fatalf("machines went to %q, want %q", got, want[:i+1])
+			}
+			w.finish(w.takeJob(want[i]))
+		}
+	})
+
+	// Both targets fail and then rest until the same look at everything, so only the line
+	// decides who tries again first.
+	bubble(t, "an attempt fails during the dip", func(t *testing.T) {
+		w := newWorld(t, shared(1, RunnerSet{}, RunnerSet{}))
+		w.takes = map[string]time.Duration{"Create": time.Second}
+		w.setBefore("Create", refuse)
+		p := w.start()
+		pass(11 * time.Second)
+		p.SetDemand("a", 1)
+		p.SetDemand("a", 0)
+		p.SetDemand("other:b", 1) // Its attempt puts it behind "a".
+		pass(2 * time.Second)
+		p.SetDemand("a", 1)
+		pass(500 * time.Millisecond)
+		p.SetDemand("a", 0)
+		pass(time.Second)
+		p.SetDemand("a", 1)
+		pass(time.Second)
+		if b, a := w.countIn("ci/other", "Create"), w.countIn("ci/set", "Create"); b != 1 || a != 1 {
+			t.Fatalf("%d attempts for other:b and %d for a, want one each", b, a)
+		}
+		w.setBefore("Create", nil)
+		w.wantTurns(p, map[string]int{"a": 1, "other:b": 1}, "", "other:b", "a")
+	})
+}
+
+// wantTurns checks which queues get the next machines, one after another. Each has its job
+// until the next one gets a machine. The queue before them is the one that had the last
+// machine, or empty.
+func (w *world) wantTurns(p testPool, demand map[string]int, before string, queues ...string) {
+	w.t.Helper()
+	var want []string
+	if before != "" {
+		want = []string{before}
+	}
+	for _, queue := range queues {
+		want = append(want, queue)
+		for end := time.Now().Add(5 * time.Minute); w.count("Start") < len(want) && time.Now().Before(end); {
+			pass(time.Second)
+		}
+		if got := w.queuesOf("Start"); !slices.Equal(got, want) {
+			w.t.Fatalf("machines went to %q, want %q", got, want)
+		}
+		w.finish(w.takeJob(queue))
+		demand[queue]--
+		p.SetDemand(queue, demand[queue])
+	}
+}
+
 func TestRestart(t *testing.T) {
 	unreachable := func(_ context.Context, c call) error {
 		if c.name == "unreachable" {
