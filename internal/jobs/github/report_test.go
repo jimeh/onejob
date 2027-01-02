@@ -566,7 +566,7 @@ func TestReportDiscovery(t *testing.T) {
 		got := p.Report()
 		failing := got.Unreachable.Sub(f.began)
 		if failing < time.Hour || failing > 70*time.Minute || len(got.Problems) != 1 ||
-			!strings.Contains(got.Problems[0], "cannot get the repositories from GitHub") {
+			!strings.Contains(got.Problems[0].String(), "cannot get the repositories from GitHub") {
 			t.Errorf("the list fails: %+v", got)
 		}
 
@@ -818,7 +818,7 @@ func (f *fakeGitHub) wantOldImages(p *Provider, when string, warnings int, sets 
 	f.t.Helper()
 	var got []string
 	for _, problem := range p.Report().Problems {
-		set, _, _ := strings.Cut(strings.TrimPrefix(problem, `runner set "`), `"`)
+		set, _, _ := strings.Cut(strings.TrimPrefix(problem.String(), `runner set "`), `"`)
 		got = append(got, set)
 	}
 	if !slices.Equal(got, sets) {

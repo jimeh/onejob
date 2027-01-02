@@ -1,10 +1,8 @@
 package github
 
 import (
-	"fmt"
 	"maps"
 	"slices"
-	"strconv"
 	"strings"
 	"time"
 
@@ -74,30 +72,18 @@ func readCreated(note string, now time.Time) time.Time {
 
 // oldImages returns a problem for each runner set whose last image was old. It needs the
 // lock.
-//
-// The status cuts a text with more than 300 characters in its middle. Each name is therefore
-// cut on its own here, to what the other words leave, which are up to 162 characters. An
-// image with a digest still fits.
-func (p *Provider) oldImages(now time.Time) []string {
-	var problems []string
+func (p *Provider) oldImages(now time.Time) []jobs.Problem {
+	var problems []jobs.Problem
 	for _, set := range slices.Sorted(maps.Keys(p.pulled)) {
 		image := p.pulled[set]
 		if !image.old() {
 			continue
 		}
-		problems = append(problems, fmt.Sprintf("runner set %s: image %s was %s old when a new machine pulled it %s ago; "+
-			"GitHub gives no jobs to runners without updates for 63 days, so use a newer image",
-			quote(set, 28), quote(p.images[set], 110), age.Text(image.age()), age.Text(now.Sub(image.observed))))
+		problems = append(problems, jobs.Problem{
+			Format: "runner set %q: image %q was %s old when a new machine pulled it %s ago; " +
+				"GitHub gives no jobs to runners without updates for 63 days, so use a newer image",
+			Args: []any{set, p.images[set], age.Text(image.age()), age.Text(now.Sub(image.observed))},
+		})
 	}
 	return problems
-}
-
-// quote returns a name in quotation marks. If that has more than limit characters, which must
-// be even, it loses its middle.
-func quote(name string, limit int) string {
-	quoted := []rune(strconv.Quote(name))
-	if len(quoted) <= limit {
-		return string(quoted)
-	}
-	return string(quoted[:limit/2-1]) + "…" + string(quoted[len(quoted)-limit/2:])
 }

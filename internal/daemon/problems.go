@@ -86,7 +86,7 @@ func (s *snapshot) findProblems(setLabel func(jobs, name status.Text) string) []
 			add(codeUnreachable, "jobs provider %q has no answer since %s", name, s.ago(r.Unreachable))
 		}
 		for _, problem := range r.Problems {
-			add(codeJobs, "jobs provider %q: %s", name, problem)
+			add(codeJobs, "jobs provider %q: %s", name, say(problem.Format, problem.Args...))
 		}
 	}
 	s.queueProblems(label, add)

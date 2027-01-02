@@ -3,6 +3,7 @@ package jobs
 
 import (
 	"context"
+	"fmt"
 	"time"
 )
 
@@ -111,8 +112,20 @@ type Report struct {
 	Unreachable time.Time
 	// Problems are others than those of queues, such as that the list of repositories
 	// cannot be read.
-	Problems []string
+	Problems []Problem
 }
+
+// Problem is a sentence for the operator, without a period at its end.
+type Problem struct {
+	// Format is the sentence, as a format of the package fmt. Names, errors and other texts
+	// that can be long are in Args. The status shortens each of them on its own, so that the
+	// rest of the sentence and the other texts stay.
+	Format string
+	Args   []any
+}
+
+// String returns the whole sentence.
+func (p Problem) String() string { return fmt.Sprintf(p.Format, p.Args...) }
 
 // QueueReport is the state of the connection for one queue.
 type QueueReport struct {

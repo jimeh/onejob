@@ -2094,9 +2094,10 @@ status shows them:
   polls, connected means that the last poll worked. It also says for each queue
   whether the pool has its demand from the provider. That is not so before the
   first report, and after the provider gave the demand up because the CI system
-  did not answer for long. Without `jobs.Reporter`, the status has no numbers of
-  queues and takes every demand as known, and `/readyz` does not notice that the
-  provider has no connection.
+  did not answer for long. Its other problems are sentences whose names and
+  errors come separately, so that the status can cut each on its own. Without
+  `jobs.Reporter`, the status has no numbers of queues and takes every demand as
+  known, and `/readyz` does not notice that the provider has no connection.
 - `compute.Reporter` has problems that no call of the pool shows, such as a
   wrong setting that a check found.
 
