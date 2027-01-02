@@ -1,8 +1,20 @@
 # Design
 
-This describes how onejob works and why. [Setup](setup.md) and
-[Configuration](configuration.md) are for those who run it. The project is
-young, so the interfaces may still change.
+This describes how onejob works and why, for those who change it or add a
+provider. It is the source of truth for the behavior of onejob.
+[Setup](setup.md), [Operations](operations.md) and
+[Configuration](configuration.md) are for those who run it. The project is in
+early development, so the interfaces may still change.
+
+| To find out                                                  | Read                                                                                                                                          |
+| ------------------------------------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------- |
+| What the parts are and what they are called                  | [Overview](#overview), [Life of a machine](#life-of-a-machine)                                                                                |
+| What must never happen to a machine or a job                 | [Rules](#rules)                                                                                                                               |
+| How many machines there are, and which job gets the next one | [Pool size](#pool-size), [Retiring a runner](#retiring-a-runner)                                                                              |
+| What a restart, a new config or an outage changes            | [Restart](#restart), [Reading the config again](#reading-the-config-again), [When a compute service is down](#when-a-compute-service-is-down) |
+| How the process starts, stops and tells what it does         | [Daemon](#daemon), [Status and health](#status-and-health)                                                                                    |
+| How one service works                                        | [Access over SSH](#access-over-ssh), [GitHub Actions](#github-actions-provider), [Krystal Cloud](#krystal-cloud-provider)                     |
+| What another provider has to do                              | [Adding a provider](#adding-a-provider)                                                                                                       |
 
 ## Overview
 
@@ -614,20 +626,26 @@ How a provider can answer depends on the CI system:
 
 ## Rules
 
+Every change of onejob must keep these rules. The times are defaults of the
+pool. The 5 minutes until the warning about a machine that is not ready are half
+of the time that it may take.
+
 - **Never more than `max` machines,** in a compute config or a runner set. Only
   the pool creates and deletes machines, and it makes those decisions one at a
   time. Machines count until they are deleted, including those that are still
-  being built. After `max` was lowered there can be more. Jobs that run already
-  are left to finish, and nothing is created until there is room. There are two
-  other exceptions. If onejob is killed while it creates a machine, that machine
-  may appear only after the next process has looked. Then there can be one too
-  many for a short time for each such call. It is deleted once it was checked.
-  Preventing this needs a database or a pause at every start. And if a restart
-  takes a target away from a runner set with a `max`, a machine of the set that
-  still runs there may be found late, and the set has one too many until it is
-  gone. The same happens if a change of the config takes a target away whose
-  compute config could not be listed since onejob started. Waiting for it would
-  stop the set for as long as that compute config does not work.
+  being built. There are three exceptions:
+  - After `max` was lowered there can be more. Jobs that run already are left to
+    finish, and nothing is created until there is room.
+  - If onejob is killed while it creates a machine, that machine may appear only
+    after the next process has looked. Then there can be one too many for a
+    short time for each such call. It is deleted once it was checked. Preventing
+    this needs a database or a pause at every start.
+  - If a restart takes a target away from a runner set with a `max`, a machine
+    of the set that still runs there may be found late, and the set has one too
+    many until it is gone. The same happens if a change of the config takes a
+    target away whose compute config could not be listed since onejob started.
+    Waiting for it would stop the set for as long as that compute config does
+    not work.
 - **Never start more than `max` jobs,** in a compute config or a runner set.
   This follows from the limits on machines, because the pool only uses machines
   that it created below them. It also gives no machine to a queue while `max`
@@ -699,9 +717,6 @@ How a provider can answer depends on the CI system:
 - **Keep credentials off the machines.** They never get the API token of the
   compute service or the key of the GitHub App, only a runner credential that is
   valid for one job.
-
-The times above are defaults of the pool. The 5 minutes until the warning about
-a machine that is not ready are half of the time that it may take.
 
 ## Restart
 
@@ -798,7 +813,8 @@ a config is removed, unless it was empty as described below, and another one if
 it stops before no machine is left. Then put the config back until the log says
 that it can be removed, or delete its machines at the compute service.
 
-To remove one so that a restart or a crash in between does no harm:
+To remove one so that a restart or a crash in between does no harm, as
+[Operations](operations.md#remove-a-compute-config) also describes:
 
 1. Set its `max` to 0, [apply](#reading-the-config-again) that, and keep
    everything else. This [pauses](#pausing-a-compute-config) the config.
@@ -989,7 +1005,9 @@ client of GitHub. It long-polls, so onejob needs no webhooks or public endpoint.
 
 ### Choosing what to serve
 
-There are three ways, and each provider uses exactly one:
+There are three ways, and each provider uses exactly one. Names such as
+`DiscoverPublic` are those in the Go code. In the config file, the same setting
+is called `discover_public`.
 
 - `Repositories` lists repositories. They can belong to several accounts.
   Installing the App on another repository does not enable onejob for it. An
@@ -1520,12 +1538,12 @@ installation tag, and those from before the SSH key changed. Two installations
 must therefore never use the same `group`.
 
 Without a `group`, `List` leaves out the machines that have a name of this
-compute config but not our tag, and logs a warning with their names. It repeats
-the warning after an hour, for each other tag. They belong to another
-installation, or are from before the key or `group` changed, and onejob never
-deletes them. Two installations in one organization should use different names
-for their compute configs, because each one asks for the details of the machines
-of the other.
+compute config but not the tag of this installation, and logs a warning with
+their names. It repeats the warning after an hour, for each other tag. They
+belong to another installation, or are from before the key or `group` changed,
+and onejob never deletes them. Two installations in one organization should use
+different names for their compute configs, because each one asks for the details
+of the machines of the other.
 
 To take a machine away from onejob, remove its annotation `onejob-name` and
 change its host name. Moving it to another group is not enough. The host name
@@ -1865,6 +1883,16 @@ protect the machine before it is loaded, and without a security group everything
 from the internet would reach the machine until then.
 
 ## Adding a provider
+
+These are the interfaces and what implements them. The comments in the code have
+the exact rules for each method:
+
+| Kind    | Interface                                            | First implementation                                   |
+| ------- | ---------------------------------------------------- | ------------------------------------------------------ |
+| Jobs    | [`jobs.Provider`](../internal/jobs/jobs.go)          | GitHub Actions, as runner scale sets                   |
+| Compute | [`compute.Provider`](../internal/compute/compute.go) | Virtual machines, from a driver and an access provider |
+| Driver  | [`vm.Driver`](../internal/compute/vm/vm.go)          | Krystal Cloud                                          |
+| Access  | [`access.Provider`](../internal/access/access.go)    | SSH                                                    |
 
 A **compute provider** creates a machine for a variant and runs the setup script
 on it. Its list must include every machine whose creation has returned, with the
