@@ -43,17 +43,17 @@ PROBLEMS
 
 A machine has one of these states:
 
-| State       | Meaning                                                                                           |
-| ----------- | ------------------------------------------------------------------------------------------------- |
-| `creating`  | onejob has requested it                                                                           |
-| `unclear`   | Its creation failed, and it is not certain whether it exists                                      |
-| `booting`   | It boots and runs its setup                                                                       |
-| `checking`  | onejob found it after a restart, and has not reached it yet                                       |
-| `idle`      | It is ready, and no queue has it                                                                  |
-| `starting`  | A queue has it, and its runner is being started                                                   |
-| `running`   | It has a runner, which runs a job or waits for one                                                |
-| `uncertain` | A queue has it, but its runner may not take a job anymore. onejob asks GitHub until it is certain |
-| `deleting`  | It is being deleted                                                                               |
+| State       | Meaning                                                                                                                                                          |
+| ----------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `creating`  | onejob has requested it                                                                                                                                          |
+| `unclear`   | Its creation failed, and it is not certain whether it exists                                                                                                     |
+| `booting`   | It boots and runs its setup                                                                                                                                      |
+| `checking`  | onejob found it after a restart, and does not know yet what it does                                                                                              |
+| `idle`      | It is ready, and no queue has it                                                                                                                                 |
+| `starting`  | A queue has it, and its runner is being started                                                                                                                  |
+| `running`   | It has a runner, which runs a job or waits for one                                                                                                               |
+| `uncertain` | A queue has it, but its runner may not take a job anymore. onejob asks GitHub until it is certain, but not if the machine belongs to no runner set of the config |
+| `deleting`  | It is being deleted                                                                                                                                              |
 
 Some rules for the command:
 
@@ -92,17 +92,25 @@ can rely on.
 ## Get an alert
 
 Set [`health.address`](configuration.md#health), and let a program for
-monitoring ask for `/readyz`. It fails if onejob hangs, or had no connection to
-a service that it needs for 5 minutes:
+monitoring ask for `/readyz`. It fails if `/livez` does, or if a service that
+onejob needs does not work for 5 minutes:
 
 ```sh
 curl http://127.0.0.1:9180/readyz
 ```
 
-`/livez` only fails if onejob hangs. It is for a supervisor that can ask such an
-address and then restarts onejob, such as Kubernetes. systemd cannot. Never let
-a supervisor restart onejob because of `/readyz`, because that does not repair a
-service.
+`/livez` fails if the part of onejob that manages the machines has made no
+progress for a minute, which means that it hangs:
+
+```sh
+curl http://127.0.0.1:9180/livez
+```
+
+It is for a supervisor that can ask such an address and then restarts onejob.
+Docker and Kubernetes can, and systemd cannot. Never let a supervisor restart
+onejob because of `/readyz`, because that does not repair a service.
+[Health check](design.md#health-check) has the exact rules, such as why an
+outage of GitHub can show later after a start.
 
 A full compute config, a config that was refused and a machine that cannot be
 deleted do not make either of them fail. They show in `onejob status`.
@@ -121,7 +129,9 @@ Without systemd, use `pkill -HUP -x onejob` in place of the second command.
 Only what changed is applied, and jobs run on. The log then says
 `the new config is in use` with the settings that changed. If it says
 `the new config is not used, and the old one stays in use`, it also has the
-reason, and so does `onejob status`. Nothing has changed then.
+reason, and so does `onejob status`. Nothing has changed then. If the config is
+the same as the one in use, the log says
+`the config was read again, and nothing changed`.
 [Design](design.md#reading-the-config-again) has the details.
 
 **Correct a refused config before onejob starts again.** With most mistakes, it
@@ -191,6 +201,15 @@ has a problem. onejob creates nothing there, lets jobs finish and deletes all
 other machines. Jobs use the next target of their runner set, or wait until you
 raise `max` if there is none.
 
+A runner set with its own `max` may not go on to the next target:
+
+- The machines that are left on the paused compute config still count towards
+  that `max`.
+- If the compute config was never listed since onejob started, such as after a
+  restart while its service is down, the runner set gets no machine at all.
+  [Configuration](configuration.md#jobsnamerunner_setsname) says what you can do
+  then.
+
 ### Remove a compute config
 
 Always empty a compute config before you remove it. If you remove it at once,
@@ -243,7 +262,10 @@ behind that onejob does not know yet.
 ## Update onejob
 
 1. Read the [changes](https://github.com/jimeh/onejob/releases) of the new
-   version, because settings can still change.
+   version, because settings can still change. If you built onejob before its
+   first release, also read
+   [Update from a version before 0.1.0](#update-from-a-version-before-010) now.
+   The new version refuses some old settings.
 2. [Install it](setup.md#install-onejob) over the old one. Run the commands for
    a release in the directory above the one of onejob, as the first time. For a
    build from source, run `git pull`, `mise run setup` and `mise run build` in
@@ -269,16 +291,17 @@ This is only for those who built onejob from source before its first release.
 
 **GitHub.** There was a setting `installation_id`, and `discover` was `true` or
 `false`. Remove `installation_id` and `discover: false`, and put the name of the
-account in place of `true`. These changes keep the names of the queues, so
-onejob still knows its machines.
+account in place of `true`. Do that before you check the config with the new
+version, which refuses the old settings. These changes keep the names of the
+queues, so onejob still knows its machines.
 
 **systemd.** If your unit has no line with `ExecReload`, add the one from
 [Setup](setup.md#keep-it-running), run `sudo systemctl daemon-reload`, and
 restart onejob once.
 
-**Krystal.** A `group` was always needed. With one, the settings for Krystal and
-the token still work, and nothing changes there. To let onejob create the groups
-instead:
+**Krystal.** The first versions always needed a `group`. With one, the settings
+for Krystal and the token still work, and nothing changes there. To let onejob
+create the groups instead:
 
 1. Run the new version with `group` until the machines that the older version
    made are gone. That takes at most as long as `max_lifetime`, which is 12
@@ -324,8 +347,10 @@ decides that. A job waits about 3 minutes for a new machine in any case.
 
 ### GitHub refuses onejob
 
-The log says `cannot get jobs from GitHub`, and the error
-`check the client ID and the private key`. Check
+The log says `cannot get jobs from GitHub`, or
+`cannot get the repositories from GitHub` if you use `discover`. With a wrong
+`client_id` or key, the error says `check the client ID and the private key`.
+Check
 
 - `client_id` and the private key in the config,
 - that the App is [installed](setup.md#key-and-installation) on the repository
@@ -349,9 +374,9 @@ reason.
 
 ### A machine is never ready
 
-The log says `machine is still not ready` after a bit more than 5 minutes, or
-`machine was never ready` after 10 minutes. If the reason is that onejob cannot
-connect, check that
+The log says `machine is still not ready` after a bit more than half of
+`ready_timeout`, or `machine was never ready` after all of it. By default, that
+is 5 and 10 minutes. If the reason is that onejob cannot connect, check that
 
 - `allowed_sources` has the public IPv4 address of onejob as the machines see
   it,
@@ -362,7 +387,8 @@ connect, check that
 
 Machines only learn `allowed_sources` when they are created. If the address of
 onejob changed, the machines from before stay unreachable. They are deleted once
-their job has ended, or after 12 hours.
+their job has ended, or when they reach `max_lifetime`, which is 12 hours by
+default.
 
 If the log says that the setup script failed, it has the last lines of its
 output.
@@ -370,18 +396,25 @@ output.
 ### Machines are left at Krystal
 
 `onejob status` lists all machines that onejob knows, and onejob tries to delete
-a machine until that succeeds. A machine at Krystal that is not in the list
-although it has a name like `onejob-mceykteu-bumhrtjg-q5c6jxe4sm3u` is not
-deleted. The cause can be
+a machine until that succeeds. First look whether the status says that the
+compute config cannot be listed or was not listed yet. Machines can be missing
+from the status then, until the service works again.
+
+Otherwise, nothing deletes a machine at Krystal that has a name like
+`onejob-mceykteu-bumhrtjg-q5c6jxe4sm3u` and stays missing from the status. The
+cause can be
 
 - a compute config that was removed before it was empty. Put it back, and
   [remove it](#remove-a-compute-config) the safe way.
-- another SSH key or another installation of onejob. The status then says
+- another SSH key or another installation of onejob. If the config has no
+  `group`, the status then says
   `there are machines that onejob does not delete`. See
   [Lost SSH key](#lost-ssh-key).
 
 Before you delete such a machine at Krystal, make sure that it does not belong
-to another installation and has no job. Delete it from the trash too.
+to another installation and has no job. Also wait until Krystal has finished
+building it. If you delete it before, its disk and an IP address stay, which may
+cost money and do not show whose they were. Delete it from the trash too.
 
 ### Another process runs
 
@@ -396,16 +429,21 @@ move onejob to another computer or directory, stop the first process.
 Restore the file from your copy. If there is none:
 
 1. Stop onejob.
-2. Wait until all jobs have ended, and delete the machines in the virtual
-   machine group at Krystal, also from the trash.
+2. Wait until all jobs have ended and Krystal has finished building each
+   machine. Then delete the machines in the virtual machine group at Krystal,
+   also from the trash. Deleting one that is still being built leaves its disk
+   and an IP address behind.
 3. Create a [new key](setup.md#ssh-key), and start onejob. Without a `group` in
    the config, it creates new groups, and you can delete the old ones then.
 
 If you skip the second step and the config has no `group`, nothing deletes the
 old machines, and they cost money until you do. onejob only logs a warning with
 their names. To let onejob delete them, set `group` to the ID of their virtual
-machine group until they are gone.
+machine group, and restart onejob. Keep the name of the compute config. Once
+they are gone, remove `group` and restart onejob again. It does not accept
+either change while it runs.
 
 If the config has a `group`, onejob still deletes the old machines in it. It
 cannot reach them, but it deletes those whose job has ended, because they power
-off. The others count towards `max` until they are 12 hours old.
+off. The others count towards `max` until they reach `max_lifetime`, which is 12
+hours by default.

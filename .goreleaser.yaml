@@ -38,6 +38,8 @@ archives:
         info: *file
       - src: README.md
         info: *file
+      - src: img/*
+        info: *file
       # The README links to these. The settings can change, so they must be those of
       # the version.
       - src: docs/*.md

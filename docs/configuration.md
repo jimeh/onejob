@@ -288,8 +288,9 @@ before you change one of the other settings that say what is served.
 
 ### `jobs.NAME.runner_sets.NAME`
 
-The name is what workflows use in `runs-on`. It must not have white space, and
-two names in a jobs provider must not only differ in upper and lower case.
+The name is what workflows use in `runs-on`. It must not be empty or have white
+space or control characters, and two names in a jobs provider must not only
+differ in upper and lower case.
 
 | Setting   | Default                          | Meaning                                          |
 | --------- | -------------------------------- | ------------------------------------------------ |

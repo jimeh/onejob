@@ -1,5 +1,7 @@
 <div align="center">
 
+<img width="160" src="./img/onejob.svg" alt="onejob logo: a ticket with the number 1">
+
 # onejob
 
 **Every VM has one job.**
@@ -68,13 +70,14 @@ address.
   [TOML](docs/examples/onejob.toml).
 - [Design](docs/design.md) explains how onejob works and why.
 
-These are all commands:
+These are the commands:
 
 ```sh
 onejob check --config onejob.yaml  # Check the config, without any request.
 onejob run --config onejob.yaml    # Run the daemon.
 onejob status --config onejob.yaml # Show what the daemon does, and why jobs wait.
 onejob version                     # Show the version.
+onejob help                        # Show all commands and options.
 ```
 
 ## Providers
