@@ -767,6 +767,7 @@ touch lock .hidden
 		"of another machine":      leftovers + "printf onejob-other >booted",
 		"interrupted first boot":  "mkdir /var/lib/onejob",
 		"refused and interrupted": leftovers + "printf onejob-other >booted; printf 1 >setup; rm queue",
+		"without the directory":   "touch /etc/ssh/sshd_config.d/00-onejob.conf",
 	} {
 		t.Run(name, func(t *testing.T) {
 			m := bootWith(t, everyone, "echo setup-began >/dev/console", prepare)
@@ -787,6 +788,22 @@ touch lock .hidden
 			}
 		})
 	}
+
+	// The new name is what makes the next boot power off without a reason. So it must not
+	// be there before the disk is clean and the failure is recorded.
+	t.Run("interrupted refusal", func(t *testing.T) {
+		m := bootWith(t, everyone, "", leftovers+`printf onejob-other >booted
+cat >/usr/local/bin/mv <<'END'
+#!/bin/bash
+[[ ${!#} != setup ]] || { echo "booted=$(<booted) $(ls -Am)" >/dev/console; exit 1; }
+exec /usr/bin/mv "$@"
+END
+chmod +x /usr/local/bin/mv`)
+		m.waitStopped()
+		if want := "booted=onejob-other booted, setup.log, setup.new"; !strings.Contains(m.console.String(), want) {
+			t.Errorf("the state before the record is not %q", want)
+		}
+	})
 
 	// Cloud-init does not run the setup program a second time, so only the boot program
 	// can power it off now.

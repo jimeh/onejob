@@ -24,12 +24,16 @@ prepare() {
   command -v cloud-init >/dev/null || refuse "cloud-init is not installed"
   [[ ! -e /var/lib/onejob && ! -e /etc/ssh/sshd_config.d/00-onejob.conf ]] ||
     refuse "onejob used this machine, and a job may have run on it. Use a new machine"
-  ! pgrep -x onejob >/dev/null || refuse "onejob runs on this computer. Use a new machine"
+  # 1 means that there is none, and anything else above 0 that the search failed.
+  local status=0
+  pgrep -x onejob >/dev/null || status=$?
+  [[ $status != 0 ]] || refuse "onejob runs on this computer. Use a new machine"
+  [[ $status == 1 ]] || refuse "cannot find out whether onejob runs on this computer"
   # No machine from the template would load its firewall or run its setup.
   [[ $(cloud-init status) != *disabled* ]] || refuse "cloud-init is disabled"
 
   echo "onejob: waiting for cloud-init"
-  local status=0
+  status=0
   cloud-init status --wait || status=$?
   # 2 is a warning.
   [[ $status == [02] ]] || refuse "cloud-init failed on this machine"
@@ -71,13 +75,16 @@ END
   sed -i -E 's/^([^:]*):(|[^:]*[^:!*][^:]*):/\1:*:/' /etc/shadow
   rm -f /etc/shadow-
 
-  # cloud-init takes a machine from the template for a new one then. Not every version
-  # can remove the two files.
-  cloud-init clean --logs
+  # cloud-init takes a machine from the template for a new one then. The seed can have
+  # the user data of this one. Not every version can remove the two files.
+  cloud-init clean --logs --seed
   rm -f /etc/netplan/50-cloud-init.yaml /etc/ssh/sshd_config.d/50-cloud-init.conf
   # Without the first command, journald would make a new file at once.
   journalctl --relinquish-var
+  # It has copies of the logs, and not every machine has it.
+  systemctl stop syslog.socket rsyslog.service || true
   rm -rf /var/log/journal/*
+  find /var/log -type f -delete
   # Stopping this writes the file.
   systemctl stop systemd-random-seed.service
   rm -f /var/lib/systemd/random-seed

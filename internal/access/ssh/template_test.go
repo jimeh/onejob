@@ -29,7 +29,11 @@ func bootOperator(t *testing.T) *machine {
 			t.Errorf("%v: %s", err, out)
 		}
 	})
-	m.run(image, operatorData, "")
+	// The data is on the disk, as some clouds leave it. Nothing can remove a mount.
+	m.run(image, operatorData, `seed=/var/lib/cloud/seed/nocloud
+cp -r $seed /tmp/seed
+umount $seed
+cp /tmp/seed/* $seed`)
 	m.wait("cloud-init", func() error {
 		_, err := m.exec("systemctl is-active cloud-final")
 		return err
@@ -58,11 +62,12 @@ func (m *machine) prepare(setup, command string) (string, error) {
 }
 
 // wantNotPrepared runs the template script, which must fail and leave the machine on. Its
-// output has to end with want.
+// output has to end with want. A refusal must come before the setup, which can print
+// setup-began to show that it ran.
 func (m *machine) wantNotPrepared(setup, command, want string) {
 	m.t.Helper()
 	out, err := m.prepare(setup, command)
-	if err == nil || !strings.HasSuffix(out, want+"\n") {
+	if err == nil || !strings.HasSuffix(out, want+"\n") || strings.Contains(out, "setup-began") {
 		m.t.Errorf("error = %v, output = %q, want %q", err, out, want)
 	}
 	if got := m.mustExec("systemctl list-jobs --no-legend; systemctl is-active poweroff.target || true"); got != "inactive\n" {
@@ -118,6 +123,10 @@ func TestTemplateNotPrepared(t *testing.T) {
 			want:   "onejob runs on this computer. Use a new machine", after: "systemctl stop daemon",
 		},
 		{
+			name: "no list of processes", before: "printf '#!/bin/sh\nexit 3\n' >/opt/fake/pgrep; chmod +x /opt/fake/pgrep",
+			want: "cannot find out whether onejob runs on this computer", after: "rm /opt/fake/pgrep",
+		},
+		{
 			name: "cloud-init is off", before: "touch /etc/cloud/cloud-init.disabled",
 			want: "cloud-init is disabled", after: "rm /etc/cloud/cloud-init.disabled",
 		},
@@ -161,15 +170,28 @@ func TestTemplate(t *testing.T) {
 exec /usr/bin/cloud-init "$@"`)
 	const (
 		machineID = "cat /etc/machine-id"
-		hostKeys  = "cut -d ' ' -f 2 /etc/ssh/ssh_host_*.pub"
 		passwords = `awk -F : '$2 !~ /^[*!]+$/ { print $1 }' /etc/shadow`
-		operator  = "grep -rl OperatorKey /root /home /etc 2>/dev/null || true"
+		// What must not be in the template. Each of the patterns matches something before.
+		leftovers = `/root/.ssh /root/.docker /home/ubuntu/.ssh /etc/shadow- /etc/ssh/ssh_host_*
+/etc/ssh/sshd_config.d/50-cloud-init.conf /etc/netplan/50-cloud-init.yaml
+/var/lib/cloud/instance /var/lib/cloud/seed/nocloud/user-data
+/var/lib/dbus/machine-id /var/lib/systemd/random-seed
+/var/log/cloud-init.log /var/log/auth.log /var/log/syslog`
 	)
-	if got := m.mustExec(passwords + "; " + operator); got != "root\ngames\nubuntu\n/root/.ssh/authorized_keys\n"+
-		"/home/ubuntu/.ssh/authorized_keys\n" {
-		t.Errorf("accounts with a password and files with the key = %q", got)
+	// A container does not have all of them by itself. The service makes its file again
+	// until it is stopped.
+	m.mustExec(`mkdir -p /etc/netplan
+touch /etc/ssh/sshd_config.d/50-cloud-init.conf /etc/netplan/50-cloud-init.yaml \
+  /var/lib/systemd/random-seed /var/log/auth.log
+systemd-run --quiet --unit=rsyslog bash -c 'while :; do echo line >>/var/log/syslog; sleep 0.01; done'
+until [[ -e /var/log/syslog ]]; do sleep 0.1; done`)
+	for _, pattern := range strings.Fields(leftovers) {
+		m.mustExec("ls -d " + pattern)
 	}
-	oldID, oldKeys := strings.TrimSpace(m.mustExec(machineID)), m.mustExec(hostKeys)
+	if got := m.mustExec(passwords); got != "root\ngames\nubuntu\n" {
+		t.Errorf("accounts with a password = %q", got)
+	}
+	oldID := strings.TrimSpace(m.mustExec(machineID))
 	if got := strings.TrimSpace(m.mustExec("cat /var/lib/dbus/machine-id")); got != oldID {
 		t.Errorf("machine ID of D-Bus = %q, want %q, or this test proves less", got, oldID)
 	}
@@ -198,21 +220,23 @@ touch /etc/left-by-setup
 	if out, err := exec.Command("docker", "commit", m.Name, template).CombinedOutput(); err != nil {
 		t.Fatalf("%v: %s", err, out)
 	}
+	// This looks at the disk before a new machine can change it.
+	content, err := exec.Command("docker", "run", "--rm", "--pull", "never", "--network", "none", "--entrypoint", "bash",
+		template, "-c", "ls -d "+strings.ReplaceAll(leftovers, "\n", " ")+` 2>/dev/null
+find /var/log /var/lib/cloud -type f
+grep -rlE 'OperatorKey|invented' /etc /root /home /var /opt
+`+passwords+`
+stat -c 'machine ID: %s' /etc/machine-id`).CombinedOutput()
+	if got, want := string(content), "machine ID: 0\n"; err != nil || got != want {
+		t.Errorf("files and accounts in the template = %q, %v, want %q", got, err, want)
+	}
+
 	m = bootImage(t, template, everyone, "[[ -e /etc/left-by-setup ]]", "")
 	m.waitIdle(m.provider())
 	if got := strings.TrimSpace(m.mustExec(machineID)); got == oldID || len(got) != len(oldID) {
 		t.Errorf("machine ID = %q, want another one than %q", got, oldID)
 	}
-	for key := range strings.Lines(oldKeys) {
-		if strings.Contains(m.mustExec(hostKeys), key) {
-			t.Errorf("the new machine has the old host key %q", key)
-		}
-	}
-	if got := m.mustExec(passwords + "; " + operator); got != "" {
-		t.Errorf("accounts with a password and files with the key of the operator = %q, want none", got)
-	}
-	if got := m.mustExec("ls -d /root/.docker /var/log/journal/" + oldID +
-		" 2>/dev/null; systemctl is-enabled nftables || true"); got != "disabled\n" {
-		t.Errorf("old files and state of nftables = %q, want none and disabled", got)
+	if got := m.mustExec(passwords + "; systemctl is-enabled nftables || true"); got != "disabled\n" {
+		t.Errorf("accounts with a password and state of nftables = %q, want none and disabled", got)
 	}
 }

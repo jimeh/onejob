@@ -1052,10 +1052,11 @@ powers off at once. A reboot has ended its runner or its setup, and cloud-init
 does not repeat a setup that was interrupted.
 
 **Used disks.** If `/var/lib/onejob` exists without the name of the machine, the
-disk is from another one. Someone made the disk template from a machine of
-onejob, which may have run a job. The machine must then never get a runner, and
-the operator has to see why. Powering off at once would only show that it
-stopped. It therefore behaves like a machine whose setup failed:
+disk is from another one. This is also so if the directory is missing, but not
+the file for sshd that every first boot writes. Someone made the disk template
+from a machine of onejob, which may have run a job. The machine must then never
+get a runner, and the operator has to see why. Powering off at once would only
+show that it stopped. It therefore behaves like a machine whose setup failed:
 
 1. It deletes what the other machine recorded, and records a failed setup with
    the reason as its output. Its own name comes last. If it loses power before

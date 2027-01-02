@@ -18,9 +18,10 @@ With the default image, a template saves an estimated 25 to 30 seconds of about
 You need a shell as root on a new virtual machine, and the config of onejob.
 
 1. Create a virtual machine at Krystal from the standard Ubuntu 24.04 template,
-   with a key or password of your own. Do not use a machine that onejob created,
-   and none that does something else: the last step makes it unusable. Put only
-   on it what [all jobs may see](#what-must-not-be-on-the-machine).
+   with a key, or with a password that you use nowhere else. Do not use a
+   machine that onejob created, and none that does something else: the last step
+   makes it unusable. Put only on it what
+   [all jobs may see](#what-must-not-be-on-the-machine).
 2. Print the script where onejob runs. The names are those of a jobs provider
    and of one of its runner sets in the config:
 
@@ -119,17 +120,19 @@ off:
   keys of SSH.
 - The machine ID, the random seed, and the state and logs of cloud-init, so that
   a new machine is set up as one.
-- The journal, and the network settings that cloud-init made.
+- All files in `/var/log`, and the network settings that cloud-init made.
 - The files of the runner, because every machine copies them from its image
   again. Docker keeps the image.
 
 ## What must not be on the machine
 
 Every job on a machine from the template has root there, and can read the whole
-disk. The script only removes the logins above. Do not put these on the machine:
+disk. The script only removes the logins above. Deleting a file does not help
+either, because a snapshot can still have its content, and a job can search the
+disk for it. Do not put these on the machine:
 
-- credentials in any other place, such as in a file, in an environment variable
-  or in a command that the history of the shell keeps,
+- credentials, such as in a file or in a command that the history of the shell
+  keeps. `/run` is only in memory, so a file there is not on the disk,
 - private code or images that not every repository with access to the runners
   may see, and
 - other programs that start by themselves. They would run next to every job.
@@ -149,12 +152,24 @@ them before you run the script, for example:
 ```sh
 apt-get update
 apt-get install -y --no-install-recommends docker.io
-docker pull postgres:17
+docker pull postgres:17.5
 ```
 
-If you have to log in to a registry for that, use `docker login` as usual. The
-script removes `.docker` from the home directories. It is not known whether a
-machine starts slower from a larger template, so only add what many jobs use.
+If you have to log in to a registry for that, run this before `docker login` and
+in the same shell, so that the credentials stay in memory:
+
+```sh
+export DOCKER_CONFIG=/run/docker-login
+```
+
+`docker run` uses an image that is there, even if its tag means a newer one by
+now, and `docker build` can do so too. A digest never changes, and the tag of an
+exact version rarely does. For other tags, let the jobs pull the image, such as
+with `docker run --pull always`. That is still fast, because Docker only loads
+what has changed.
+
+It is not known whether a machine starts slower from a larger template, so only
+add what many jobs use.
 
 ## When to make a new one
 

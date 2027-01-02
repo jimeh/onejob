@@ -20,13 +20,13 @@ record() {
   sync .
 }
 
-if [[ ! -e /var/lib/onejob ]]; then
-  mkdir -p /var/lib/onejob
-  cd /var/lib/onejob
-  record booted "$name"
-  sync ..
-else
-  cd /var/lib/onejob
+# Someone may have deleted the directory before making a template. Every first boot also
+# writes the other file, see below.
+used=
+[[ ! -e /var/lib/onejob && ! -e /etc/ssh/sshd_config.d/00-onejob.conf ]] || used=1
+mkdir -p /var/lib/onejob
+cd /var/lib/onejob
+if [[ $used ]]; then
   # A machine lives for one boot only: a reboot ended its runner or its setup, and
   # neither may run again.
   [[ ! -f booted || $(<booted) != "$name" ]] || exit
@@ -44,8 +44,9 @@ this disk was used by another machine of onejob, or the first boot was interrupt
 if the disk template was made from a machine of onejob, make the disk template from a new machine that onejob never used
 END
   record setup 1
-  record booted "$name"
 fi
+record booted "$name"
+sync ..
 
 # systemd warns about configuration that only root can read.
 umask 022
