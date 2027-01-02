@@ -1,5 +1,7 @@
 # Releasing
 
+This page is for the maintainers of onejob.
+
 [release-please](https://github.com/googleapis/release-please) keeps a pull
 request open with the next version and its changelog. Merging it makes a
 release:
@@ -97,7 +99,8 @@ These settings are needed:
 - **Only squash merging is allowed**, and it uses the title and the description
   of the pull request for the commit. By default, GitHub takes the title of the
   commit if there is only one, which `semantic-pr` does not check.
-- **The ruleset of `main`** requires the check `semantic-pr`. Otherwise a commit
-  whose title is wrong can be missing from the changelog.
+- **The ruleset of `main`** requires the checks `check` and `semantic-pr`.
+  Without the second one, a commit whose title is wrong can be missing from the
+  changelog.
 - **Immutable releases** are turned on, so that nobody can change the files or
   the tag of a published release.

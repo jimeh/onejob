@@ -1,5 +1,9 @@
 # Configuration
 
+This page describes every setting. [Setup](setup.md#config) shows how to write a
+first config, and [Operations](operations.md#apply-a-change) how to apply a
+change to a running onejob.
+
 onejob has one config file in YAML or TOML. The name of the file decides which:
 it must end in `.yaml`, `.yml` or `.toml`. Both have the same structure and the
 same names:
@@ -7,35 +11,22 @@ same names:
 - [examples/onejob.yaml](examples/onejob.yaml)
 - [examples/onejob.toml](examples/onejob.toml)
 
+It has these tables:
+
+| Table                 | What it is for                                                       |
+| --------------------- | -------------------------------------------------------------------- |
+| [`ssh`](#ssh)         | How onejob reaches the machines                                      |
+| [`pool`](#pool)       | When machines are replaced. Optional                                 |
+| [`health`](#health)   | A check over HTTP that says whether onejob works. Optional           |
+| [`compute`](#compute) | The places where machines are created, and how many may exist there  |
+| [`jobs`](#jobs)       | Where the jobs come from, and the runners that workflows can ask for |
+
 Check a config without running it. This works offline and next to a running
 onejob:
 
 ```sh
 onejob check --config onejob.yaml
 ```
-
-## Applying a change
-
-onejob reads the config and the files that it names when it starts, and again
-after the signal SIGHUP. [Setup](setup.md#applying-a-change) shows how to send
-it. Only what changed is applied. Jobs run on, and a config with a mistake
-changes nothing. The log says which settings changed, or what is wrong.
-
-- Another SSH key needs a restart. onejob refuses a config with one.
-- The `organization` and the `group` of a compute config cannot change under the
-  same name. Give the compute config another name to change them. A restart
-  would accept the change, but onejob may not find the machines from before.
-- If you change the `image` of a runner set, `allowed_sources`, `port` or what
-  new machines of a variant are like, machines that no queue got yet are
-  replaced. Those with a job, or with a runner that waits for one, stay as they
-  are.
-- A lower `max_lifetime` also applies to machines that exist, so it can end jobs
-  that run.
-- To pause a compute config, or before you remove it, set its `max` to 0. One
-  that you remove is emptied while onejob runs, but not after a restart. Read
-  [Several compute configs](#several-compute-configs) first.
-
-[Reading the config again](design.md#reading-the-config-again) has the details.
 
 ## Format
 
@@ -47,8 +38,8 @@ changes nothing. The log says which settings changed, or what is wrong.
   and runner sets. In YAML, put a name that looks like a number in quotes.
 - Aliases and merges of YAML are not supported.
 - The names of compute configs, jobs providers and runner sets are part of the
-  names of the machines. Renaming one is the same as removing it, so read
-  [what happens then](design.md#what-is-not-configured-anymore) first.
+  names of the machines. Renaming one is the same as removing it and adding
+  another one, so read [Apply a change](operations.md#apply-a-change) first.
 
 Errors never show a secret setting, a value of the wrong type or the path of a
 secret file that cannot be opened. If the syntax is wrong, the error only has
@@ -78,7 +69,9 @@ Code with Even Better TOML:
 #:schema https://raw.githubusercontent.com/jimeh/onejob/main/docs/onejob.schema.json
 ```
 
-A setting with the name `$schema` is an error, like every unknown setting.
+These addresses have the schema of the newest source code. For that of a
+release, put its tag in place of `main`, such as `v0.1.0`. A setting with the
+name `$schema` is an error, like every unknown setting.
 
 The schema does not know every rule. For example, it accepts a target with a
 variant that does not exist. Only `onejob check` says whether a config is valid.
@@ -111,8 +104,9 @@ access or if the group can change the file. That includes the config, if it has
 a secret.
 
 To replace the token or the key of the App, change the file or the setting and
-[apply the change](#applying-a-change). Do this before you delete the old one at
-Krystal or GitHub. The SSH key must [stay the same](setup.md#ssh-key).
+[apply the change](operations.md#apply-a-change). Do this before you delete the
+old one at Krystal or GitHub. The SSH key must
+[stay the same](setup.md#ssh-key).
 
 ## `ssh`
 
@@ -130,7 +124,8 @@ and why you must not replace it while there are machines.
 The firewall of each machine only lets `allowed_sources` in. They are the
 addresses that the machines see, so after any address translation. onejob
 reaches machines at Krystal over IPv4, so there must be an IPv4 prefix, such as
-`203.0.113.10/32`. The security group that onejob creates at Krystal lets the
+`203.0.113.10/32`. The address of a longer range must be its first one, such as
+`203.0.113.0/24`. The security group that onejob creates at Krystal lets the
 same addresses in. If you set `group`, your security group must do that.
 
 onejob opens `port` in the firewall of the machine, but does not make the SSH
@@ -194,11 +189,9 @@ least one is required.
 Each machine runs one job, so `max` also limits the jobs that run at the same
 time, and what they can cost. Machines count until they are deleted.
 
-A `max` of 0 [pauses](design.md#pausing-a-compute-config) the compute config.
-onejob creates nothing there, lets jobs finish and deletes all other machines.
-Jobs use the next target of their runner set, or wait until you raise `max` if
-there is none. The settings at Krystal are still checked, so you can also add a
-new compute config with a `max` of 0 to check them first.
+A `max` of 0 [pauses](operations.md#pause-a-compute-config) the compute config.
+The settings at Krystal are still checked, so you can also add a new compute
+config with a `max` of 0 to check them first.
 
 ### `compute.NAME.krystal`
 
@@ -227,24 +220,9 @@ it while there are machines.
 There can be several, also in the same organization. Two of them must never have
 the same `group`.
 
-To remove one, first set its `max` to 0, and wait until the log or
-`onejob status` says that it can be removed. Then remove it together with all
-targets on it. If you remove it at once, onejob deletes its machines as long as
-it runs. But after a restart or a crash, nothing deletes them, and they stay and
-cost money. The token must also stay valid until the log says that the compute
-config that was removed has no machine left. After the steps above, that only
-takes a few seconds.
-
-The config must be valid without it:
-
-- A runner set that has no other target goes too, and so does a jobs provider
-  without a runner set. Write `jobs: {}` if none is left, or `jobs = {}` in
-  TOML.
-- Each `min` must fit the limits that are left.
-- At least one compute config must stay. Leave the last one at a `max` of 0, or
-  stop onejob.
-
-See [Removing a compute config](design.md#removing-a-compute-config).
+Before you remove one, set its `max` to 0 and wait until it is empty. Otherwise
+machines can stay that nothing deletes and that cost money.
+[Remove a compute config](operations.md#remove-a-compute-config) has the steps.
 
 ## `jobs`
 
@@ -304,38 +282,15 @@ These rules apply:
 - A [private App](setup.md#github-app) can only be installed on the account that
   owns it. For another account, add another jobs provider with its own App.
 
-#### Changing what is served
-
-You can add and remove repositories at any time. Another organization, runner
-group or account for `discover`, or another one of the three settings, changes
-the names by which onejob finds the queue of a machine. While onejob runs, it
-knows the old names too. After a restart it does not, and cannot ask GitHub
-about the runners from before. Their machines would stay until they power off or
-reach `max_lifetime`. So [apply such a change](#applying-a-change) while onejob
-runs, and do not restart it before the jobs from before have ended and their
-machines are gone. If you have to stop onejob for the change, let all jobs end
-first, and wait a few minutes until onejob has deleted their machines. Idle
-machines that `min` asks for do not matter.
-
-If you change between `repositories` and `discover`, rename a jobs provider or
-move a repository to another one, GitHub counts the jobs that run for the new
-names too. onejob then creates one machine too many for each of them, until they
-end.
-
-The scale sets from before stay at GitHub, because onejob never deletes them.
-GitHub does not document which one gets a job if a repository and its
-organization both have a scale set with the same name. A job that goes to the
-old one waits for a runner that does not come. So delete the old scale sets, or
-give the runner sets new names and use those in `runs-on`.
-
-Earlier versions had the setting `installation_id`, and `discover` was `true` or
-`false`. Remove `installation_id` and `discover: false`, and put the name of the
-account in place of `true`. These changes keep the names, so onejob still knows
-its machines.
+You can add and remove repositories at any time. Read
+[Change what is served at GitHub](operations.md#change-what-is-served-at-github)
+before you change one of the other settings that say what is served.
 
 ### `jobs.NAME.runner_sets.NAME`
 
-The name is what workflows use in `runs-on`.
+The name is what workflows use in `runs-on`. It must not be empty or have white
+space or control characters, and two names in a jobs provider must not only
+differ in upper and lower case.
 
 | Setting   | Default                          | Meaning                                          |
 | --------- | -------------------------------- | ------------------------------------------------ |
