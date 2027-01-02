@@ -28,6 +28,8 @@ import (
 
 const (
 	image = "onejob-ssh-test"
+	// dockerImage also has Docker.
+	dockerImage = "onejob-ssh-test-docker"
 	// patience limits every wait. It is longer than any of them should take.
 	patience = 90 * time.Second
 
@@ -51,21 +53,38 @@ chmod +x /usr/local/bin/systemd-run
 `
 )
 
-var buildImage = sync.OnceValue(func() error {
+// These build the images.
+var (
+	buildImage       = sync.OnceValue(func() error { return buildStage("machine", image) })
+	buildDockerImage = sync.OnceValue(func() error { return buildStage("docker", dockerImage) })
+)
+
+func buildStage(stage, tag string) error {
 	if out, err := exec.Command("docker", "version").CombinedOutput(); err != nil {
 		return fmt.Errorf("docker is not available: %w\n%s", err, out)
 	}
-	out, err := exec.Command("docker", "build", "--tag", image, "testdata").CombinedOutput()
+	out, err := exec.Command("docker", "build", "--target", stage, "--tag", tag, "testdata").CombinedOutput()
 	if err != nil {
 		return fmt.Errorf("%w: %w\n%s", errBuild, err, out)
 	}
 	return nil
-})
+}
+
+// need builds an image, or skips the test without Docker.
+func need(t *testing.T, build func() error) {
+	t.Helper()
+	if err := build(); err != nil {
+		if os.Getenv("CI") == "" && !errors.Is(err, errBuild) {
+			t.Skip(err)
+		}
+		t.Fatal(err)
+	}
+}
 
 var errBuild = errors.New("cannot build the image")
 
-// machine is a container that behaves like a new machine. It is removed when it
-// powers off, or at the end of the test.
+// machine is a container that behaves like a new machine. It stops when it powers off,
+// or at the end of the test.
 type machine struct {
 	access.Machine
 	t       *testing.T
@@ -103,14 +122,27 @@ func boot(t *testing.T, setup string) *machine {
 func bootWith(t *testing.T, sources []netip.Prefix, setup, prepare string, flags ...string) *machine {
 	t.Helper()
 	t.Parallel()
-	if err := buildImage(); err != nil {
-		if os.Getenv("CI") == "" && !errors.Is(err, errBuild) {
-			t.Skip(err)
-		}
+	need(t, buildImage)
+	return bootImage(t, image, sources, setup, prepare, flags...)
+}
+
+// bootImage is bootWith for another image.
+func bootImage(
+	t *testing.T, image string, sources []netip.Prefix, setup, prepare string, flags ...string,
+) *machine {
+	t.Helper()
+	m := newMachine(t, sources)
+	userData, err := m.provider().UserData(m.Name, setup)
+	if err != nil {
 		t.Fatal(err)
 	}
+	m.run(image, userData, prepare, append(flags, "--rm")...)
+	return m
+}
 
-	m := &machine{
+func newMachine(t *testing.T, sources []netip.Prefix) *machine {
+	t.Helper()
+	return &machine{
 		Machine: access.Machine{
 			Name:    "onejob-test-" + strings.ToLower(rand.Text()[:12]),
 			Address: netip.MustParseAddr("127.0.0.1"),
@@ -119,10 +151,12 @@ func bootWith(t *testing.T, sources []netip.Prefix, setup, prepare string, flags
 		config:  Config{Key: newKey(t), AllowedSources: sources},
 		stopped: make(chan struct{}),
 	}
-	userData, err := m.provider().UserData(m.Name, setup)
-	if err != nil {
-		t.Fatal(err)
-	}
+}
+
+// run starts the container.
+func (m *machine) run(image, userData, prepare string, flags ...string) {
+	t := m.t
+	t.Helper()
 	seed := t.TempDir()
 	for name, content := range map[string]string{
 		"user-data": userData,
@@ -134,7 +168,7 @@ func bootWith(t *testing.T, sources []netip.Prefix, setup, prepare string, flags
 	}
 
 	args := []string{
-		"run", "--rm", "--tty", "--name", m.Name,
+		"run", "--tty", "--name", m.Name,
 		"--cap-add", "SYS_ADMIN", "--cap-add", "NET_ADMIN",
 		"--security-opt", "apparmor=unconfined", "--security-opt", "seccomp=unconfined",
 		"--cgroupns", "private", "--tmpfs", "/run", "--tmpfs", "/tmp",
@@ -151,7 +185,7 @@ func bootWith(t *testing.T, sources []netip.Prefix, setup, prepare string, flags
 		_ = run.Wait() // The exit code says nothing about the machine.
 	}()
 	t.Cleanup(func() {
-		// It fails if the machine is gone already.
+		// It fails if the machine was removed already.
 		_ = exec.Command("docker", "stop", "--time", "5", m.Name).Run()
 		m.waitStopped()
 		if t.Failed() {
@@ -169,7 +203,6 @@ func bootWith(t *testing.T, sources []netip.Prefix, setup, prepare string, flags
 		m.config.Port = uint16(n)
 		return err
 	})
-	return m
 }
 
 // provider returns what a new process of onejob would use.
@@ -713,5 +746,95 @@ func TestReboot(t *testing.T) {
 		m.mustStart(p, "queue", runner)
 		m.reset()
 		m.waitStopped()
+	})
+}
+
+// A disk template can be made from a machine that had a job. Every machine with such a disk
+// must be refused, whatever is left on it, and the operator must see why.
+func TestUsedDisk(t *testing.T) {
+	t.Parallel()
+	// What a machine with a job leaves. Each of these files would make it look ready.
+	const leftovers = `mkdir -m 700 /var/lib/onejob
+cd /var/lib/onejob
+printf 0 >setup
+printf octo/other >queue
+printf TOKEN >claims
+printf note >note
+touch lock .hidden
+`
+	for name, prepare := range map[string]string{
+		"of an older version":     leftovers + ": >booted",
+		"of another machine":      leftovers + "printf onejob-other >booted",
+		"interrupted first boot":  "mkdir /var/lib/onejob",
+		"refused and interrupted": leftovers + "printf onejob-other >booted; printf 1 >setup; rm queue",
+		"without the directory":   "touch /etc/ssh/sshd_config.d/00-onejob.conf",
+	} {
+		t.Run(name, func(t *testing.T) {
+			m := bootWith(t, everyone, "echo setup-began >/dev/console", prepare)
+			p := m.provider()
+			m.waitRefused(p)
+			if err := m.start(p, "queue", runner); !errors.Is(err, exitSuperseded) {
+				t.Errorf("Start: error = %v, want %v", err, exitSuperseded)
+			}
+			m.wantUntouched()
+			if got, want := m.mustExec("cat /var/lib/onejob/{booted,setup}; ls -A /var/lib/onejob"),
+				m.Name+"1booted\nlock\nsetup\nsetup.log\nsetup.sh\n"; got != want {
+				t.Errorf("state = %q, want %q", got, want)
+			}
+			m.mustExec("nft list table inet onejob")
+			m.waitStopped()
+			if strings.Contains(m.console.String(), "setup-began") {
+				t.Error("the setup script ran")
+			}
+		})
+	}
+
+	// The new name is what makes the next boot power off without a reason. So it must not
+	// be there before the disk is clean and the failure is recorded.
+	t.Run("interrupted refusal", func(t *testing.T) {
+		m := bootWith(t, everyone, "", leftovers+`printf onejob-other >booted
+cat >/usr/local/bin/mv <<'END'
+#!/bin/bash
+[[ ${!#} != setup ]] || { echo "booted=$(<booted) $(ls -Am)" >/dev/console; exit 1; }
+exec /usr/bin/mv "$@"
+END
+chmod +x /usr/local/bin/mv`)
+		m.waitStopped()
+		if want := "booted=onejob-other booted, setup.log, setup.new"; !strings.Contains(m.console.String(), want) {
+			t.Errorf("the state before the record is not %q", want)
+		}
+	})
+
+	// Cloud-init does not run the setup program a second time, so only the boot program
+	// can power it off now.
+	t.Run("reboot", func(t *testing.T) {
+		// The container runs this again after the reset, which would end it.
+		m := bootWith(t, everyone, "", "if [[ ! -e /var/lib/onejob ]]; then\n"+leftovers+": >booted\nfi")
+		m.waitRefused(m.provider())
+		m.wait("the setup program", func() error {
+			_, err := m.exec("pgrep -fx 'sleep 30'")
+			return err
+		})
+		m.reset()
+		m.waitStopped()
+	})
+}
+
+// waitRefused waits until a Check says that the disk was used. Until then the machine must
+// not look ready.
+func (m *machine) waitRefused(p *Provider) {
+	m.t.Helper()
+	const want = "ssh: the setup script failed with exit status 1, its output ended with: " +
+		"this disk was used by another machine of onejob"
+	m.wait("the reason", func() error {
+		status, err := p.Check(m.t.Context(), m.Machine)
+		switch {
+		case err == nil && !status.Ready:
+			return errors.New("not checked yet")
+		case err == nil || !strings.HasPrefix(err.Error(), want) ||
+			!strings.Contains(err.Error(), "make the disk template from a new machine"):
+			m.t.Fatalf("Check = %+v, %v, want the error %q", status, err, want)
+		}
+		return nil
 	})
 }

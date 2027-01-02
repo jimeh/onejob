@@ -336,6 +336,12 @@ func (p *Provider) SetupScript(runnerSet string) string {
 	return script(image, setupScript)
 }
 
+// TemplateScript returns the setup script for a machine whose disk becomes a template. It
+// leaves out the files of the runner, because every setup copies them again.
+func (p *Provider) TemplateScript(runnerSet string) string {
+	return p.SetupScript(runnerSet) + "rm -rf /home/runner /opt/hostedtoolcache\n"
+}
+
 // script puts the parts of a script together that runs on a machine.
 func script(image, program string) string {
 	return "image='" + image + "'\n" + commonScript + program

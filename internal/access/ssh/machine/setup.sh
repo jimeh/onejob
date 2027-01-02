@@ -1,5 +1,13 @@
 # shellcheck shell=bash
 # Runs the setup script during the first boot, and records whether it worked.
+
+# boot.sh refused the disk. The pause is as long as after a setup that failed.
+if [[ -e setup ]]; then
+  sleep 30 || true
+  systemctl poweroff --force
+  exit
+fi
+
 status=0
 (
   umask 022

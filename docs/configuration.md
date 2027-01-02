@@ -206,6 +206,8 @@ config with a `max` of 0 to check them first.
 
 Each variant needs a `package`, which is the permalink of a size, and a
 `disk_template`, which is the permalink of an Ubuntu 24.04 template.
+[Disk templates](disk-templates.md) describes how to make one with which
+machines start faster.
 
 [Setup](setup.md#krystal-cloud) says which scopes the token needs and how to
 find the IDs and permalinks.
@@ -350,3 +352,24 @@ and not one in the image.
 
 [Setup of a machine](design.md#setup-of-a-machine) says what another image
 needs.
+
+#### Docker in jobs
+
+Docker commands, Buildx, Compose, `docker://` steps, `services:` and
+`container:` jobs work without extra setup, with the same syntax as on the
+runners of GitHub. With another `image`, commands in steps need the client tools
+in that image.
+
+- Containers of a job run next to the runner, through the Docker of the machine.
+  Bind mounts of the workspace, `/tmp` and the tool cache work. Any other path
+  in `-v` is one of the machine, and not of the container of the runner. Named
+  volumes and `services:` are not affected.
+- Every job starts with an empty cache of images, apart from that of the runner,
+  so it pulls its images each time. For builds, a cache in a registry or the
+  `type=gha` cache of Buildx helps. A
+  [disk template](disk-templates.md#images-for-jobs) can contain images that
+  jobs use often.
+- A job has root on its machine, because it can use Docker there. The machine is
+  deleted afterwards.
+
+[Runner in a container](design.md#runner-in-a-container) has the reasons.

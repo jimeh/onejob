@@ -18,6 +18,9 @@ var bootProgram string
 //go:embed machine/setup.sh
 var setupProgram string
 
+//go:embed machine/template.sh
+var templateProgram string
+
 type cloudConfig struct {
 	SSHKeys           hostKeys    `json:"ssh_keys"`
 	SSHAuthorizedKeys []string    `json:"ssh_authorized_keys"`
@@ -61,7 +64,7 @@ func (p *Provider) UserData(name, setup string) (string, error) {
 		return "", err
 	}
 
-	boot := []string{"bash", "-c", bootProgram, "onejob", strconv.Itoa(int(p.port))}
+	boot := []string{"bash", "-c", bootProgram, "onejob", name, strconv.Itoa(int(p.port))}
 	for _, source := range p.sources {
 		boot = append(boot, source.String())
 	}
@@ -84,6 +87,13 @@ func (p *Provider) UserData(name, setup string) (string, error) {
 		return "", fmt.Errorf("ssh: user data: %w", err)
 	}
 	return "#cloud-config\n" + string(data) + "\n", nil
+}
+
+// TemplateScript returns a script for an operator who makes a disk template by hand. It
+// runs setup on a new machine, removes what must not be on a second one, such as keys,
+// and powers the machine off. It contains nothing of onejob but setup.
+func TemplateScript(setup string) string {
+	return "setup=" + quote(setup) + "\n" + templateProgram
 }
 
 // authorizedKey returns the public key in the format of authorized_keys.

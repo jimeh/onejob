@@ -406,7 +406,16 @@ their job has ended, or when they reach `max_lifetime`, which is 12 hours by
 default.
 
 If the log says that the setup script failed, it has the last lines of its
-output.
+output. The status only says `its machine was never ready: stopped`, so look for
+`cannot check machine` in the log.
+
+If that output is `this disk was used by another machine of onejob`, the
+`disk_template` was probably made from a machine that onejob had created. Such a
+machine may have run a job, so onejob refuses its disk.
+[Make the template from a new machine](disk-templates.md#make-a-template), and
+use the template from before until then. If this happens once and with a
+template that works otherwise, the first boot of the machine was interrupted,
+and there is nothing to do.
 
 ### The image of a runner set is old
 

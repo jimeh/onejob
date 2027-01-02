@@ -20,6 +20,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"strings"
 	"sync"
@@ -144,6 +145,11 @@ func TestUsage(t *testing.T) {
 		"status --json":                     {exitUsage, "--config is missing"},
 		"status --config a.yaml b":          {exitUsage, `unexpected argument "b"`},
 		"check --config a.yaml --json":      {exitUsage, "json"},
+		"template-script":                   {exitUsage, "--config is missing"},
+		"template-script --config a.yaml --runner-set linux":        {exitUsage, "--jobs is missing"},
+		"template-script --config a.yaml --jobs personal":           {exitUsage, "--runner-set is missing"},
+		"template-script --config a.yaml --jobs a --runner-set b c": {exitUsage, `unexpected argument "c"`},
+		"check --config a.yaml --jobs personal":                     {exitUsage, "jobs"},
 		"status --config /nowhere/a.yaml": {
 			exitFailed, "onejob: " + status.ErrNotRunning.Error() + "\nonejob: /nowhere/a.yaml: the file does not exist\n",
 		},
@@ -244,6 +250,82 @@ func TestCheck(t *testing.T) {
 			t.Errorf("exit code %d, stderr = %q", code, stderr)
 		}
 	})
+}
+
+func TestTemplateScript(t *testing.T) {
+	path := example(t, "onejob.yaml")
+	config, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Runner sets of two providers can have the same name.
+	config = append(config, `  work:
+    github:
+      client_id: Iv1.other
+      private_key_file: github.pem
+      organization: octo
+    runner_sets:
+      linux:
+        image: registry.example/runner:1
+        targets: [{ compute: london, variant: small }]
+`...)
+	if err := os.WriteFile(path, config, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	before := files(t, filepath.Dir(path))
+	printScript := func(provider, runnerSet string) (code int, stdout, stderr string) {
+		var out, err bytes.Buffer
+		code = execute([]string{
+			"template-script", "--config", path, "--jobs", provider, "--runner-set", runnerSet,
+		}, &out, &err)
+		return code, out.String(), err.String()
+	}
+
+	const usual, other = "ghcr.io/jimeh/onejob-actions-runner:latest", "registry.example/runner:1"
+	sshKey, appKey := testKeys()
+	secret := regexp.MustCompile(`invented|Iv1|octo|org_example|london|203\.0\.113|PRIVATE KEY|` +
+		strings.Split(string(sshKey), "\n")[1][:40] + "|" + regexp.QuoteMeta(strings.Split(string(appKey), "\n")[1]))
+	for _, tt := range []struct{ provider, runnerSet, image, not string }{
+		{"personal", "linux", usual, other},
+		{"personal", "linux-large", usual, other}, // It names no image.
+		{"work", "linux", other, usual},
+	} {
+		code, stdout, stderr := printScript(tt.provider, tt.runnerSet)
+		if code != exitOK || stderr != "" || !strings.Contains(stdout, tt.image) || strings.Contains(stdout, tt.not) {
+			t.Errorf("%s of %s: exit code %d, stderr = %q, want the image %q in the script:\n%s",
+				tt.runnerSet, tt.provider, code, stderr, tt.image, stdout)
+		}
+		if found := secret.FindString(stdout); found != "" {
+			t.Errorf("%s of %s: the script has %q", tt.runnerSet, tt.provider, found)
+		}
+		bash := exec.Command("bash", "-n")
+		bash.Stdin = strings.NewReader(stdout)
+		if out, err := bash.CombinedOutput(); err != nil {
+			t.Errorf("%s of %s: %v\n%s", tt.runnerSet, tt.provider, err, out)
+		}
+	}
+
+	for _, tt := range []struct{ provider, runnerSet, want string }{
+		{"home", "linux", `the config has no jobs provider "home"`},
+		{"work", "linux-large", `the jobs provider "work" has no runner set "linux-large"`},
+	} {
+		if code, stdout, stderr := printScript(tt.provider, tt.runnerSet); code != exitFailed || stdout != "" ||
+			stderr != "onejob: "+tt.want+"\n" {
+			t.Errorf("exit code %d, stdout = %q, stderr = %q, want %q", code, stdout, stderr, tt.want)
+		}
+	}
+	if after := files(t, filepath.Dir(path)); !maps.Equal(after, before) {
+		t.Errorf("files = %q, want them unchanged: %q", after, before)
+	}
+
+	// A warning must not get into the script.
+	if err := os.Chmod(filepath.Join(filepath.Dir(path), "krystal_token"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if code, stdout, stderr := printScript("work", "linux"); code != exitOK || strings.Contains(stdout, "onejob: warning") ||
+		!strings.HasPrefix(stderr, "onejob: warning: ") {
+		t.Errorf("with a warning: exit code %d, stdout = %q, stderr = %q", code, stdout, stderr)
+	}
 }
 
 // proxy stands between a child and the internet. It refuses every connection, once

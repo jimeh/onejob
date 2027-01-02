@@ -17,6 +17,8 @@ var fakePrograms = map[string]string{
 	// It sets up the machine and runs the script. The input must not get to the
 	// runner.
 	"run": `export PATH=/test/bin:$PATH
+mkdir -p /home/runner/bin /opt/hostedtoolcache
+touch /home/runner/{old,.old,bin/old} /opt/hostedtoolcache/old
 [[ $NO_DOCKER ]] || cp /test/docker /usr/local/bin/
 : >/run/docker.sock
 chgrp 988 /run/docker.sock
@@ -24,6 +26,7 @@ echo input | bash /test/script
 status=$?
 cat /tmp/calls
 [[ ! -e /tmp/note ]] || echo "note: $(cat /tmp/note)"
+echo "files at the end:" $(find /home/runner /opt/hostedtoolcache -type f | sort)
 echo "$(cat /etc/apt/apt.conf.d/99onejob 2>/dev/null)"
 echo "exit status $status"
 `,
@@ -48,6 +51,10 @@ echo "call: docker ${*//$'\n'/ }" >>/tmp/calls
 [[ -z $ACTIONS_RUNNER_INPUT_JITCONFIG ]] || echo "environment: $ACTIONS_RUNNER_INPUT_JITCONFIG" >>/tmp/calls
 [[ $* != */run.sh* || -z $(cat) ]] || echo "the runner has input" >>/tmp/calls
 [[ -z $FAIL || $* != *"$FAIL"* ]] || exit 1
+if [[ $* == *"cp -a"* ]]; then
+  echo "files before the copy:" $(find /home/runner /opt/hostedtoolcache -type f) >>/tmp/calls
+  touch /home/runner/new /opt/hostedtoolcache/new
+fi
 [[ $* != "image inspect --format {{.Created}} "* ]] || echo 2026-01-02T03:04:05.678Z
 [[ $* != *"/run.sh --version" ]] || printf 'some log\n%s\nExiting runner...\n' "${VERSION-2.339.1}"
 `,
@@ -201,6 +208,31 @@ func TestSetupProgram(t *testing.T) {
 			}
 			if !strings.HasSuffix(out, "\nAPT::Periodic::Enable \"0\";\nexit status "+tt.status+"\n") {
 				t.Errorf("want the setting of apt and exit status %s:\n%s", tt.status, out)
+			}
+		})
+	}
+}
+
+// A template can have files from an older image.
+func TestRunnerFiles(t *testing.T) {
+	t.Parallel()
+	for name, tt := range map[string]struct {
+		script func(p *Provider) string
+		want   string // the files at the end
+	}{
+		"setup":    {func(p *Provider) string { return p.SetupScript("small") }, " /home/runner/new /opt/hostedtoolcache/new"},
+		"template": {func(p *Provider) string { return p.TemplateScript("small") }, ""},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newFake(t)
+			out := runScript(t, tt.script(f.provider(f.config())))
+			for _, want := range []string{
+				"\nfiles before the copy:\n", "/home/runner/run.sh --version\n",
+				"\nfiles at the end:" + tt.want + "\n", "\nexit status 0\n",
+			} {
+				if !strings.Contains(out, want) {
+					t.Errorf("output:\n%s\nwant %q in it", out, want)
+				}
 			}
 		})
 	}

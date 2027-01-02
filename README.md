@@ -68,6 +68,8 @@ address.
 - [Configuration](docs/configuration.md) describes every setting. There are
   complete examples in [YAML](docs/examples/onejob.yaml) and
   [TOML](docs/examples/onejob.toml).
+- [Disk templates](docs/disk-templates.md) describes how new machines can start
+  faster.
 - [Design](docs/design.md) explains how onejob works and why.
 
 These are the commands:
@@ -76,6 +78,8 @@ These are the commands:
 onejob check --config onejob.yaml  # Check the config, without any request.
 onejob run --config onejob.yaml    # Run the daemon.
 onejob status --config onejob.yaml # Show what the daemon does, and why jobs wait.
+onejob template-script --config onejob.yaml --jobs personal --runner-set linux
+                                   # Print a script that prepares a disk template.
 onejob version                     # Show the version.
 onejob help                        # Show all commands and options.
 ```
