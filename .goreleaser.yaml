@@ -38,7 +38,10 @@ archives:
         info: *file
       - src: README.md
         info: *file
-      # The settings can change, so these must be those of the version.
+      # The README links to these. The settings can change, so they must be those of
+      # the version.
+      - src: docs/*.md
+        info: *file
       - src: docs/examples/*
         info: *file
       - src: docs/onejob.schema.json
