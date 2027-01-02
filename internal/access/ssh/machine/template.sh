@@ -82,7 +82,9 @@ END
   # Without the first command, journald would make a new file at once.
   journalctl --relinquish-var
   # It has copies of the logs, and not every machine has it.
-  systemctl stop syslog.socket rsyslog.service || true
+  if systemctl is-active --quiet rsyslog.service; then
+    systemctl stop syslog.socket rsyslog.service
+  fi
   rm -rf /var/log/journal/*
   find /var/log -type f -delete
   # Stopping this writes the file.

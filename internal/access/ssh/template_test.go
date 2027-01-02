@@ -154,9 +154,9 @@ func TestTemplateNotPrepared(t *testing.T) {
 	})
 
 	t.Run("failed cleanup", func(t *testing.T) {
-		m.fake("cloud-init", `[[ $1 != clean ]] || { echo no space; exit 1; }
-exec /usr/bin/cloud-init "$@"`)
-		m.wantNotPrepared("", prepareCommand, "no space\nonejob: this failed. "+
+		// It would go on writing logs to the disk.
+		m.mustExec("systemd-run --quiet --unit=rsyslog -p RefuseManualStop=yes sleep infinity")
+		m.wantNotPrepared("", prepareCommand, "'systemctl status rsyslog.service' for details.\nonejob: this failed. "+
 			"Do not make a template from this machine. Delete it, and begin with a new one.")
 	})
 }
