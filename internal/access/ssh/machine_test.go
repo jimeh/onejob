@@ -438,6 +438,33 @@ func TestSetupFails(t *testing.T) {
 	m.waitStopped()
 }
 
+func TestNote(t *testing.T) {
+	t.Parallel()
+	const write = `printf 'a\n b\n' >"$ONEJOB_NOTE"`
+	longest := strings.Repeat("x", compute.MaxNote)
+	for name, tt := range map[string]struct{ setup, want string }{
+		"short":              {write, "a\n b\n"},
+		"as long as allowed": {"printf " + longest + ` >"$ONEJOB_NOTE"`, longest},
+		"too long":           {"printf " + longest + `x >"$ONEJOB_NOTE"`, ""},
+		"no file":            {`mkdir "$ONEJOB_NOTE"`, ""},
+		"cannot be read": {write + `
+printf '#!/bin/bash\n/usr/bin/head "$@"\nexit 1\n' >/usr/local/bin/head
+chmod +x /usr/local/bin/head`, ""},
+	} {
+		t.Run(name, func(t *testing.T) {
+			m := boot(t, "set -e\n"+tt.setup+"\n")
+			p := m.provider()
+			m.waitIdle(p)
+			// The setup left something, or no case here would prove anything.
+			m.mustExec("[[ -e /var/lib/onejob/note ]]")
+			m.wantCheck(p, compute.Status{Ready: true, Note: tt.want}, nil)
+			m.mustStart(p, "queue", runner)
+			m.wantCheck(p, compute.Status{Ready: true, Queue: "queue"}, nil)
+			m.finishRunner()
+		})
+	}
+}
+
 // A setup whose exit status cannot be recorded looks like one that never ends, so
 // the machine must power off without the record.
 func TestSetupNotRecorded(t *testing.T) {

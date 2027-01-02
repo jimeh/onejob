@@ -292,12 +292,12 @@ The name is what workflows use in `runs-on`. It must not be empty or have white
 space or control characters, and two names in a jobs provider must not only
 differ in upper and lower case.
 
-| Setting   | Default                          | Meaning                                          |
-| --------- | -------------------------------- | ------------------------------------------------ |
-| `image`   | `ghcr.io/krystal/actions-runner` | The container image of the runner                |
-| `min`     | `0`                              | How many idle machines to keep ready             |
-| `max`     | no limit of its own              | How many machines of the runner set may exist    |
-| `targets` | required                         | Where to create its machines, the best one first |
+| Setting   | Default                                      | Meaning                                                   |
+| --------- | -------------------------------------------- | --------------------------------------------------------- |
+| `image`   | `ghcr.io/jimeh/onejob-actions-runner:latest` | The [container image](#image-of-the-runner) of the runner |
+| `min`     | `0`                                          | How many idle machines to keep ready                      |
+| `max`     | no limit of its own                          | How many machines of the runner set may exist             |
+| `targets` | required                                     | Where to create its machines, the best one first          |
 
 Each target has the name of a compute config in `compute`, and one of its
 variants in `variant`. The order matters: onejob uses the first target that has
@@ -318,4 +318,35 @@ was never listed since onejob started, because its machines are unknown. If you
 remove the target then, the runner set can exceed its `max` until the jobs that
 still run there have ended.
 
-[Setup of a machine](design.md#setup-of-a-machine) says what an image needs.
+#### Image of the runner
+
+Every new machine pulls the image, and the jobs run in it. The default comes
+from
+[jimeh/onejob-actions-runner](https://github.com/jimeh/onejob-actions-runner),
+for amd64 and arm64. It has these tags:
+
+| Tag                                 | What it is                                         |
+| ----------------------------------- | -------------------------------------------------- |
+| `latest`                            | The newest image. It moves with every update       |
+| `<runner version>`                  | The newest image with that runner. It moves too    |
+| `<runner version>-<YYYYMMDD>.<run>` | One image. It never moves, so it is the one to pin |
+
+If you pin an image, you have to update the setting by hand. GitHub gives no
+jobs to a runner that was not updated
+[within 63 days of a new version](https://docs.github.com/en/actions/reference/runners/self-hosted-runners).
+
+onejob therefore warns in the log and in `onejob status` if the image that a new
+machine pulled was made more than 30 days ago. The machine is used anyway.
+[The image of a runner set is old](operations.md#the-image-of-a-runner-set-is-old)
+says what to do. There is no warning if the image does not say when it was made.
+
+The default image is based on Ubuntu 26.04. Programs that a job compiles need
+the glibc of that version, and may not run on older systems. If that is a
+problem, compile them in a container job with an older system, or use another
+image.
+
+The image has the client tools of Docker. They use the Docker of the machine,
+and not one in the image.
+
+[Setup of a machine](design.md#setup-of-a-machine) says what another image
+needs.

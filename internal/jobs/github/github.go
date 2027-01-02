@@ -24,7 +24,7 @@ import (
 )
 
 // DefaultImage is the image of the runner if a runner set does not name one.
-const DefaultImage = "ghcr.io/krystal/actions-runner"
+const DefaultImage = "ghcr.io/jimeh/onejob-actions-runner:latest"
 
 // defaultGroup is the ID of the default group of runners. A repository has no other
 // one.
@@ -117,6 +117,9 @@ type Provider struct {
 	// why. They are empty if the last attempt succeeded.
 	listFailing time.Time
 	listFailure string
+	// pulled is what the last new machine of each runner set said about its image. It has no
+	// runner set that is not in the settings.
+	pulled map[string]pulledImage
 	// loaded is true once the scopes are known.
 	loaded bool
 	// apps and offered have the GitHub Apps, by client ID, and the runner sets that were
@@ -232,6 +235,7 @@ func newProvider(cfg Config, client *http.Client) (*Provider, error) {
 		log:      cfg.Logger,
 		scopes:   map[string]*scope{},
 		reported: map[jobs.Queue]bool{},
+		pulled:   map[string]pulledImage{},
 		loaded:   cfg.Discover == "",
 		apps:     map[string]*app{},
 		offered:  map[string]bool{},

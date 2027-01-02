@@ -590,3 +590,44 @@ func TestPoolWhenProviderIsBack(t *testing.T) {
 		})
 	}
 }
+
+func TestUpdateOldImage(t *testing.T) {
+	for name, tt := range map[string]struct {
+		change func(p *Provider, cfg *Config)
+		keeps  bool
+	}{
+		"something else":     {func(_ *Provider, cfg *Config) { cfg.PrivateKey = newKey() }, true},
+		"another image":      {func(_ *Provider, cfg *Config) { cfg.RunnerSets = map[string]RunnerSet{"small": {Image: "other"}} }, false},
+		"runner set removed": {func(_ *Provider, cfg *Config) { cfg.RunnerSets = map[string]RunnerSet{"large": {}} }, false},
+		"provider removed":   {func(p *Provider, _ *Config) { p.Retire() }, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				time.Sleep(27 * 365 * 24 * time.Hour) // See TestOldImage.
+				f := newFake(t)
+				p := f.provider(f.config())
+				p.ReadNote("small", madeBefore(month))
+				f.wantOldImages(p, "before", 1, "small")
+
+				cfg := f.config()
+				tt.change(p, &cfg)
+				if len(p.images) > 0 { // It is not retired.
+					p.Update(f.provider(cfg))
+				}
+				if tt.keeps {
+					f.wantOldImages(p, "after", 1, "small")
+				} else {
+					f.wantOldImages(p, "after", 1)
+				}
+
+				p.Update(f.provider(f.config()))
+				p.ReadNote("small", madeBefore(month))
+				if tt.keeps {
+					f.wantOldImages(p, "still old", 1, "small")
+				} else {
+					f.wantOldImages(p, "it is news again", 2, "small")
+				}
+			})
+		})
+	}
+}

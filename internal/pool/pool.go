@@ -26,8 +26,9 @@ type Pool struct {
 	turned atomic.Pointer[time.Time]
 
 	// mu guards everything below. It is never held during a call to a provider,
-	// so SetDemand and Capacity always return at once. The only exception is
-	// SetupScript, which returns at once too.
+	// so SetDemand and Capacity always return at once. The only exceptions are
+	// SetupScript and ReadNote, which return at once too. With the lock, no change of the
+	// config comes between the decision that a note is current and the call.
 	mu       sync.Mutex
 	cfg      Config
 	started  time.Time  // when Run was called

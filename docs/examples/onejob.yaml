@@ -43,7 +43,7 @@ jobs:
       # runner_group: builders # optional
     runner_sets:
       linux:
-        image: ghcr.io/krystal/actions-runner
+        image: ghcr.io/jimeh/onejob-actions-runner:latest
         min: 0
         max: 6
         targets:

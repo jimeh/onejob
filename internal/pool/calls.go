@@ -215,6 +215,10 @@ func (p *Pool) check(ctx context.Context, m *machine) {
 		case status.Queue == "":
 			m.log.Info("machine is idle")
 			m.phase = idle
+			// The note of an outdated machine is from another setup script.
+			if reader, ok := m.set.jobs.(jobs.NoteReader); ok && !m.outdated() {
+				reader.ReadNote(m.set.name, status.Note)
+			}
 		default:
 			m.log.Info("machine has a runner", "queue", status.Queue)
 			m.phase = assigned

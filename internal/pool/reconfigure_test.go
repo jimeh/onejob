@@ -478,6 +478,46 @@ func TestChangedMachines(t *testing.T) {
 	})
 }
 
+// The note is from a setup script that the runner set may not have anymore.
+func TestChangeDuringCheck(t *testing.T) {
+	version := func(version string) func(*world, testPool) {
+		return func(w *world, p testPool) {
+			w.setup("ci/other", version)
+			w.mustReconfigure(p, func(*Config) {})
+		}
+	}
+	for name, tt := range map[string]struct {
+		changes []func(*world, testPool)
+		want    []string
+	}{
+		"setup script": {changes: []func(*world, testPool){version("2")}},
+		"and back":     {changes: []func(*world, testPool){version("2"), version("")}},
+		"runner set removed": {changes: []func(*world, testPool){func(w *world, p testPool) {
+			w.mustReconfigure(p, func(cfg *Config) { delete(cfg.Jobs["ci"].RunnerSets, "other") })
+		}}},
+		"something else": {changes: []func(*world, testPool){func(w *world, p testPool) {
+			w.mustReconfigure(p, setMax("one", 1))
+		}}, want: []string{"ci/other first"}},
+	} {
+		bubble(t, name, func(t *testing.T) {
+			w := newWorld(t, pair())
+			w.setNote("first")
+			h, release := hold()
+			w.setAfter("Check", h)
+			p := w.start("other:b", 1)
+			pass(45 * time.Second)
+			w.wantCalls("before the change", "Check", 1)
+			w.wantNotes("before the change")
+			for _, change := range tt.changes {
+				change(w, p)
+			}
+			release()
+			pass(0)
+			w.wantNotes("after the check", tt.want...)
+		})
+	}
+}
+
 // The runner was prepared for a machine that the config does not want anymore.
 func TestChangeDuringNewRunner(t *testing.T) {
 	for name, tt := range map[string]struct {

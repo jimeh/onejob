@@ -20,6 +20,7 @@ import (
 	"github.com/jimeh/onejob/internal/compute"
 	"github.com/jimeh/onejob/internal/config"
 	"github.com/jimeh/onejob/internal/jobs"
+	"github.com/jimeh/onejob/internal/jobs/github"
 	"github.com/jimeh/onejob/internal/pool"
 	"github.com/jimeh/onejob/internal/status"
 )
@@ -255,7 +256,7 @@ PROBLEMS
 			s.pool.Services[0].FailingSince, s.pool.Services[0].Failure = before(6*time.Minute), "krystal: list machines: 503"
 			s.problems = map[string][]string{"london": {"the groups are not ready: krystal: no answer"}}
 			r := s.reports["personal"]
-			r.Unreachable, r.Problems = before(7*time.Minute), []string{"cannot get the repositories from GitHub: timeout"}
+			r.Unreachable, r.Problems = before(7*time.Minute), []jobs.Problem{{Format: "cannot get the repositories from GitHub: %s", Args: []any{"timeout"}}}
 			r.Queues = connections(1, repositories("linux", 6)...)
 			for i := range r.Queues[1:] {
 				q := &r.Queues[i+1]
@@ -711,6 +712,45 @@ func TestProblemKeepsCause(t *testing.T) {
 	}
 }
 
+// The status must name each runner set and its image, and say how old that is and what to do.
+func TestOldImage(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const rest = " was 72d old when a new machine pulled it 3h12m ago; " +
+			"GitHub gives no jobs to runners without updates for 63 days, so use a newer image\n"
+		digest := strings.TrimSuffix(github.DefaultImage, ":latest") + "@sha256:" + strings.Repeat("0", 64)
+		long := strings.Repeat("x", 400)
+		cfg := gitHubConfig("octo/alpha")
+		cfg.RunnerSets = map[string]github.RunnerSet{
+			"ubuntu-26-04-amd64-production-ci": {},
+			"ubuntu-26-04-arm64-production-ci": {},
+			"digest":                           {Image: digest},
+			"set" + long + "1":                 {Image: "image" + long + "2"},
+		}
+		p, err := github.New(cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(time.Until(testTime))
+		for set := range cfg.RunnerSets {
+			p.ReadNote(set, before(72*24*time.Hour).Format(time.RFC3339Nano)+"\n")
+		}
+		time.Sleep(3*time.Hour + 12*time.Minute)
+		s := usual()
+		s.reports["personal"] = p.Report()
+		got := text(t, s)
+		for _, want := range []string{
+			`runner set "ubuntu-26-04-amd64-production-ci": image "` + github.DefaultImage + `"` + rest,
+			`runner set "ubuntu-26-04-arm64-production-ci": image "` + github.DefaultImage + `"` + rest,
+			`runner set "digest": image "` + digest + `"` + rest,
+			`runner set "setxxx`, `xxx1": image "imagexxx`, `xxx2"` + rest,
+		} {
+			if !strings.Contains(got, want) {
+				t.Errorf("text:\n%s\nwant %s", got, want)
+			}
+		}
+	})
+}
+
 // Every part can be too long, and each is cut on its own.
 func TestLongProblems(t *testing.T) {
 	// Each part has its own begin and end. Quotation marks double the length of a name that
@@ -728,7 +768,7 @@ func TestLongProblems(t *testing.T) {
 		{Name: long(), Machines: 1, Removed: true, ListedAt: before(0)},
 	}}
 	s.problems = map[string][]string{long(): {long()}}
-	r := jobs.Report{Unreachable: before(time.Hour), Problems: []string{long()}}
+	r := jobs.Report{Unreachable: before(time.Hour), Problems: []jobs.Problem{{Format: "%q and %s", Args: []any{long(), long()}}}}
 	failure := long()
 	for range maxNames {
 		r.Queues = append(r.Queues, jobs.QueueReport{
@@ -776,7 +816,7 @@ func TestLongProblems(t *testing.T) {
 		}
 	}
 	want := map[string]int{
-		codeReload: 1, codeListing: 2, codeCompute: 2, codeUnreachable: 1, codeJobs: 2, codeRemoved: 1, codeHealth: 1,
+		codeReload: 1, codeListing: 2, codeCompute: 2, codeUnreachable: 1, codeJobs: 3, codeRemoved: 1, codeHealth: 1,
 		codeQueues: 3*maxNames + 1, codeWaiting: 7*2 + 13,
 		"machine_not_deleted": 2, "machine_without_runner_set": 1, "machine_unclear": 2, "machine_not_ready": 2,
 		"machine_not_checked": 1, "runner_not_removed": 2,

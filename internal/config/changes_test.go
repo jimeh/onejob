@@ -62,7 +62,7 @@ func TestChanges(t *testing.T) {
 		{"repositories: [octo/alpha, octo/beta] => organization: octo\n      runner_group: builders", []string{
 			"jobs.personal.github.organization", "jobs.personal.github.repositories", "jobs.personal.github.runner_group",
 		}},
-		{"image: ghcr.io/krystal/actions-runner => image: other", []string{"jobs.personal.runner_sets.linux.image"}},
+		{"image: ghcr.io/jimeh/onejob-actions-runner:latest => image: other", []string{"jobs.personal.runner_sets.linux.image"}},
 		{"min: 0 => min: 1", []string{"jobs.personal.runner_sets.linux.min"}},
 		{"max: 6 => max: 7", []string{"jobs.personal.runner_sets.linux.max"}},
 		{"          - { compute: london, variant: small }\n => ", []string{"jobs.personal.runner_sets.linux.targets"}},

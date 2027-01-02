@@ -381,15 +381,40 @@ such as `127.0.0.1`.
    set. For GitHub, that script installs Docker and pulls the image of the
    runner.
 2. The pool checks the machine until the setup succeeded. Then the machine is
-   idle. The CI system does not know about it, so it can still serve any queue
-   of its runner set. It never serves another set, because the setup script and
-   the variant can differ.
+   idle. The jobs provider can get a [note](#notes-of-the-setup-script) from the
+   setup script now. The CI system does not know about the machine, so it can
+   still serve any queue of its runner set. It never serves another set, because
+   the setup script and the variant can differ.
 3. The pool gives the machine to a queue, and asks the jobs provider for a
    runner. In one step, the machine records the queue and then starts the script
    of the runner.
 4. The runner takes one job. It runs detached from the connection to onejob, so
    that onejob can restart without interrupting the job.
 5. The machine powers off when the runner exits, and the pool deletes it.
+
+### Notes of the setup script
+
+The setup script can leave a short note for the jobs provider that wrote it,
+such as when the [image of the runner](#age-of-the-image) was made. It writes
+the note to the file whose path is in the variable `ONEJOB_NOTE`. The check of
+the machine returns it, and the pool passes it on without looking at it, so the
+pool needs to know nothing about images.
+
+- The provider gets the note once for each new machine, when that becomes ready.
+  It also hears about a machine without a note.
+- A note never changes what happens to a machine. One that is missing, longer
+  than 1 KiB, has a NUL byte or cannot be read counts as no note, and the
+  machine is ready anyway.
+- No job can have written the note. It is read before the machine gets a queue,
+  and only from machines that the running process created. What a found machine
+  says is ignored, because it may have had a job.
+- It is always from the setup script that the runner set has now. If the config
+  has changed so that no queue may get the machine, its note is ignored too.
+- It is text from a machine anyway. The provider must validate it, and neither
+  the pool nor an access provider puts it in the log or in an error.
+
+Both sides are optional. A script must also work without the variable, because a
+compute provider may not support notes.
 
 ## Pool size
 
@@ -956,6 +981,13 @@ failed setup. The error therefore has at most 10 lines and 1000 bytes of the
 output, without control characters and on one line. No other error has text from
 a machine.
 
+**Note.** The setup script finds the path `/var/lib/onejob/note` in
+`ONEJOB_NOTE`, where it can leave a [note](#notes-of-the-setup-script). The
+check of an idle machine prints the note, a NUL byte and then that the machine
+is idle. An answer about a queue ends with a NUL byte. It can therefore never
+look like one about an idle machine, whatever a startup file of the shell prints
+in front of it.
+
 **Firewall.** From outside, a machine only accepts connections to its SSH port,
 and only from configured addresses. There is no default for them. A family
 without an address has no open port. They are the addresses that the machine
@@ -1467,7 +1499,7 @@ requests a token for a repository that is gone. This is an assumption.
 The runner is a container, which the script of the runner starts through the
 Docker of the machine. Only the setup script and the script of the runner know
 about Docker and the image. The setup script does the following, and fails if
-one of these steps does:
+one of these steps does, except for the fourth one:
 
 1. It turns off the daily upgrades of packages. An upgrade of Docker could end
    the container in the middle of a job. If an upgrade runs already, the script
@@ -1477,9 +1509,11 @@ one of these steps does:
 3. It pulls the image. It does this even if the machine has one, because GitHub
    gives no jobs to a runner that was not updated
    [within 63 days of a new version](https://docs.github.com/en/actions/reference/runners/self-hosted-runners).
-4. It copies the files of the runner from the image to the machine, with their
+4. It leaves a [note](#notes-of-the-setup-script) that says when the image was
+   made, for the warning [below](#age-of-the-image).
+5. It copies the files of the runner from the image to the machine, with their
    owners.
-5. It starts the runner like for a job, in the same kind of container, but only
+6. It starts the runner like for a job, in the same kind of container, but only
    asks for its version. The output must have a line that is only a version.
 
 The last step is there because of a runner that cannot start. Its script would
@@ -1490,13 +1524,18 @@ file or library, an image for another architecture, a user that the runner
 refuses, and an entrypoint that does not run its command. It does not find a
 runner whose version GitHub refuses, because that one starts and then ends
 without a job. To notice it, a machine would have to report how its runner
-ended, and the interfaces have nothing for that yet.
+ended, and the interfaces have nothing for that yet. A
+[note](#notes-of-the-setup-script) cannot tell it, because it is only read
+before the machine gets a queue.
 
 The script never restarts the machine or a service, and does not change the
 firewall.
 
 Each runner set can name its image. The default is
-`ghcr.io/krystal/actions-runner`. An image needs:
+`ghcr.io/jimeh/onejob-actions-runner:latest`, which is made in
+[its own repository](https://github.com/jimeh/onejob-actions-runner).
+[Configuration](configuration.md#image-of-the-runner) describes its tags. An
+image needs:
 
 - the runner in `/home/runner`, with a `run.sh` that prints the version of the
   runner on a line of its own if it gets `--version`,
@@ -1509,6 +1548,45 @@ Each runner set can name its image. The default is
 The script of the runner contains its credentials. It passes them to the
 container in an environment variable, so that they are not in the arguments of
 any process.
+
+### Age of the image
+
+Once an image gets no updates anymore, its runner gets no jobs some weeks later,
+and nothing would say so before that. The provider therefore warns if the image
+that a new machine pulled was made more than 30 days ago. That leaves about a
+month before GitHub may stop giving jobs to the runner. It is only a warning,
+and the machine is used like any other.
+
+- The setup script notes the time at which the image was made, as Docker knows
+  it. The provider only accepts a single time in the format of RFC 3339. A time
+  in the future or before 2020, when GitHub had no such runners, counts as not
+  known. Reproducible builds have such times, mostly in 1970 or 1980. Without a
+  known time, there is no warning.
+- The age is the time from then until the machine was ready, by the clock of
+  onejob. It does not grow after that, because nothing is known about the image
+  since.
+- The status has one problem for each runner set whose last new machine had an
+  old image. It ends with the next machine whose image is newer or of unknown
+  age, or when the image of the runner set changes or the runner set is removed.
+- The log has one warning when this begins, and another one after 24 hours or
+  more if a new machine still has an old image. An image that is old, then new
+  and then old again within that time causes no second one. The time begins
+  again when the image of the runner set changes, and after a restart.
+
+onejob does not ask the registry. That would need another connection and the
+credentials for it, and would say what a tag has now and not what a machine
+pulled.
+
+These limits are accepted:
+
+- The machine that became ready last counts, also if it pulled the image before
+  another one did. If a runner set has machines of several architectures and the
+  image is only old for one of them, the problem can come and go. The log still
+  has at most one warning a day for the runner set.
+- Some builds set the time to that of a commit. Such an image can look older
+  than it is.
+- Without a new machine there is no new information. The status therefore says
+  how long ago the machine pulled the image.
 
 ### Runner in a container
 
@@ -1959,13 +2037,19 @@ the runner, refuse a second start, and make sure that the machine stops when the
 runner exits or cannot be started. Checking a machine that has no queue must
 make every earlier start fail that is still on its way.
 
+It can support [notes of the setup script](#notes-of-the-setup-script): it sets
+`ONEJOB_NOTE` for the script, and returns the note with the check of a machine
+that is ready and has no queue. Without that, a jobs provider misses what its
+script would tell, and everything else works.
+
 For virtual machines, `internal/compute/vm` meets most of these rules together
 with an access provider, so that only a **driver** is needed. The driver must
 run cloud-init with the user data that it gets, and must not read or log it. Its
 machines must be reachable by the access provider.
 
 An **access provider** supplies the user data that prepares a machine for it and
-runs the setup script. The rules for checking and starting above are up to it.
+runs the setup script. The rules for checking and starting above are up to it,
+and so are the notes. A **driver** has nothing to do with them.
 
 A **jobs provider** needs a setup script for each runner set, which may be
 empty. The script is the same for all machines of the set and contains no
@@ -1975,6 +2059,10 @@ way to count the jobs of a queue, a runner that exits after one job, and a safe
 way to remove a runner that has no job. After a restart, the name of the queue
 comes from the machine, where a job could have changed it. The provider must not
 trust it, and returns an error if it never served that queue since it started.
+
+If its setup script leaves notes, the jobs provider implements
+`jobs.NoteReader`. This does not depend on how it gets its jobs, so a provider
+that polls can use it in the same way.
 
 The config can change while onejob runs, without an effect on the jobs that run.
 The interfaces have no method for that, because it is up to the daemon and the
@@ -1995,9 +2083,10 @@ can say that it only needs more time.
 
 Both kinds of provider can tell more for the [status](#status-and-health), with
 an optional interface. Its method returns at once, without a request, and its
-texts have no secret and nothing from a machine. This also applies to the errors
-of all other methods except for the check of a machine, because the status shows
-them:
+texts have no secret and nothing from a machine. What a jobs provider has read
+from a note and validated, such as a time, can be in them. This also applies to
+the errors of all other methods except for the check of a machine, because the
+status shows them:
 
 - `jobs.Reporter` says which queues are connected, since when and why others
   fail, and since when the CI system has not answered at all. Time in which the
@@ -2005,9 +2094,10 @@ them:
   polls, connected means that the last poll worked. It also says for each queue
   whether the pool has its demand from the provider. That is not so before the
   first report, and after the provider gave the demand up because the CI system
-  did not answer for long. Without `jobs.Reporter`, the status has no numbers of
-  queues and takes every demand as known, and `/readyz` does not notice that the
-  provider has no connection.
+  did not answer for long. Its other problems are sentences whose names and
+  errors come separately, so that the status can cut each on its own. Without
+  `jobs.Reporter`, the status has no numbers of queues and takes every demand as
+  known, and `/readyz` does not notice that the provider has no connection.
 - `compute.Reporter` has problems that no call of the pool shows, such as a
   wrong setting that a check found.
 
@@ -2027,6 +2117,8 @@ without a driver, user data, an address or SSH:
   change it.
 - The pod ends with its runner and is not restarted, and `List` then reports it
   as stopped.
+- It does not have to support [notes](#notes-of-the-setup-script). If it runs a
+  setup script, the note can be a file that `Check` reads through the same API.
 
 The scripts of a jobs provider assume a machine with Docker today. The script of
 the GitHub provider starts the image of the runner as a container. A pod would

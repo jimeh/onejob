@@ -36,6 +36,9 @@ func (d *fakeDriver) List(context.Context) ([]Machine, error) {
 	return []Machine{d.machine}, d.err
 }
 
+// checked is what every Check returns, with a value in each field.
+var checked = compute.Status{Ready: true, Queue: "queue", Reason: "reason", Note: "note"}
+
 // fakeAccess answers with what it was asked.
 type fakeAccess struct {
 	err error
@@ -48,7 +51,7 @@ func (a *fakeAccess) UserData(name, setup string) (string, error) {
 
 func (a *fakeAccess) Check(_ context.Context, m access.Machine) (compute.Status, error) {
 	a.got = m
-	return compute.Status{Ready: true, Queue: "queue"}, a.err
+	return checked, a.err
 }
 
 func (a *fakeAccess) Start(_ context.Context, m access.Machine, queue string, r jobs.Runner) error {
@@ -131,7 +134,7 @@ func TestAccess(t *testing.T) {
 	want := access.Machine{Name: "name", Address: address}
 
 	status, err := p.Check(t.Context(), list[0])
-	if err != nil || status != (compute.Status{Ready: true, Queue: "queue"}) || accessor.got != want {
+	if err != nil || status != checked || accessor.got != want {
 		t.Errorf("Check(%v) = %v, %v, want it for %v", accessor.got, status, err, want)
 	}
 

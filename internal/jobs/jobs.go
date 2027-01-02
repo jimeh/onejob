@@ -3,6 +3,7 @@ package jobs
 
 import (
 	"context"
+	"fmt"
 	"time"
 )
 
@@ -35,6 +36,11 @@ type Provider interface {
 	// does not belong to a queue yet. It must not contain credentials, because the
 	// compute service and every job can read it. Services limit the size of what a
 	// machine gets when it is created, so keep it small.
+	//
+	// It can tell the provider something about the machine, if that is a NoteReader: it
+	// writes a note of at most 1 KiB without NUL bytes to the file whose path is in the
+	// variable ONEJOB_NOTE. The script must also work without that variable, because not
+	// every compute provider has it.
 	//
 	// It must return at once and must not call the Pool. If the configuration changes
 	// while onejob runs, the pool calls it again, and replaces the machines that no
@@ -76,6 +82,19 @@ type Provider interface {
 	RemoveRunner(ctx context.Context, queue Queue, name string) (bool, error)
 }
 
+// NoteReader is a Provider whose setup script leaves notes. It is optional.
+type NoteReader interface {
+	// ReadNote is called for every new machine that becomes ready, with the note that its
+	// setup script left. The note is empty if there is none, or if it could not be read or
+	// was too long. It is always from the current script of the runner set.
+	//
+	// The machine has never had a job when it is read, so no job wrote it. It still comes
+	// from a machine, so it must be validated, and must not be logged as it is.
+	//
+	// It must return at once, without a request, and must not call the Pool.
+	ReadNote(runnerSet, note string)
+}
+
 // Reporter is a Provider that can tell how it is connected to the CI system. It is
 // optional, and only for people and alerts.
 type Reporter interface {
@@ -93,8 +112,20 @@ type Report struct {
 	Unreachable time.Time
 	// Problems are others than those of queues, such as that the list of repositories
 	// cannot be read.
-	Problems []string
+	Problems []Problem
 }
+
+// Problem is a sentence for the operator, without a period at its end.
+type Problem struct {
+	// Format is the sentence, as a format of the package fmt. Names, errors and other texts
+	// that can be long are in Args. The status shortens each of them on its own, so that the
+	// rest of the sentence and the other texts stay.
+	Format string
+	Args   []any
+}
+
+// String returns the whole sentence.
+func (p Problem) String() string { return fmt.Sprintf(p.Format, p.Args...) }
 
 // QueueReport is the state of the connection for one queue.
 type QueueReport struct {

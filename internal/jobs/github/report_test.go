@@ -566,7 +566,7 @@ func TestReportDiscovery(t *testing.T) {
 		got := p.Report()
 		failing := got.Unreachable.Sub(f.began)
 		if failing < time.Hour || failing > 70*time.Minute || len(got.Problems) != 1 ||
-			!strings.Contains(got.Problems[0], "cannot get the repositories from GitHub") {
+			!strings.Contains(got.Problems[0].String(), "cannot get the repositories from GitHub") {
 			t.Errorf("the list fails: %+v", got)
 		}
 
@@ -772,4 +772,100 @@ func TestReportConflict(t *testing.T) {
 			})
 		})
 	}
+}
+
+func TestReadCreated(t *testing.T) {
+	now := time.Date(2027, 1, 31, 12, 0, 0, 0, time.UTC)
+	for name, tt := range map[string]struct {
+		note  string
+		known bool
+		old   bool
+	}{
+		"new":                    {"2027-01-30T01:02:03.123456789Z\n", true, false},
+		"exactly 30 days":        {"2027-01-01T12:00:00Z\n", true, false},
+		"more than 30 days":      {"2027-01-01T11:59:59Z\n", true, true},
+		"another time zone":      {"2027-01-01T13:59:59+02:00\n", true, true},
+		"first possible time":    {"2020-01-01T00:00:00Z\n", true, true},
+		"just before that":       {"2019-12-31T23:59:59Z\n", false, false},
+		"1970":                   {"1970-01-01T00:00:00Z\n", false, false},
+		"1980":                   {"1980-01-01T00:00:01Z\n", false, false},
+		"zero":                   {"0001-01-01T00:00:00Z\n", false, false},
+		"future":                 {"2027-01-31T12:00:01Z\n", false, false},
+		"no note":                {"", false, false},
+		"empty line":             {"\n", false, false},
+		"no value":               {"<no value>\n", false, false},
+		"only a date":            {"2026-01-01\n", false, false},
+		"two times":              {"2026-01-01T00:00:00Z\n2026-01-01T00:00:00Z\n", false, false},
+		"something after a time": {"2026-01-01T00:00:00Z \x1b[31m\n", false, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			image := pulledImage{created: readCreated(tt.note, now), observed: now}
+			if known := !image.created.IsZero(); known != tt.known || image.old() != tt.old {
+				t.Errorf("created = %v, old = %v, want known = %v, old = %v", image.created, image.old(), tt.known, tt.old)
+			}
+		})
+	}
+}
+
+// madeBefore returns the note of a machine whose image was made so long ago.
+func madeBefore(d time.Duration) string { return time.Now().Add(-d).Format(time.RFC3339Nano) + "\n" }
+
+const month = 31 * 24 * time.Hour
+
+// wantOldImages checks which runner sets have a problem with their image, in order, and how
+// many warnings the log has so far.
+func (f *fakeGitHub) wantOldImages(p *Provider, when string, warnings int, sets ...string) {
+	f.t.Helper()
+	var got []string
+	for _, problem := range p.Report().Problems {
+		set, _, _ := strings.Cut(strings.TrimPrefix(problem.String(), `runner set "`), `"`)
+		got = append(got, set)
+	}
+	if !slices.Equal(got, sets) {
+		f.t.Errorf("%s: problems with %q, want %q", when, got, sets)
+	}
+	if got := strings.Count(f.log.String(), "level=WARN"); got != warnings {
+		f.t.Errorf("%s: %d warnings, want %d:\n%s", when, got, warnings, &f.log)
+	}
+}
+
+func TestOldImage(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		time.Sleep(27 * 365 * 24 * time.Hour) // The clock begins in 2000, when there was no such image.
+		f := newFake(t)
+		cfg := f.config()
+		cfg.RunnerSets["large"] = RunnerSet{Image: "other"}
+		p := f.provider(cfg)
+		for range 20 {
+			p.ReadNote("small", madeBefore(month))
+		}
+		f.wantOldImages(p, "many machines", 1, "small")
+		for _, part := range []string{"runner_set=small", "image=" + DefaultImage, "created=", "age=31d"} {
+			if !strings.Contains(f.log.String(), part) {
+				t.Errorf("the log has no %s:\n%s", part, &f.log)
+			}
+		}
+		p.ReadNote("large", madeBefore(month))
+		f.wantOldImages(p, "two runner sets", 2, "large", "small")
+		p.ReadNote("unknown", madeBefore(month))
+		f.wantOldImages(p, "a runner set that is not there", 2, "large", "small")
+
+		for what, note := range map[string]string{
+			"newer": madeBefore(time.Hour), "none": "", "garbage": "secret", "placeholder": "1970-01-01T00:00:00Z\n",
+		} {
+			p.ReadNote("small", note)
+			f.wantOldImages(p, what, 2, "large")
+			p.ReadNote("small", madeBefore(month))
+			f.wantOldImages(p, "old again after "+what, 2, "large", "small")
+		}
+
+		time.Sleep(24*time.Hour - time.Nanosecond)
+		p.ReadNote("small", madeBefore(month))
+		f.wantOldImages(p, "almost a day later", 2, "large", "small")
+		time.Sleep(time.Nanosecond)
+		f.wantOldImages(p, "a day later, without a new machine", 2, "large", "small")
+		p.ReadNote("small", madeBefore(month))
+		p.ReadNote("small", madeBefore(month))
+		f.wantOldImages(p, "a day later", 3, "large", "small")
+	})
 }

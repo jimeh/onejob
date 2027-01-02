@@ -23,6 +23,7 @@ chgrp 988 /run/docker.sock
 echo input | bash /test/script
 status=$?
 cat /tmp/calls
+[[ ! -e /tmp/note ]] || echo "note: $(cat /tmp/note)"
 echo "$(cat /etc/apt/apt.conf.d/99onejob 2>/dev/null)"
 echo "exit status $status"
 `,
@@ -47,6 +48,7 @@ echo "call: docker ${*//$'\n'/ }" >>/tmp/calls
 [[ -z $ACTIONS_RUNNER_INPUT_JITCONFIG ]] || echo "environment: $ACTIONS_RUNNER_INPUT_JITCONFIG" >>/tmp/calls
 [[ $* != */run.sh* || -z $(cat) ]] || echo "the runner has input" >>/tmp/calls
 [[ -z $FAIL || $* != *"$FAIL"* ]] || exit 1
+[[ $* != "image inspect --format {{.Created}} "* ]] || echo 2026-01-02T03:04:05.678Z
 [[ $* != *"/run.sh --version" ]] || printf 'some log\n%s\nExiting runner...\n' "${VERSION-2.339.1}"
 `,
 }
@@ -112,6 +114,7 @@ func TestSetupProgram(t *testing.T) {
 		stop   = "systemctl stop apt-daily.service"
 		wait   = "systemctl is-active apt-daily-upgrade.service"
 		pull   = "docker pull -q " + DefaultImage
+		made   = "docker image inspect --format {{.Created}} " + DefaultImage
 		copied = "cp -a /home/runner/. "
 		starts = " " + DefaultImage + " /home/runner/run.sh --version"
 		broken = "the runner in the image does not start\n"
@@ -120,18 +123,30 @@ func TestSetupProgram(t *testing.T) {
 		env    []string
 		calls  []string
 		output string // the end of what the script writes
+		note   string
 		status string
 	}{
 		"with Docker": {
-			calls:  []string{stop, wait, wait, pull, copied, starts},
+			calls:  []string{stop, wait, wait, pull, made, copied, starts},
 			output: "some log\n2.339.1\nExiting runner...\n",
 			status: "0",
 		},
 		"without Docker": {
 			env: []string{"NO_DOCKER=1"},
 			calls: []string{
-				stop, wait, wait, "apt-get update", "apt-get install -y", pull, copied, starts,
+				stop, wait, wait, "apt-get update", "apt-get install -y", pull, made, copied, starts,
 			},
+			status: "0",
+		},
+		"with a note": {
+			env:    []string{"ONEJOB_NOTE=/tmp/note"},
+			calls:  []string{stop, wait, wait, pull, made, copied, starts},
+			note:   "2026-01-02T03:04:05.678Z",
+			status: "0",
+		},
+		"image cannot be inspected": {
+			env:    []string{"ONEJOB_NOTE=/tmp/note", "FAIL=image inspect"},
+			calls:  []string{stop, wait, wait, pull, made, copied, starts},
 			status: "0",
 		},
 		"image cannot be pulled": {
@@ -141,31 +156,31 @@ func TestSetupProgram(t *testing.T) {
 		},
 		"image has no files": {
 			env:    []string{"FAIL=cp -a"},
-			calls:  []string{stop, wait, wait, pull, copied},
+			calls:  []string{stop, wait, wait, pull, made, copied},
 			status: "1",
 		},
 		"container of the runner does not start": {
 			env:    []string{"FAIL=--version"},
-			calls:  []string{stop, wait, wait, pull, copied, starts},
+			calls:  []string{stop, wait, wait, pull, made, copied, starts},
 			output: broken,
 			status: "1",
 		},
 		// These end without an error.
 		"runner refuses to start": {
 			env:    []string{"VERSION=Must not run interactively with sudo"},
-			calls:  []string{stop, wait, wait, pull, copied, starts},
+			calls:  []string{stop, wait, wait, pull, made, copied, starts},
 			output: "some log\nMust not run interactively with sudo\nExiting runner...\n" + broken,
 			status: "1",
 		},
 		"runner has no version": {
 			env:    []string{"VERSION="},
-			calls:  []string{stop, wait, wait, pull, copied, starts},
+			calls:  []string{stop, wait, wait, pull, made, copied, starts},
 			output: broken,
 			status: "1",
 		},
 		"version only in the log": {
 			env:    []string{"VERSION=Version: 2.339.1"},
-			calls:  []string{stop, wait, wait, pull, copied, starts},
+			calls:  []string{stop, wait, wait, pull, made, copied, starts},
 			output: broken,
 			status: "1",
 		},
@@ -176,6 +191,10 @@ func TestSetupProgram(t *testing.T) {
 			wantCalls(t, out, tt.calls...)
 			if written, _, _ := strings.Cut(out, "call: "); !strings.HasSuffix(written, tt.output) {
 				t.Errorf("output of the script:\n%s\nwant at its end:\n%s", written, tt.output)
+			}
+			_, note, _ := strings.Cut(out, "\nnote: ")
+			if note, _, _ = strings.Cut(note, "\n"); note != tt.note {
+				t.Errorf("note = %q, want %q", note, tt.note)
 			}
 			if strings.Contains(out, "the runner has input") {
 				t.Error("the runner has input")
