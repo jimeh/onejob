@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.2.0](https://github.com/jimeh/onejob/compare/v0.1.1...v0.2.0) (2027-01-02)
+
+
+### Features
+
+* make a disk template by hand for faster starts, and explain a used one ([#26](https://github.com/jimeh/onejob/issues/26)) ([44f6d18](https://github.com/jimeh/onejob/commit/44f6d1890a38e8f83b1aded2e8a76965f0d862dd))
+* use the onejob runner image by default, and warn about an old image ([#24](https://github.com/jimeh/onejob/issues/24)) ([a1a5d3c](https://github.com/jimeh/onejob/commit/a1a5d3c62f3e02118139b5c0e6ae1ada04bd0618))
+
 ## [0.1.1](https://github.com/jimeh/onejob/compare/v0.1.0...v0.1.1) (2027-01-02)
 
 
