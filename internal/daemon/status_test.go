@@ -515,6 +515,7 @@ func TestStatusWaiting(t *testing.T) {
 			s := &snapshot{at: testTime, pool: pool.Status{
 				Sets: []pool.SetStatus{{Jobs: "ci", Name: "linux"}}, Queues: tt.pool,
 			}}
+			s.daemon.config.Jobs = map[string]pool.Jobs{"ci": {}}
 			if !tt.silent {
 				s.reports = map[string]jobs.Report{"ci": {Queues: tt.served}}
 			}
@@ -642,6 +643,42 @@ func TestCollectWhileDemandChanges(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// The pool can have a jobs provider that was not asked yet.
+func TestCollectDuringReload(t *testing.T) {
+	first := &changingJobs{fakeJobs: fakeJobs{run: untilCanceled}}
+	second := &changingJobs{fakeJobs: fakeJobs{run: untilCanceled}}
+	config := func(providers map[string]jobs.Provider) pool.Config {
+		cfg := pool.Config{
+			Compute: map[string]pool.Compute{"one": {Provider: &fakeCompute{}, Max: 1}}, Jobs: map[string]pool.Jobs{},
+		}
+		for name, provider := range providers {
+			cfg.Jobs[name] = pool.Jobs{Provider: provider, RunnerSets: map[string]pool.RunnerSet{
+				"set": {Targets: []pool.Target{{Compute: "one", Variant: "small"}}},
+			}}
+		}
+		return cfg
+	}
+	d, err := newDaemon(&parts{pool: config(map[string]jobs.Provider{"first": first})}, slog.New(slog.DiscardHandler))
+	if err != nil {
+		t.Fatal(err)
+	}
+	first.after = map[int]func(){1: func() {
+		next := config(map[string]jobs.Provider{"first": first, "second": second})
+		if err := d.pool.Reconfigure(next, func() {}); err != nil {
+			t.Error(err)
+		}
+	}}
+	sets := d.collect().status("").RunnerSets
+	if len(sets) != 2 {
+		t.Fatalf("runner sets = %+v, want two", sets)
+	}
+	for _, set := range sets {
+		if set.Waiting != nil {
+			t.Errorf("%s: %d jobs wait, want no number", set.Jobs, *set.Waiting)
+		}
 	}
 }
 

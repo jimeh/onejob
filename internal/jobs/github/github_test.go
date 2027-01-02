@@ -645,6 +645,36 @@ func TestLateErrorAfterRefusal(t *testing.T) {
 	}
 }
 
+// An attempt can find nothing out about a longer pause that began after it.
+func TestAttemptDuringLongerPause(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := newFake(t)
+		f.addScaleSet("small")
+		f.answer = func(request string, r *http.Request) (*http.Response, error) {
+			switch {
+			case request != "get runner":
+				return nil, nil
+			case strings.Contains(r.URL.RawQuery, "slow"):
+				time.Sleep(15 * time.Second)
+				return response(http.StatusForbidden, "", "Retry-After", "600"), nil
+			case time.Since(f.began) == 0:
+				return response(http.StatusForbidden, "", "Retry-After", "5"), nil
+			}
+			time.Sleep(10 * time.Second)
+			return response(http.StatusBadRequest, ""), nil
+		}
+		p := f.provider(f.config())
+		var slow sync.WaitGroup
+		slow.Go(func() { f.wantRemove(p, testQueue.Name, "slow", false, "rate limit") })
+		synctest.Wait()
+		f.wantRemove(p, testQueue.Name, "onejob-1", false, "rate limit")
+		time.Sleep(10 * time.Second)
+		f.wantRemove(p, testQueue.Name, "onejob-1", false, "HTTP 400") // 20 seconds after the start
+		slow.Wait()
+		f.silent(func() { f.wantRemove(p, testQueue.Name, "onejob-1", false, "rate limit") })
+	})
+}
+
 // Otherwise the requests would grow with the number of machines.
 func TestOneCallAfterRefusal(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {

@@ -839,7 +839,7 @@ was a repository, its runners are treated like all others that are found. If the
 jobs provider does not know the queue or cannot reach it at the CI system, it
 returns an error. Then the machine stays until it powers off or reaches the
 maximum lifetime. The log [says so once](#retiring-a-runner), and the status
-shows it after 5 minutes.
+shows it after half of `ready_timeout`.
 
 If it was a runner set or a jobs provider, its machines belong to no runner set.
 One without a queue is deleted. Nobody can be asked about the runner of the

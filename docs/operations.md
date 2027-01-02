@@ -410,7 +410,8 @@ output.
 
 ### A runner cannot be removed
 
-The log says `cannot remove runner`, and after 5 minutes the status says
+The log says `cannot remove runner`. After half of `ready_timeout`, which is 5
+minutes by default, the status says
 `the runner of machine NAME cannot be removed`. onejob asks GitHub about a
 runner if its queue has more machines than jobs, or if it is not clear whether
 the runner works. Without an answer, it keeps the machine, because a job may run
@@ -420,9 +421,10 @@ off, or when it reaches `max_lifetime`.
 The reason is behind it:
 
 - `this queue is not configured` means that the machine is from before a restart
-  and its repository is not in the config anymore. There is nothing to do. Every
-  machine powers off after its job, but one without a job stays until
-  `max_lifetime`, which is 12 hours by default.
+  and that its repository is not in the config anymore, or that
+  [its queue has another name](#change-what-is-served-at-github) now. There is
+  nothing to do. Every machine powers off after its job, but one without a job
+  stays until `max_lifetime`, which is 12 hours by default.
 - With any other reason, onejob asks again until it gets an answer. See
   [GitHub refuses onejob](#github-refuses-onejob) if GitHub refuses it.
 

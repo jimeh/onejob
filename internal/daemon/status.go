@@ -249,8 +249,10 @@ func (s *snapshot) status(version string) *status.Status {
 		}
 		if _, tells := s.reports[set.Jobs]; tells {
 			r.Queues, r.ConnectedQueues = new(served[id]), new(connected[id])
-		} else if r.Waiting == nil {
-			r.Waiting = new(0) // The pool may not have a queue without jobs.
+		} else if _, asked := s.daemon.config.Jobs[set.Jobs]; asked && r.Waiting == nil {
+			// The pool may not have a queue without jobs. A provider that was not asked is from a
+			// config that came meanwhile.
+			r.Waiting = new(0)
 		}
 		all.RunnerSets = append(all.RunnerSets, r)
 	}

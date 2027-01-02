@@ -436,7 +436,7 @@ func (p *Provider) RemoveRunner(ctx context.Context, id jobs.Queue, name string)
 	case q.refusal != nil && q.refusal.reason == failed.reason:
 		// Another request can be the one that fails now, but the reason is what counts.
 		return removed, q.refusal
-	case longer, a.probe && !q.retryAt.IsZero(): // Any other call began before the refusal.
+	case longer, a.probes(q): // Any other call began before the refusal.
 		q.refusal = failed
 	}
 	return removed, err
@@ -444,11 +444,16 @@ func (p *Provider) RemoveRunner(ctx context.Context, id jobs.Queue, name string)
 
 // admission lets a call of RemoveRunner send requests.
 type admission struct {
-	// probe is true if the call finds out whether GitHub still refuses or limits requests.
-	probe bool
+	// until is how long the others wait for this call, if it finds out whether GitHub still
+	// refuses or limits requests. Otherwise it is zero.
+	until time.Time
 	// keyChanged is closed once the App has another key than at the admission.
 	keyChanged <-chan struct{}
 }
+
+// probes reports whether the other calls still wait for the answer to this one. They do not if
+// another answer came meanwhile. It needs the lock.
+func (a admission) probes(q *queue) bool { return !a.until.IsZero() && a.until.Equal(q.retryAt) }
 
 // mayAsk returns an error if RemoveRunner must not send requests for a queue. After GitHub
 // refused one or limited the rate, only a single call at a time finds out whether it
@@ -461,9 +466,10 @@ func (p *Provider) mayAsk(q *queue) (admission, error) {
 	if now.Before(q.retryAt) {
 		return admission{}, q.refusal
 	}
-	a := admission{probe: !q.retryAt.IsZero(), keyChanged: q.app.keyChanged()}
-	if a.probe {
-		q.retryAt = now.Add(refusedDelay)
+	a := admission{keyChanged: q.app.keyChanged()}
+	if !q.retryAt.IsZero() {
+		a.until = now.Add(refusedDelay)
+		q.retryAt = a.until
 	}
 	return a, nil
 }
