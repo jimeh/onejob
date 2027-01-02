@@ -20,6 +20,7 @@ import (
 	"github.com/jimeh/onejob/internal/compute"
 	"github.com/jimeh/onejob/internal/config"
 	"github.com/jimeh/onejob/internal/jobs"
+	"github.com/jimeh/onejob/internal/jobs/github"
 	"github.com/jimeh/onejob/internal/pool"
 	"github.com/jimeh/onejob/internal/status"
 )
@@ -708,6 +709,39 @@ func TestProblemKeepsCause(t *testing.T) {
 	var got status.Status
 	if err := json.Unmarshal(data, &got); err != nil || len(got.Problems) != 1 || string(got.Problems[0].Text) != want {
 		t.Errorf("problems = %q, error = %v, want %s", got.Problems, err, want)
+	}
+}
+
+// The names can be long, but how old the image is and what to do must be in the status.
+func TestOldImage(t *testing.T) {
+	const rest = " was 72d old when a new machine pulled it 3h12m ago; " +
+		"GitHub gives no jobs to runners without updates for 63 days, so use a newer image\n"
+	long := strings.Repeat("x", 400)
+	for name, tt := range map[string]struct{ set, image, want string }{
+		"usual":      {"linux", "", `runner set "linux": image "` + github.DefaultImage + `"` + rest},
+		"long image": {"linux", long, rest},
+		"long set":   {long, "", rest},
+	} {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				cfg := gitHubConfig("octo/alpha")
+				cfg.RunnerSets = map[string]github.RunnerSet{tt.set: {Image: tt.image}}
+				p, err := github.New(cfg)
+				if err != nil {
+					t.Fatal(err)
+				}
+				time.Sleep(time.Until(testTime))
+				p.ReadNote(tt.set, before(72*24*time.Hour).Format(time.RFC3339Nano)+"\n")
+				time.Sleep(3*time.Hour + 12*time.Minute)
+				s := usual()
+				s.reports["personal"] = p.Report()
+				got := text(t, s)
+				if !strings.Contains(got, tt.want) ||
+					!strings.Contains(got, `jobs provider "personal": runner set "`+tt.set[:5]) {
+					t.Errorf("text:\n%s\nwant the names and %s", got, tt.want)
+				}
+			})
+		})
 	}
 }
 

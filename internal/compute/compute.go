@@ -113,6 +113,10 @@ type CreateRequest struct {
 	Variant string
 	// SetupScript is the Bash script that prepares the machine for its runners. It
 	// contains no credentials.
+	//
+	// It can leave a note for the jobs provider, see jobs.Provider.SetupScript. A provider
+	// that supports this sets the variable ONEJOB_NOTE for it to the path of a file, and
+	// has the content of the file in the result of Check. This is optional.
 	SetupScript string
 }
 
@@ -149,6 +153,9 @@ const (
 	StateStopped State = "stopped"
 )
 
+// MaxNote is how many bytes a note of a setup script has at most.
+const MaxNote = 1 << 10
+
 // Status is what a machine knows about itself.
 type Status struct {
 	// Ready is false while onejob cannot use the machine. Nothing else is known
@@ -161,4 +168,9 @@ type Status struct {
 	// Reason is why the machine is not ready, if the provider knows something that
 	// helps the operator. It is safe to log, and never has text from the machine.
 	Reason string
+	// Note is what the setup script left for the jobs provider. It is only there if the
+	// machine is ready and has no queue, and has at most MaxNote bytes. It is empty if there
+	// is none, if it is too long or cannot be read, or if the provider has no notes, and none
+	// of that is an error. Its content is from the machine, so nobody may log it.
+	Note string
 }

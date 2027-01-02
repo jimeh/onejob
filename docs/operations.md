@@ -82,7 +82,7 @@ can rely on.
 | `compute_problem`            | Something else is wrong with a compute config, such as a setting   |
 | `compute_removed`            | A compute config was removed, but still has machines               |
 | `jobs_unreachable`           | A jobs provider gets no answer                                     |
-| `jobs_problem`               | A jobs provider has another problem                                |
+| `jobs_problem`               | A jobs provider has another problem, such as an old image          |
 | `queues_failing`             | Queues cannot get jobs                                             |
 | `jobs_waiting`               | Jobs of a runner set wait                                          |
 | `machine_not_ready`          | A machine is still not ready                                       |
@@ -407,6 +407,27 @@ default.
 
 If the log says that the setup script failed, it has the last lines of its
 output.
+
+### The image of a runner set is old
+
+The status says `image "NAME" was 72d old when a new machine pulled it`, and the
+log says `the image of a runner set is old`. Jobs still run, but GitHub gives no
+jobs to a runner that was not updated within 63 days of a new version. Jobs
+would then wait while onejob creates and deletes one machine after another. The
+warning comes after 30 days.
+
+- If the config has a fixed tag or a digest in
+  [`image`](configuration.md#image-of-the-runner), put a newer one there and
+  [apply that](#apply-a-change).
+- If the tag is one that moves, such as `latest`, its updates have stopped. Look
+  at the project that makes the image, or use another image.
+- If you make the image yourself, build it again with the current version of the
+  runner.
+
+The warning in the status goes away at once when `image` changes. If the tag got
+an update, it goes away with the next new machine, because only a new machine
+pulls the image. Until then, the status says how long ago that last happened.
+The log repeats the warning at most once a day for each runner set.
 
 ### A runner cannot be removed
 

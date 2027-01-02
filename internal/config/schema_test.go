@@ -14,6 +14,8 @@ import (
 	"testing"
 
 	"github.com/santhosh-tekuri/jsonschema/v6"
+
+	"github.com/jimeh/onejob/internal/jobs/github"
 )
 
 // The schema is written by hand. The tests here fail if it and the reader differ in
@@ -71,6 +73,7 @@ type node struct {
 	Properties  map[string]*node
 	Additional  entry `json:"additionalProperties"`
 	Items       *node
+	Default     any
 }
 
 // entry is the node of each entry in a table whose names are up to the operator. It
@@ -211,6 +214,14 @@ func TestSchemaStructure(t *testing.T) {
 		}
 	}
 	check("", root)
+}
+
+// The other defaults are only in the schema and the documentation.
+func TestSchemaDefaultImage(t *testing.T) {
+	sets := readSchema(t).Properties["jobs"].Additional.Properties["runner_sets"]
+	if got := sets.Additional.Properties["image"].Default; got != github.DefaultImage {
+		t.Errorf("default = %v, want %s", got, github.DefaultImage)
+	}
 }
 
 // unknowable matches problems that no schema can find.

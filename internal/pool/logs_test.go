@@ -100,6 +100,42 @@ func TestNotReadyReason(t *testing.T) {
 	})
 }
 
+func TestNotes(t *testing.T) {
+	bubble(t, "new machines", func(t *testing.T) {
+		w := newWorld(t, single(2, 3))
+		w.setNote("first")
+		p := w.start()
+		pass(10 * time.Minute)
+		w.wantNotes("one for each machine", "ci/set first", "ci/set first")
+		w.setNote("")
+		p.SetDemand("a", 1)
+		pass(10 * time.Minute)
+		w.wantNotes("no note is news too", "ci/set ")
+		p.wantLogged(t, "the note is not for people", 0, "first")
+	})
+
+	// A job can have written it.
+	bubble(t, "machines that were found", func(t *testing.T) {
+		w := newWorld(t, single(0, 3))
+		w.setNote("forged")
+		w.add("without a queue", nil)
+		w.add("busy", withRunner("a", true))
+		w.start("a", 1)
+		pass(time.Minute)
+		w.wantCalls("they were checked", "Check", 2)
+		w.wantNotes("nobody trusts them")
+	})
+
+	bubble(t, "nobody reads them", func(t *testing.T) {
+		w := newWorld(t, single(0, 1))
+		w.setNote("first")
+		w.unread = true
+		w.start("a", 1)
+		pass(time.Minute)
+		w.want("the machine is used", "a")
+	})
+}
+
 func TestSlowDeletion(t *testing.T) {
 	deleting := func(context.Context, call) error { return fmt.Errorf("%w: %w", compute.ErrDeleting, errFake) }
 	info := []string{"level=INFO", "not deleted yet"}

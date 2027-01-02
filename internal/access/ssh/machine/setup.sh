@@ -4,7 +4,7 @@ status=0
 (
   umask 022
   cd /
-  export HOME=/root
+  export HOME=/root ONEJOB_NOTE=/var/lib/onejob/note
   exec bash /var/lib/onejob/setup.sh
 ) </dev/null >setup.log 2>&1 || status=$?
 

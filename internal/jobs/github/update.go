@@ -101,6 +101,11 @@ func (p *Provider) change(s settings, loaded bool) {
 	if s.app != p.app || !strings.EqualFold(s.discover, p.discover) {
 		p.listFailing, p.listFailure = time.Time{}, "" // It was about something else.
 	}
+	for set := range p.pulled {
+		if p.images[set] != s.images[set] { // This includes a set that is gone.
+			delete(p.pulled, set)
+		}
+	}
 	p.settings = s
 	p.serve()
 	if p.interrupt != nil {

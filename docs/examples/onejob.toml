@@ -42,7 +42,7 @@ repositories = ["octo/alpha", "octo/beta"]
 # runner_group = "builders" # optional
 
 [jobs.personal.runner_sets.linux]
-image = "ghcr.io/krystal/actions-runner"
+image = "ghcr.io/jimeh/onejob-actions-runner:latest"
 min = 0
 max = 6
 targets = [

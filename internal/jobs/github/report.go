@@ -47,6 +47,7 @@ func (p *Provider) Report() jobs.Report {
 	if !p.listFailing.IsZero() {
 		r.Problems = append(r.Problems, "cannot get the repositories from GitHub: "+p.listFailure)
 	}
+	r.Problems = append(r.Problems, p.oldImages(now)...)
 	return r
 }
 

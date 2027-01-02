@@ -21,6 +21,9 @@ fi
 # shellcheck disable=SC2154 # The image is assigned in front of common.sh.
 docker pull -q "$image"
 
+# onejob warns if the image is old. The machine is good without this too.
+docker image inspect --format '{{.Created}}' "$image" >"${ONEJOB_NOTE:-/dev/null}" || true
+
 # As root, cp keeps the owners. Not every image has the tool cache.
 mkdir -p /home/runner /opt/hostedtoolcache
 docker run --rm --pull never --network none --user root \

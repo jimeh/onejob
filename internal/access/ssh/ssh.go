@@ -167,7 +167,8 @@ func (e exitError) Error() string {
 
 // Check implements access.Provider.
 func (p *Provider) Check(ctx context.Context, m access.Machine) (compute.Status, error) {
-	out, err := p.run(ctx, m, commonProgram+checkProgram, "", p.token)
+	out, err := p.run(ctx, m, commonProgram+checkProgram, "",
+		p.token, strconv.Itoa(compute.MaxNote+1)) // One byte more shows that a note is too long.
 	if errors.Is(err, errUnreachable) {
 		return compute.Status{Reason: fmt.Sprintf("cannot connect to port %d over SSH; if this lasts, "+
 			"check that the allowed sources have the address of onejob as the machines see it, "+
@@ -185,6 +186,14 @@ func (p *Provider) Check(ctx context.Context, m access.Machine) (compute.Status,
 		return compute.Status{}, nil
 	case out == "idle\n":
 		return compute.Status{Ready: true}, nil
+	case word == "note":
+		// An answer about a queue ends with the NUL byte, so it never looks like this.
+		if note, ok := strings.CutSuffix(rest, "\x00idle\n"); ok {
+			if len(note) > compute.MaxNote || strings.Contains(note, "\x00") {
+				note = ""
+			}
+			return compute.Status{Ready: true, Note: note}, nil
+		}
 	case word == "queue":
 		// If the connection was lost, the start of the name could be another queue.
 		if queue, ok := strings.CutSuffix(rest, "\x00"); ok && queue != "" {

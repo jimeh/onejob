@@ -336,7 +336,7 @@
                   "description": "The container image of the runner.",
                   "type": "string",
                   "pattern": "^[^\\r\\n]+$",
-                  "default": "ghcr.io/krystal/actions-runner"
+                  "default": "ghcr.io/jimeh/onejob-actions-runner:latest"
                 },
                 "min": {
                   "description": "How many idle machines to keep ready.",

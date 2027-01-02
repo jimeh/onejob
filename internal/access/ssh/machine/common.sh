@@ -9,6 +9,8 @@
 #   claims  has the token of each process that claimed the machine, the last one
 #           being the current one
 #   queue   is the queue that the machine was given to
+#   note    is what the setup script left for the jobs provider, if it did. It is
+#           written without the lock, but only read after the setup
 #
 # The exit codes from 10 on are explained in ssh.go.
 set -euo pipefail

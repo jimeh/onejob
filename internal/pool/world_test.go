@@ -123,6 +123,11 @@ type world struct {
 	// setups has the version of the setup script of a runner set, such as of "ci/set".
 	// The runner that a provider prepares has the same one.
 	setups map[string]string
+	// note is what the setup script of every machine leaves, and notes has what the jobs
+	// providers got, each after its runner set. They are no NoteReader if unread is set.
+	note   string
+	notes  []string
+	unread bool
 	// commit runs while the pool takes over a config, if it is set.
 	commit func()
 	// versions has the version of the provider of each compute config.
@@ -238,6 +243,9 @@ func (w *world) providers(cfg Config) Config {
 	}
 	for name, j := range cfg.Jobs {
 		j.Provider = fakeJobs{w, name}
+		if w.unread {
+			j.Provider = struct{ jobs.Provider }{j.Provider}
+		}
 		cfg.Jobs[name] = j
 	}
 	return cfg
@@ -538,6 +546,9 @@ func (w fakeCompute) Check(ctx context.Context, m compute.Machine) (compute.Stat
 	status := compute.Status{Reason: w.reason}
 	if v := w.reach("Check", m); v != nil && w.reason == "" && !time.Now().Before(v.readyAt) {
 		status = compute.Status{Ready: true, Queue: v.record}
+		if v.record == "" {
+			status.Note = w.note
+		}
 	}
 	w.mu.Unlock()
 	return status, w.end(ctx, c)
@@ -602,6 +613,12 @@ func (w fakeJobs) SetupScript(runnerSet string) string {
 	defer w.mu.Unlock()
 	set := w.provider + "/" + runnerSet
 	return "setup of " + set + " " + w.setups[set]
+}
+
+func (w fakeJobs) ReadNote(runnerSet, note string) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.notes = append(w.notes, w.provider+"/"+runnerSet+" "+note)
 }
 
 // Run is not called by the pool. The tests report the demand themselves.
@@ -889,6 +906,23 @@ func (w *world) wantCreated(when string, services ...string) {
 	if got := w.servicesOf("Create"); !slices.Equal(got, services) {
 		w.t.Errorf("%s: created on %q, want %q", when, got, services)
 	}
+}
+
+// wantNotes checks what the jobs providers got since the last call.
+func (w *world) wantNotes(when string, notes ...string) {
+	w.t.Helper()
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if !slices.Equal(w.notes, notes) {
+		w.t.Errorf("%s: notes = %q, want %q", when, w.notes, notes)
+	}
+	w.notes = nil
+}
+
+func (w *world) setNote(note string) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.note = note
 }
 
 func (w *world) wantCalls(when, op string, want int) {

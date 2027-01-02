@@ -136,7 +136,7 @@ func TestExamples(t *testing.T) {
 		configs = append(configs, cfg)
 	}
 
-	const image = "ghcr.io/krystal/actions-runner"
+	const image = "ghcr.io/jimeh/onejob-actions-runner:latest"
 	small, large := pool.Target{Compute: "london", Variant: "small"}, pool.Target{Compute: "london", Variant: "large"}
 	want := Config{
 		KeyFile: filepath.Join(dir, "ssh_key"),
