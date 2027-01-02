@@ -712,15 +712,25 @@ func TestProblemKeepsCause(t *testing.T) {
 	}
 }
 
-// The names can be long, but how old the image is and what to do must be in the status.
+// The names can be long. The begin and the end of each must be in the status, and so must how
+// old the image is and what to do.
 func TestOldImage(t *testing.T) {
 	const rest = " was 72d old when a new machine pulled it 3h12m ago; " +
 		"GitHub gives no jobs to runners without updates for 63 days, so use a newer image\n"
+	digest := strings.TrimSuffix(github.DefaultImage, ":latest") + "@sha256:" + strings.Repeat("0", 64)
 	long := strings.Repeat("x", 400)
-	for name, tt := range map[string]struct{ set, image, want string }{
-		"usual":      {"linux", "", `runner set "linux": image "` + github.DefaultImage + `"` + rest},
-		"long image": {"linux", long, rest},
-		"long set":   {long, "", rest},
+	for name, tt := range map[string]struct {
+		set, image string
+		want       []string
+	}{
+		"usual":  {"linux", "", []string{`runner set "linux": image "` + github.DefaultImage + `"` + rest}},
+		"digest": {"linux", digest, []string{`runner set "linux": image "` + digest + `"` + rest}},
+		"long names": {"set" + long + "1", "image" + long + "2", []string{
+			`runner set "setxxx`, `xxx1": image "imagexxx`, `xxx2"` + rest,
+		}},
+		"quotation marks": {strings.Repeat(`"`, 400), "image" + long + "2", []string{
+			`runner set "\"`, `\"": image "imagexxx`, `xxx2"` + rest,
+		}},
 	} {
 		t.Run(name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
@@ -736,9 +746,10 @@ func TestOldImage(t *testing.T) {
 				s := usual()
 				s.reports["personal"] = p.Report()
 				got := text(t, s)
-				if !strings.Contains(got, tt.want) ||
-					!strings.Contains(got, `jobs provider "personal": runner set "`+tt.set[:5]) {
-					t.Errorf("text:\n%s\nwant the names and %s", got, tt.want)
+				for _, want := range tt.want {
+					if !strings.Contains(got, want) {
+						t.Errorf("text:\n%s\nwant %s", got, want)
+					}
 				}
 			})
 		})

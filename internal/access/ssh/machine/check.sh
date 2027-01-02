@@ -36,8 +36,9 @@ if [[ ${claims##*$'\n'} != "$token" ]]; then
 fi
 if [[ -f note && -s note ]]; then
   echo note
-  # The machine is good without the note too.
-  head -c "$length" note 2>/dev/null || true
+  # The machine is good without the note too. A second NUL byte makes onejob ignore a part
+  # of it.
+  head -c "$length" note 2>/dev/null || printf '\0'
   printf '\0'
 fi
 echo idle

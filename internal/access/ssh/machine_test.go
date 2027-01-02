@@ -448,7 +448,7 @@ func TestNote(t *testing.T) {
 		"too long":           {"printf " + longest + `x >"$ONEJOB_NOTE"`, ""},
 		"no file":            {`mkdir "$ONEJOB_NOTE"`, ""},
 		"cannot be read": {write + `
-printf '#!/bin/bash\nexit 1\n' >/usr/local/bin/head
+printf '#!/bin/bash\n/usr/bin/head "$@"\nexit 1\n' >/usr/local/bin/head
 chmod +x /usr/local/bin/head`, ""},
 	} {
 		t.Run(name, func(t *testing.T) {

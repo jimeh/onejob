@@ -1570,7 +1570,8 @@ and the machine is used like any other.
   age, or when the image of the runner set changes or the runner set is removed.
 - The log has one warning when this begins, and another one after 24 hours or
   more if a new machine still has an old image. An image that is old, then new
-  and then old again within that time causes no second one.
+  and then old again within that time causes no second one. The time begins
+  again when the image of the runner set changes, and after a restart.
 
 onejob does not ask the registry. That would need another connection and the
 credentials for it, and would say what a tag has now and not what a machine

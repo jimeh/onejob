@@ -427,7 +427,8 @@ warning comes after 30 days.
 The warning in the status goes away at once when `image` changes. If the tag got
 an update, it goes away with the next new machine, because only a new machine
 pulls the image. Until then, the status says how long ago that last happened.
-The log repeats the warning at most once a day for each runner set.
+The log repeats the warning at most once a day for each runner set, unless
+`image` changes or onejob restarts.
 
 ### A runner cannot be removed
 
