@@ -28,6 +28,9 @@ Usage:
   onejob check --config FILE  Check the config file without any request.
   onejob status --config FILE [--json]
                               Show what the daemon does that runs with FILE.
+  onejob template-script --config FILE --jobs PROVIDER --runner-set NAME
+                              Print a script that prepares a new machine for a disk
+                              template. This sends no request and changes nothing.
   onejob version              Show the version.
   onejob help                 Show this help.
 
@@ -73,6 +76,7 @@ func parseArgs(args []string) (command, string, error) {
 	flags := flag.NewFlagSet("onejob", flag.ContinueOnError)
 	flags.SetOutput(io.Discard)
 	path := flags.String("config", "", "")
+	required := []string{"config"}
 	var c command
 	switch args[0] {
 	case "help", "-h", "-help", "--help":
@@ -89,6 +93,12 @@ func parseArgs(args []string) (command, string, error) {
 	case "status":
 		asJSON := flags.Bool("json", false, "")
 		c = func(path string, stdout, _ io.Writer) error { return showStatus(path, *asJSON, stdout) }
+	case "template-script":
+		provider, runnerSet := flags.String("jobs", "", ""), flags.String("runner-set", "", "")
+		required = append(required, "jobs", "runner-set")
+		c = func(path string, stdout, stderr io.Writer) error {
+			return printTemplateScript(path, *provider, *runnerSet, stdout, stderr)
+		}
 	default:
 		return nil, "", fmt.Errorf("unknown command %q", args[0])
 	}
@@ -96,20 +106,28 @@ func parseArgs(args []string) (command, string, error) {
 	if err := flags.Parse(args[1:]); err != nil {
 		return nil, "", err
 	}
-	switch {
-	case flags.NArg() > 0:
+	if flags.NArg() > 0 {
 		return nil, "", fmt.Errorf("unexpected argument %q", flags.Arg(0))
-	case *path == "":
-		return nil, "", errors.New("--config is missing")
+	}
+	for _, name := range required {
+		if flags.Lookup(name).Value.String() == "" {
+			return nil, "", fmt.Errorf("--%s is missing", name)
+		}
 	}
 	return c, *path, nil
 }
 
-func check(path string, stdout, stderr io.Writer) error {
+// load reads the config for a command that ends at once, and shows the warnings.
+func load(path string, stderr io.Writer) (config.Config, error) {
 	cfg, warnings, err := config.Load(path)
 	for _, warning := range warnings {
 		_, _ = fmt.Fprintf(stderr, "onejob: warning: %s\n", warning)
 	}
+	return cfg, err
+}
+
+func check(path string, stdout, stderr io.Writer) error {
+	cfg, err := load(path, stderr)
 	if err != nil {
 		return err
 	}
@@ -117,6 +135,19 @@ func check(path string, stdout, stderr io.Writer) error {
 		return err
 	}
 	_, err = fmt.Fprintf(stdout, "%s is valid. This did not test the credentials or any connection.\n", path)
+	return err
+}
+
+func printTemplateScript(path, provider, runnerSet string, stdout, stderr io.Writer) error {
+	cfg, err := load(path, stderr)
+	if err != nil {
+		return err
+	}
+	script, err := daemon.TemplateScript(cfg, provider, runnerSet)
+	if err != nil {
+		return err
+	}
+	_, err = io.WriteString(stdout, script)
 	return err
 }
 

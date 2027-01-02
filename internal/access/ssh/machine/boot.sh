@@ -1,6 +1,6 @@
 # shellcheck shell=bash
-# Arguments: port of the SSH server, then the prefixes that may connect to it.
-# Runs early at every boot, before sshd and Docker start.
+# Arguments: name of the machine, port of the SSH server, then the prefixes that may
+# connect to it. Runs early at every boot, before sshd and Docker start.
 set -euo pipefail
 umask 077
 
@@ -8,16 +8,45 @@ umask 077
 # The trap prints nothing, because a failure of that would end it.
 trap 'systemctl poweroff --force' EXIT
 
-# A machine lives for one boot only: a reboot ended its runner or its setup, and
-# neither may run again.
-mkdir -p /var/lib/onejob
-cd /var/lib/onejob
-[[ ! -e booted ]] || exit
-: >booted
-sync booted . ..
+name=$1
+port=$2
+shift 2
 
-port=$1
-shift
+# As in common.sh, which needs the directory.
+record() {
+  printf '%s' "$2" >"$1.new"
+  sync "$1.new"
+  mv -fT "$1.new" "$1"
+  sync .
+}
+
+if [[ ! -e /var/lib/onejob ]]; then
+  mkdir -p /var/lib/onejob
+  cd /var/lib/onejob
+  record booted "$name"
+  sync ..
+else
+  cd /var/lib/onejob
+  # A machine lives for one boot only: a reboot ended its runner or its setup, and
+  # neither may run again.
+  [[ ! -f booted || $(<booted) != "$name" ]] || exit
+
+  # The disk is from another machine, which may have run a job. This one must never
+  # get a runner. It looks like one whose setup failed, so that onejob logs the
+  # reason. The old name stays until the end: without power before that, the next
+  # boot refuses the disk again.
+  shopt -s dotglob
+  for file in *; do
+    [[ $file == booted ]] || rm -rf -- "$file"
+  done
+  cat >setup.log <<'END'
+this disk was used by another machine of onejob, or the first boot was interrupted
+if the disk template was made from a machine of onejob, make the disk template from a new machine that onejob never used
+END
+  record setup 1
+  record booted "$name"
+fi
+
 # systemd warns about configuration that only root can read.
 umask 022
 

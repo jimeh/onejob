@@ -38,6 +38,19 @@ Match User root
   PasswordAuthentication yes
 END
 `
+	// serve makes the program of a server that answers with a text. It goes to the
+	// background when it listens.
+	serve = `cat >/run/serve.py <<'END'
+import os, socket, sys
+server = socket.create_server(("::", int(sys.argv[2])), family=socket.AF_INET6, dualstack_ipv6=True)
+if os.fork():
+    sys.exit()
+while True:
+    connection, _ = server.accept()
+    connection.sendall(sys.argv[1].encode())
+    connection.close()
+END
+`
 	// containerNetwork is a setup script that does what Docker does: it creates a
 	// bridge with a container, and publishes a port of it. It also flushes the
 	// firewall, and starts servers that answer with the place where they run.
@@ -83,18 +96,7 @@ table inet docker {
 END
 nft -f /etc/nftables.conf
 
-# It goes to the background when it listens.
-cat >/run/serve.py <<'END'
-import os, socket, sys
-server = socket.create_server(("::", int(sys.argv[2])), family=socket.AF_INET6, dualstack_ipv6=True)
-if os.fork():
-    sys.exit()
-while True:
-    connection, _ = server.accept()
-    connection.sendall(sys.argv[1].encode())
-    connection.close()
-END
-python3 /run/serve.py machine 8081
+` + serve + `python3 /run/serve.py machine 8081
 nsenter --net=/run/netns/container python3 /run/serve.py container 80
 nsenter --net=/run/netns/outside python3 /run/serve.py outside 80
 `
@@ -172,8 +174,8 @@ func (m *machine) wantConnections(when, want string) {
 	}
 }
 
-func TestLockedDown(t *testing.T) {
-	m := bootWith(t, []netip.Prefix{
+var (
+	lockedDownSources = []netip.Prefix{
 		netip.MustParsePrefix("192.0.2.1/32"),
 		netip.MustParsePrefix("2001:db8::1/128"),
 		// The test itself connects through Docker, from one of these.
@@ -181,11 +183,18 @@ func TestLockedDown(t *testing.T) {
 		netip.MustParsePrefix("172.16.0.0/12"),
 		netip.MustParsePrefix("192.168.0.0/16"),
 		netip.MustParsePrefix("192.168.0.0/24"), // Prefixes may overlap.
-	}, containerNetwork, outsideNetwork,
+	}
+	// forwarding has the flags of a container that forwards packets.
+	forwarding = []string{
 		"--sysctl", "net.ipv4.ip_forward=1",
 		"--sysctl", "net.ipv6.conf.all.forwarding=1",
 		"--sysctl", "net.ipv6.conf.all.disable_ipv6=0",
-		"--sysctl", "net.ipv6.conf.default.disable_ipv6=0")
+		"--sysctl", "net.ipv6.conf.default.disable_ipv6=0",
+	}
+)
+
+func TestLockedDown(t *testing.T) {
+	m := bootWith(t, lockedDownSources, containerNetwork, outsideNetwork, forwarding...)
 	p := m.provider()
 	m.waitIdle(p)
 
@@ -212,6 +221,61 @@ pubkeyauthentication yes
 	m.wantConnections("without the firewall", fromOutsideOpen)
 }
 
+// A disk template can already have Docker. It must not start before the firewall, and its
+// own rules must not open a port.
+func TestLockedDownWithDocker(t *testing.T) {
+	t.Parallel()
+	need(t, buildDockerImage)
+	const (
+		// Docker may change the settings of the network in the namespace of the machine,
+		// but all others in /proc/sys belong to the host.
+		prepare = outsideNetwork + `mount --bind /proc/sys/net /proc/sys/net
+mount -o remount,bind,rw /proc/sys/net
+mkdir -p /etc/docker
+echo '{"bip": "198.51.100.1/24"}' >/etc/docker/daemon.json
+`
+		// The image only has the links to /usr, which comes from the machine.
+		setup = `set -e
+exec 2>/dev/console
+` + serve + `
+tar -c -C / bin $(cd / && compgen -G 'lib*') | docker import - links
+docker run -d --name web -p 8080:80 -v /usr:/usr:ro -v /run/serve.py:/serve.py:ro links sleep infinity
+docker exec web bash -c 'python3 /serve.py container 80 >/dev/null 2>&1'
+ip netns attach container "$(docker inspect --format '{{.State.Pid}}' web)"
+nsenter --net=/run/netns/outside python3 /run/serve.py outside 80
+`
+		blocked = `outside 192.0.2.1 192.0.2.10 22 SSH
+outside 192.0.2.1 192.0.2.10 8080 dropped
+outside 192.0.2.2 192.0.2.10 8080 dropped
+outside 2001:db8::1 2001:db8::10 8080 dropped
+outside 2001:db8::2 2001:db8::10 8080 dropped
+`
+		inside = `machine 192.0.2.10 192.0.2.10 8080 container
+container 198.51.100.2 192.0.2.1 80 outside
+`
+		open = `outside 192.0.2.1 192.0.2.10 8080 container
+outside 192.0.2.2 192.0.2.10 8080 container
+outside 2001:db8::1 2001:db8::10 8080 container
+outside 2001:db8::2 2001:db8::10 8080 container
+`
+	)
+	m := bootImage(t, dockerImage, lockedDownSources, setup, prepare, append([]string{
+		// Docker cannot use the file system of a container for its images.
+		"--volume", "/var/lib/docker", "--volume", "/var/lib/containerd",
+	}, forwarding...)...)
+	p := m.provider()
+	m.waitIdle(p)
+
+	m.mustExec("ip link show docker0")
+	if got := m.mustExec("nft list set inet onejob outside"); !strings.Contains(got, `"uplink"`) ||
+		strings.Contains(got, "docker0") {
+		t.Errorf("want uplink and not docker0 in the set:\n%s", got)
+	}
+	m.wantConnections("after the setup", blocked+inside)
+	m.mustExec("nft delete table inet onejob")
+	m.wantConnections("without the firewall", open+inside)
+}
+
 // The other tests only use the default port on the machine.
 func TestFirewallPort(t *testing.T) {
 	p, err := New(Config{Key: newKey(t), AllowedSources: everyone, Port: 2222})
@@ -222,7 +286,7 @@ func TestFirewallPort(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if want := `"onejob","2222","0.0.0.0/0"]`; !strings.Contains(userData, want) {
+	if want := `"onejob","onejob-test","2222","0.0.0.0/0"]`; !strings.Contains(userData, want) {
 		t.Errorf("the boot program does not get the arguments %s", want)
 	}
 }

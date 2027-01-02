@@ -4,8 +4,10 @@
 # onejob finds machines that an older one created:
 #
 #   lock    is held while any of the others is read or changed
-#   booted  exists since the first boot
-#   setup   is the exit status of the setup script
+#   booted  is the name of the machine that booted from the disk. Older versions of
+#           onejob left it empty
+#   setup   is the exit status of the setup script. It is 1 without a run of the
+#           script if the disk is from another machine, see boot.sh
 #   claims  has the token of each process that claimed the machine, the last one
 #           being the current one
 #   queue   is the queue that the machine was given to

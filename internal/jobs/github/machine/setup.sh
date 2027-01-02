@@ -24,6 +24,10 @@ docker pull -q "$image"
 # onejob warns if the image is old. The machine is good without this too.
 docker image inspect --format '{{.Created}}' "$image" >"${ONEJOB_NOTE:-/dev/null}" || true
 
+# A disk template can have files of an older runner. They must not mix with those of
+# this image.
+rm -rf /home/runner /opt/hostedtoolcache
+
 # As root, cp keeps the owners. Not every image has the tool cache.
 mkdir -p /home/runner /opt/hostedtoolcache
 docker run --rm --pull never --network none --user root \

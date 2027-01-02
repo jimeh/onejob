@@ -271,7 +271,9 @@ unset lookup_token
 ```
 
 The disk template must be Ubuntu 24.04. onejob is only tested with
-`templates/ubuntu-24-04-cloud`.
+`templates/ubuntu-24-04-cloud`. Once everything works, you can make
+[one of your own](disk-templates.md) with which machines start faster. Never
+make it from a machine that onejob created.
 
 ## SSH key
 

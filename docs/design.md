@@ -1046,9 +1046,58 @@ old check that arrives late cannot take the machine back.
 Because the unit exists before the record, the machine powers off even if the
 start is interrupted between the two.
 
-**One boot.** A machine that boots a second time powers off at once. A reboot
-has ended its runner or its setup, and cloud-init does not repeat a setup that
-was interrupted.
+**One boot.** The first boot records the name of the machine on its disk, before
+anything else. A machine that finds its own name there boots a second time, and
+powers off at once. A reboot has ended its runner or its setup, and cloud-init
+does not repeat a setup that was interrupted.
+
+**Used disks.** If `/var/lib/onejob` exists without the name of the machine, the
+disk is from another one. Someone made the disk template from a machine of
+onejob, which may have run a job. The machine must then never get a runner, and
+the operator has to see why. Powering off at once would only show that it
+stopped. It therefore behaves like a machine whose setup failed:
+
+1. It deletes what the other machine recorded, and records a failed setup with
+   the reason as its output. Its own name comes last. If it loses power before
+   that, the next boot refuses the disk again, and never takes it for a clean
+   one.
+2. It loads its firewall and starts sshd, but does not run the setup script.
+3. The check returns the reason, which the pool logs, and a start fails.
+4. It powers off after 30 seconds, as after any setup that failed.
+
+A machine that loses power right after it created the directory ends here too,
+so the reason names both causes. The cost is that a refused machine runs for
+about a minute. It has no credentials and never gets any. What is left of a job
+on the disk can run in that time, such as a container that restarts by itself.
+Powering off at once would not prevent that for a disk that someone manipulated,
+because its own services can start before cloud-init.
+
+### Script for a disk template
+
+`onejob template-script` prints a script with which an operator prepares a new
+machine for a [disk template](disk-templates.md). Nothing in onejob depends on
+it. The jobs provider has the part that is worth keeping on the disk, which for
+GitHub is its [setup script](#setup-of-a-machine), and the SSH provider the part
+about the machine. No interface has it, because onejob does not make templates
+itself.
+
+- All work is in a function that the last line calls, so a file whose end is
+  missing does nothing.
+- It changes nothing before all checks have passed. The computer that runs
+  onejob can be an Ubuntu machine at the same cloud. The script therefore needs
+  the host name as an argument, which its error does not show, and refuses a
+  computer on which onejob runs.
+- It refuses a machine that onejob used. It cannot clean one, because a job with
+  root can have changed anything.
+- It removes the logins, and resets cloud-init, so that a machine from the
+  template is a new one for it. Before that it says what happens, and from then
+  on it needs no connection. It powers the machine off itself, because nobody
+  can log in afterwards. If this part fails, it leaves the machine on and says
+  that it must not be used.
+- The file `/etc/machine-id` is emptied, and the copy of D-Bus removed. With the
+  copy, every machine gets the old ID again. `cloud-init clean --machine-id`
+  would make the next boot a first boot for systemd, which then turns on
+  services that are off in Ubuntu, such as the one of nftables.
 
 ## GitHub Actions provider
 
@@ -1512,7 +1561,8 @@ one of these steps does, except for the fourth one:
 4. It leaves a [note](#notes-of-the-setup-script) that says when the image was
    made, for the warning [below](#age-of-the-image).
 5. It copies the files of the runner from the image to the machine, with their
-   owners.
+   owners. It deletes the directories first, because a disk template can have
+   files of an older runner.
 6. It starts the runner like for a job, in the same kind of container, but only
    asks for its version. The output must have a line that is only a version.
 
@@ -1530,6 +1580,14 @@ before the machine gets a queue.
 
 The script never restarts the machine or a service, and does not change the
 firewall.
+
+On a machine from a [disk template](disk-templates.md), every step runs too, and
+only the second and third one have less to do. The script does not skip the copy
+of files that are there already. To do that safely, each machine without a
+template would have to write several hundred MB to its disk before it goes on,
+to save those with one less than 2 seconds. The
+[script for a template](#script-for-a-disk-template) therefore removes the files
+after the setup.
 
 Each runner set can name its image. The default is
 `ghcr.io/jimeh/onejob-actions-runner:latest`, which is made in
@@ -1856,11 +1914,17 @@ finds something to change, the time may not be enough, and `Create` then fails
 without a machine. The pool gives up on all other calls after 1 minute. That is
 enough for `Delete`, because the pool repeats it.
 
-Machines start from a standard Ubuntu template, and the setup script does the
-rest. A new machine is ready for a runner after about 3 minutes. The setup
-installs packages, so this depends on their mirror: with a slow one, it took
-more than 7 minutes in a test. A disk template that already contains Docker and
-the image would save an estimated 45 seconds, but the API cannot create one.
+Machines usually start from a standard Ubuntu template, and the setup script
+does the rest. A new machine is ready for a runner after about 3 minutes. The
+setup installs packages, so this depends on their mirror: with a slow one, it
+took more than 7 minutes in a test.
+
+The API cannot create a disk template, but an operator can
+[make one by hand](disk-templates.md) that already contains Docker and the
+image. In tests, installing Docker took 13 to 15 seconds and pulling the image
+14 to 18 seconds. Such a template saves the first and most of the second, so an
+estimated 25 to 30 seconds. It may be more, because snapd and pollinate do their
+slow first start only once for each disk. This was never measured.
 
 ### State of a machine
 
