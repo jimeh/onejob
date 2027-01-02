@@ -157,25 +157,26 @@ system stay open, idle machines stay, and jobs run on. This happens in the
 following order:
 
 1. onejob reads the config. The log has an error for each problem.
-2. The SSH key must be the same one. Its public key identifies the installation,
+2. The parts are built and check their settings as at the start, without any
+   request.
+3. The SSH key must be the same one. Its public key identifies the installation,
    so with another key, onejob could not reach its machines and may not find
    them. This is the only setting that needs a restart.
-3. onejob locks the file with the key, if that is another file now. If another
+4. onejob locks the file with the key, if that is another file now. If another
    process has it, that is an error.
-4. The parts and the pool check their settings as at the start, without any
-   request.
-5. Everything is applied in one step, while the pool does nothing else. The
+5. The pool checks its settings, also against what it still has from before.
+6. Everything is applied in one step, while the pool does nothing else. The
    providers get their new settings in the same step. A machine is therefore
    never created with parts of two configs, and a jobs provider cannot report
    the demand of a queue whose runner set the pool does not know yet.
-6. New jobs providers start, and the groups and settings at Krystal are
+7. New jobs providers start, and the groups and settings at Krystal are
    [prepared and checked](#checks-at-the-start) where something changed. If the
    address of the [health check](#health-check) changed, onejob listens there
    and not on the old one anymore.
 
-The first four steps change nothing. If one of them fails, the whole config is
+The first five steps change nothing. If one of them fails, the whole config is
 refused and the old one stays in use, because a part of a config could be
-something that nobody wanted. The fifth step cannot fail. Nothing waits for a
+something that nobody wanted. The sixth step cannot fail. Nothing waits for a
 service, so a service that is down delays neither this nor a stop. A wrong token
 or name therefore shows in the log afterwards, as after a start.
 
@@ -242,6 +243,18 @@ The number of running jobs of a queue is the number of its machines that have a
 runner. This is correct after a restart too, before the jobs provider has
 reported the demand of the queue.
 
+The number of waiting jobs needs that demand, and 0 always means that there are
+none. Until the provider has reported the demand, and after it gave it up
+because the CI system did not answer for long, the number is not known. The text
+then says `unknown`. The jobs providers are asked before and after the pool,
+because this can change in between. A number is only shown if the demand was
+known both times.
+
+The number of a runner set is always the sum of the numbers that are shown for
+its queues, and not known if none of them has one. If only a part of them has
+one, the text has a plus sign, such as `1+` or `0+`. If a provider does not tell
+about its queues, its runner sets always have a number.
+
 The reasons why jobs wait come from the same code that decides where machines
 are created, so they cannot tell another story. The jobs and compute providers
 can say more about themselves, as described under
@@ -260,7 +273,10 @@ left out:
 Every name and error is cleaned on both sides: control characters, line breaks
 and other characters that are not visible are replaced. No text can therefore
 control the terminal. One with more than 300 characters loses its middle,
-because an error ends with its cause.
+because an error ends with its cause. In the sentence about a problem, each name
+and each error is cut on its own, so that it always says what failed and why.
+The sentence as a whole has a limit of 4000 characters, which none reaches. It
+only protects the command from an answer of something else.
 
 ### How `onejob status` finds the process
 
@@ -290,7 +306,14 @@ answer of another format. `--json` shows that JSON. Its field `format` is 1.
 Fields and codes of problems can be added without another format, so a program
 has to ignore those that it does not know. Every other change gets another
 number. The text of a problem and the output without `--json` can change at any
-time. A field that is missing is not known or does not apply.
+time.
+
+A field that is missing is not known or does not apply. This can happen to every
+field except for `format`, also to one that other answers have, and is no other
+format. For example, `waiting` is missing if the number of waiting jobs is not
+known. Version 0.1.0 wrote 0 then. The `waiting` of a runner set is the sum of
+those in `queues`, and is missing if all of them miss it. Only a jobs provider
+that does not tell about its queues has a 0 there without any queue.
 
 onejob answers until the calls in progress have ended, so the status also shows
 what a stop waits for. A config that was refused is in the status until another
@@ -408,6 +431,10 @@ Otherwise a job could lose its machine again and again, and wait for the next
 one to boot. The machine of a canceled job therefore stays for up to a minute
 more, and another runner set may have to wait that long for its place.
 
+For the same reasons, the queue also keeps its place in the line described
+below. It loses the place once it gets a machine, or after a whole minute in
+which none of its jobs waited.
+
 The rule does not help if the number is too low for a whole minute. A job that
 waits can then still lose its machine, and gets another one:
 
@@ -420,13 +447,27 @@ waits can then still lose its machine, and gets another one:
 A machine **covers** one job of the queue that it was given to. A queue with
 more jobs than machines waits in line. There is one line for all runner sets:
 
+- A queue joins the end of the line when a job waits. It keeps its place while a
+  job of it waited at any time in the last minute, but it does not hold up the
+  others while none waits. Jobs providers must never report a demand that is too
+  low for a whole minute, so a queue whose jobs always waited never loses its
+  place. The cost is that a job can be canceled and replaced by another one of
+  the queue within a minute. A provider only reports a number, so this looks the
+  same, and the new job takes over the place for one turn. A job that ended can
+  leave a place behind in the same way, if the pool sees that its machine is off
+  before the demand falls. The queue then seems to have one more job that waits
+  for a moment.
+- Machines that the pool finds after a restart and that have a runner of the
+  queue only count for as many of its jobs. If others wait, the queue keeps its
+  place.
 - The queue that has waited longest gets the next machine of its runner set.
 - It then goes to the end of the line if it still waits. A queue with many jobs
   does not take two machines in a row while others wait.
 - A failed attempt also uses up the turn. If a machine fails and its runner set
-  has no target that works at the moment and has not failed, all waiting queues
-  of the set go to the end of the line. Otherwise broken targets would keep the
-  first place, and nobody else could use the compute config that they share.
+  has no target that works at the moment and has not failed, all queues of the
+  set that have a place go to the end of the line, also those without a job that
+  waits right now. Otherwise broken targets would keep the first place, and
+  nobody else could use the compute config that they share.
 - A queue that cannot get a machine, because its targets are full or do not
   work, keeps its place but does not block the queues behind it.
 - If the jobs provider cannot prepare a runner for a queue, the next queue of
@@ -603,7 +644,10 @@ word:
   there are still too many. A provider gives this answer only if it is sure.
 - The call fails, or the provider is not sure: the runner may be removed or not.
   The pool asks again until it gets an answer, even if the queue has enough jobs
-  again. Until then the machine is neither deleted nor counted as spare.
+  again. Until then the machine is neither deleted for this nor counted as
+  spare. It stays until it stops or is too old, and a job on it goes on. The log
+  has one warning for each machine, and another one if the reason changes or if
+  the call fails again after a success.
 
 The same question settles a start that failed, because the runner may run
 anyway.
@@ -794,7 +838,8 @@ it:
 was a repository, its runners are treated like all others that are found. If the
 jobs provider does not know the queue or cannot reach it at the CI system, it
 returns an error. Then the machine stays until it powers off or reaches the
-maximum lifetime.
+maximum lifetime. The log [says so once](#retiring-a-runner), and the status
+shows it after half of `ready_timeout`.
 
 If it was a runner set or a jobs provider, its machines belong to no runner set.
 One without a queue is deleted. Nobody can be asked about the runner of the
@@ -1321,10 +1366,11 @@ requests that all queues share. The cost is that a queue can take up to 15
 minutes to notice that it has access again.
 
 GitHub allows one session per scale set. If onejob is killed, GitHub refuses a
-new session until the old one expires. That took less than a minute in a test.
-The provider tries again every 10 seconds. A second onejob with the same
-configuration never gets a session while the first one runs, and logs a warning
-each time.
+new session with the status 409 until the old one expires. That took 43 to 73
+seconds in tests, so about a minute. The provider tries again every 10 seconds.
+A second onejob with the same configuration never gets a session while the first
+one runs, and logs a warning each time. GitHub gives the same answer in both
+cases, so the error names both causes, in the log and in the status.
 
 While GitHub cannot be reached, the demand of the queue stays as it was, because
 the pool deletes booting machines as soon as the demand falls. After 5 minutes
@@ -1361,9 +1407,10 @@ parts of an answer that could not be decoded. The provider replaces every error
 by one of its own. It says what failed and has the HTTP status, the network
 error or the time that a rate limit lasts, but no URL and no text from GitHub.
 For a queue that cannot get jobs, the status leaves out that time, because it
-has the time of the next attempt. If GitHub refuses a request, the error also
-says to check where the App is installed, its permissions and the name in the
-configuration.
+has the time of the next attempt. The error of a runner that cannot be removed
+leaves it out too, because the pool logs every text that is new. If GitHub
+refuses a request, the error also says to check where the App is installed, its
+permissions and the name in the configuration.
 
 ### Capacity and waiting jobs
 
@@ -1385,8 +1432,9 @@ GitHub stops canceling. The job then stays assigned, and started at once in a
 test when a runner appeared about half an hour later. `TotalAssignedJobs` counts
 a job from its first assignment on, unless the job is hidden again. GitHub can
 send the canceled and the new assignment in two messages, though. The number was
-then too low for 0.2 seconds in a test. The pool allows for that by keeping
-machines for a minute after the demand falls.
+then too low for 0.2 seconds in a test. The pool allows for that by keeping the
+machines and the place of the queue in the [line](#pool-size) for a minute after
+the demand falls.
 
 ### Removing a runner
 
@@ -1403,14 +1451,16 @@ found belongs to another scale set, the provider leaves it alone and returns an
 error. It does the same if the scale set of the queue does not exist.
 
 The pool asks about each machine every 10 seconds until it gets an answer. If
-GitHub [refuses](#sessions) a request, the provider returns an error without a
-request for the next minute, for all runners of the queue. If GitHub limits the
-rate of requests, it does so for as long as GitHub asks, but at most 1 hour.
-Then a single call at a time tries again, once a minute, until GitHub answers. A
-new private key in the config ends the wait early, and a late answer to a
-request with the old key does not start another one. GitHub answers with the
-status 422 if the provider requests a token for a repository that is gone. This
-is an assumption.
+GitHub [refuses](#sessions) a request, the provider returns the same error
+without a request for the next minute, for all runners of the queue. If GitHub
+limits the rate of requests, it does so for as long as GitHub asks, but at most
+1 hour. Then a single call at a time tries again, once a minute, until GitHub
+answers. The error stays the same until the reason is another one, also if it is
+another request that fails for it. So the log has one warning for each machine
+and reason, and the status always shows the reason. A new private key in the
+config ends the wait early, and a late answer to a request with the old key does
+not start another one. GitHub answers with the status 422 if the provider
+requests a token for a repository that is gone. This is an assumption.
 
 ### Setup of a machine
 
@@ -1952,9 +2002,12 @@ them:
 - `jobs.Reporter` says which queues are connected, since when and why others
   fail, and since when the CI system has not answered at all. Time in which the
   provider has not asked for all queues yet does not count. For a provider that
-  polls, connected means that the last poll worked. Without it, the status has
-  no numbers of queues, and `/readyz` does not notice that the provider has no
-  connection.
+  polls, connected means that the last poll worked. It also says for each queue
+  whether the pool has its demand from the provider. That is not so before the
+  first report, and after the provider gave the demand up because the CI system
+  did not answer for long. Without `jobs.Reporter`, the status has no numbers of
+  queues and takes every demand as known, and `/readyz` does not notice that the
+  provider has no connection.
 - `compute.Reporter` has problems that no call of the pool shows, such as a
   wrong setting that a check found.
 

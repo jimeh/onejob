@@ -93,17 +93,11 @@ func (p *Pool) unusable(m *machine, now time.Time) string {
 	return ""
 }
 
-// track updates the place of a queue in the line, since when it has more runners
-// than jobs, and how many of its jobs waited lately.
+// track updates since when a queue has more runners than jobs, how many of its jobs
+// waited lately, and its place in the line. It keeps the place as long as one of those got no
+// machine, or if jobs waited all the time since track last looked.
 func (p *Pool) track(q *queue, now time.Time) {
-	covered := p.covered(q.set, q.name)
-
-	if q.jobs() <= covered {
-		q.place = 0
-	} else if q.place == 0 {
-		p.places++
-		q.place = p.places
-	}
+	covered, waiting := p.covered(q.set, q.name), p.waiting(q)
 
 	if q.jobs() >= covered {
 		q.surplusSince = time.Time{}
@@ -111,24 +105,32 @@ func (p *Pool) track(q *queue, now time.Time) {
 		q.surplusSince = now
 	}
 
+	waitedBefore := false
 	if n := len(q.waited); n > 0 {
 		q.waited[n-1].at = now // It was so until now.
+		waitedBefore = q.waited[n-1].jobs > 0
 	}
 	for i := range q.waited {
 		// A job that got a machine does not need another one.
 		q.waited[i].jobs = max(0, q.waited[i].jobs-max(0, covered-q.covered))
 	}
-	// More than can have a machine makes no difference, and could be a long list.
-	limit := 0
-	for _, service := range q.set.services {
-		limit += service.max
-	}
-	current := waited{min(p.waiting(q), limit), now}
-	q.waited = slices.DeleteFunc(q.waited, func(w waited) bool {
-		return w.jobs <= current.jobs || now.Sub(w.at) >= p.cfg.RetireAfter
-	})
-	q.waited = append(q.waited, current)
 	q.covered = covered
+	q.waited = slices.DeleteFunc(q.waited, func(w waited) bool {
+		return now.Sub(w.at) >= p.cfg.RetireAfter
+	})
+	// A job that comes now must not take over the place of one that waited too long ago. But if
+	// jobs waited before and others seem to have come just as machines turned out to have
+	// runners, nobody knows which ones still wait.
+	if q.needed() == 0 && (!waitedBefore || waiting == 0) {
+		q.place = 0
+	}
+
+	q.waited = slices.DeleteFunc(q.waited, func(w waited) bool { return w.jobs <= waiting })
+	q.waited = append(q.waited, waited{waiting, now})
+	if q.place == 0 && waiting > 0 {
+		p.places++
+		q.place = p.places
+	}
 }
 
 // retire takes back machines from queues that have more runners than jobs. Such
@@ -177,17 +179,22 @@ func (p *Pool) retire(ctx context.Context, now time.Time) {
 	}
 }
 
-// line returns the queues that wait for a machine and may get one, those that
-// have waited longest first.
+// line returns the queues that wait for a machine now and may get one, those that
+// have waited longest first. One that only keeps its place does not hold up the others.
 func (p *Pool) line() []*queue {
-	var waiting []*queue
+	return p.inOrder(func(q *queue) bool { return p.waiting(q) > 0 && !p.held(q.set) })
+}
+
+// inOrder returns the queues that match and have a place, in the order of their places.
+func (p *Pool) inOrder(match func(*queue) bool) []*queue {
+	var queues []*queue
 	for _, q := range p.queues {
-		if q.place != 0 && !p.held(q.set) {
-			waiting = append(waiting, q)
+		if q.place != 0 && match(q) {
+			queues = append(queues, q)
 		}
 	}
-	slices.SortFunc(waiting, func(a, b *queue) int { return cmp.Compare(a.place, b.place) })
-	return waiting
+	slices.SortFunc(queues, func(a, b *queue) int { return cmp.Compare(a.place, b.place) })
+	return queues
 }
 
 // assign gives idle machines to the queues that have waited longest.
@@ -350,7 +357,7 @@ func (p *Pool) grow(ctx context.Context, now time.Time) {
 func (p *Pool) warnPaused() {
 	for _, s := range p.sets {
 		if s.warned || !s.paused() || s.unanswered() || p.unchecked(s) ||
-			!slices.ContainsFunc(p.queues, func(q *queue) bool { return q.set == s && q.place != 0 }) {
+			!slices.ContainsFunc(p.queues, func(q *queue) bool { return q.set == s && p.waiting(q) > 0 }) {
 			continue
 		}
 		s.warned = true

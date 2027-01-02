@@ -201,9 +201,13 @@ func TestMachineStates(t *testing.T) {
 				m.Set != "set" || m.Compute != "one" || !m.CreatedAt.Equal(began) {
 				t.Errorf("machine = %+v, want it to be %s with queue %q", m, state, queue)
 			}
-			set := p.Status().Sets[0]
-			if set.Waiting != waiting || set.Running != running || set.Idle != idle {
-				t.Errorf("while it is %s: runner set = %+v", state, set)
+			s := p.Status()
+			got := 0
+			for _, q := range s.Queues {
+				got += q.Waiting
+			}
+			if set := s.Sets[0]; got != waiting || set.Running != running || set.Idle != idle {
+				t.Errorf("while it is %s: %d jobs wait, runner set = %+v", state, got, set)
 			}
 		}
 		want(Creating, "", 1, 0, 0)

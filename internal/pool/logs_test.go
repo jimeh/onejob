@@ -2,6 +2,7 @@ package pool
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"testing"
 	"testing/synctest"
@@ -129,5 +130,55 @@ func TestSlowDeletion(t *testing.T) {
 			p.wantLogged(t, "at once", 1, failed...)
 			p.wantLogged(t, "at once", 0, info...)
 		})
+	})
+}
+
+// A runner may not be removable for as long as its job takes, which can be hours.
+func TestRunnerNotRemoved(t *testing.T) {
+	line := []string{"level=WARN", "cannot remove runner, so its machine stays", "queue=a"}
+	failWith := func(text string) hook {
+		return func(context.Context, call) error { return errors.New(text) }
+	}
+
+	bubble(t, "a machine that was found", func(t *testing.T) {
+		w := newWorld(t, single(0, 1))
+		w.add("old", withRunner("a", true))
+		w.setBefore("RemoveRunner", failWith("unknown queue"))
+		p := w.start()
+		pass(10 * time.Minute)
+		if got := w.count("RemoveRunner"); got < 50 {
+			t.Fatalf("%d attempts, want one every 10 seconds", got)
+		}
+		p.wantLogged(t, "after many attempts", 1, line...)
+		p.wantLogged(t, "after many attempts", 1, append(line, `error="unknown queue"`)...)
+
+		w.setBefore("RemoveRunner", failWith("no answer"))
+		pass(10 * time.Minute)
+		p.wantLogged(t, "after another error", 2, line...)
+		p.wantLogged(t, "after another error", 1, append(line, `error="no answer"`)...)
+
+		w.setBefore("RemoveRunner", nil)
+		p.SetDemand("a", 0) // There is one too many, so the pool goes on to ask.
+		pass(5 * time.Minute)
+		p.wantLogged(t, "after a success", 2, line...)
+		w.setBefore("RemoveRunner", failWith("no answer"))
+		pass(5 * time.Minute)
+		p.wantLogged(t, "after it failed again", 3, line...)
+
+		w.want("the job goes on", "a")
+		w.wantCalls("the job goes on", "Delete", 0)
+		w.finish(w.named("old"))
+		pass(20 * time.Second)
+		w.want("after the job")
+	})
+
+	bubble(t, "after a start that failed for the same reason", func(t *testing.T) {
+		w := newWorld(t, single(0, 1))
+		w.setAfter("Start", failWith("no answer"))
+		w.setBefore("RemoveRunner", failWith("no answer"))
+		p := w.start("a", 1)
+		pass(5 * time.Minute)
+		p.wantLogged(t, "the start", 1, "cannot start runner", `error="no answer"`)
+		p.wantLogged(t, "the removal", 1, append(line, `error="no answer"`)...)
 	})
 }

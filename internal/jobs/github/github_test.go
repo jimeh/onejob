@@ -5,6 +5,7 @@ import (
 	"crypto/tls"
 	"errors"
 	"fmt"
+	"maps"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -368,12 +369,12 @@ func TestRemoveRunner(t *testing.T) {
 		"rate limit about a job": {
 			prepare: refuse("remove runner", http.StatusTooManyRequests,
 				exception("JobStillRunningException"), "Retry-After", "7200"),
-			want: "cannot remove the runner: rate limit, try again after 2h0m0s",
+			want: "cannot remove the runner: rate limit",
 		},
 		"rate limit about a missing runner": {
 			prepare: refuse("remove runner", http.StatusForbidden,
 				exception("AgentNotFoundException"), "Retry-After", "60"),
-			want: "cannot remove the runner: rate limit, try again after 1m0s",
+			want: "cannot remove the runner: rate limit",
 		},
 		"unknown repository": {
 			prepare: func(f *fakeGitHub) { f.addRunner(name, 1, false) },
@@ -490,16 +491,123 @@ func TestRemoveRunnerRefused(t *testing.T) {
 	}
 }
 
+// The pool logs each error that is new, so a cause at GitHub has one text for as long as it
+// lasts. Each minute has one attempt here, and both machines ask every 20 seconds.
+func TestRemoveRunnerErrors(t *testing.T) {
+	type answer struct {
+		request string // the one that fails
+		status  int
+		wait    string // for a rate limit, or empty
+	}
+	const (
+		lookup  = "github: cannot look up the runner: "
+		refused = lookup + "HTTP 403, check the client ID"
+		limited = lookup + "rate limit"
+	)
+	for name, tt := range map[string]struct {
+		attempts [3]answer
+		stop     int       // the number of the attempt that is stopped, if there is one
+		want     [3]string // the error of each attempt, and of the calls until the next one
+	}{
+		"refused": {
+			attempts: [3]answer{{"get runner", 403, ""}, {"get runner", 403, ""}, {"get runner", 403, ""}},
+			want:     [3]string{refused, refused, refused},
+		},
+		"limited with another wait each time": {
+			attempts: [3]answer{{"get runner", 403, "60"}, {"get runner", 403, "42"}, {"get runner", 403, "7"}},
+			want:     [3]string{limited, limited, limited},
+		},
+		"limited in another request": {
+			attempts: [3]answer{{"get runner", 403, "60"}, {"get scale set", 403, "60"}, {"remove runner", 403, "60"}},
+			want:     [3]string{limited, limited, limited},
+		},
+		"refused, then limited": {
+			attempts: [3]answer{{"get runner", 403, ""}, {"get runner", 403, "60"}, {"get runner", 403, ""}},
+			want:     [3]string{refused, limited, refused},
+		},
+		"refused with another status": {
+			attempts: [3]answer{{"get runner", 403, ""}, {"remove runner", 404, ""}, {"remove runner", 404, ""}},
+			want: [3]string{
+				refused, "github: cannot remove the runner: HTTP 404", "github: cannot remove the runner: HTTP 404",
+			},
+		},
+		// This is no refusal, but the next attempt still waits for a minute.
+		"another error in between": {
+			attempts: [3]answer{{"get runner", 403, ""}, {"get runner", 400, ""}, {"get runner", 403, ""}},
+			want:     [3]string{refused, lookup + "HTTP 400", refused},
+		},
+		"an attempt is stopped": {
+			attempts: [3]answer{{"get runner", 403, ""}, {"get runner", 403, ""}, {"get runner", 403, ""}},
+			stop:     1,
+			want:     [3]string{refused, refused, refused},
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				f := newFake(t)
+				set := f.addScaleSet("small")
+				f.addRunner("onejob-1", set.id, true)
+				f.addRunner("onejob-2", set.id, true)
+				stop := func() {}
+				f.answer = func(request string, _ *http.Request) (*http.Response, error) {
+					answer := tt.attempts[int(time.Since(f.began)/time.Minute)]
+					if request != answer.request {
+						return nil, nil
+					}
+					stop()
+					if answer.wait == "" {
+						return response(answer.status, ""), nil
+					}
+					return response(answer.status, "", "Retry-After", answer.wait), nil
+				}
+				p := f.provider(f.config())
+				seen := map[string]bool{}
+				for i, want := range tt.want {
+					if i > 0 && i == tt.stop {
+						ctx, cancel := context.WithCancel(t.Context())
+						stop = cancel
+						if _, err := p.RemoveRunner(ctx, testQueue, "onejob-1"); !errors.Is(err, context.Canceled) {
+							t.Errorf("the call that is stopped: error = %v", err)
+						}
+						stop = func() {}
+					}
+					for range 3 {
+						for _, runner := range []string{"onejob-1", "onejob-2"} {
+							f.wantRemove(p, testQueue.Name, runner, false, want)
+							_, err := p.RemoveRunner(t.Context(), testQueue, runner)
+							if err == nil || strings.Contains(err.Error(), "try again after") {
+								t.Fatalf("error = %v, want one without a time", err)
+							}
+							seen[err.Error()] = true
+						}
+						time.Sleep(20 * time.Second)
+					}
+				}
+				causes := map[string]bool{}
+				for _, want := range tt.want {
+					causes[want] = true
+				}
+				if len(seen) != len(causes) {
+					t.Errorf("%d texts, want %d: %q", len(seen), len(causes), slices.Sorted(maps.Keys(seen)))
+				}
+			})
+		})
+	}
+}
+
 // Calls for several machines overlap, and the last one to end can know less.
 func TestLateErrorAfterRefusal(t *testing.T) {
 	for name, tt := range map[string]struct {
 		first, late *http.Response
 		pause       time.Duration
+		want        string // the error during the pause
 	}{
-		"other error": {response(http.StatusForbidden, ""), response(http.StatusBadRequest, ""), time.Minute},
+		"other error": {
+			response(http.StatusForbidden, ""), response(http.StatusBadRequest, ""), time.Minute, "HTTP 403",
+		},
 		"refused": {
 			response(http.StatusForbidden, "", "Retry-After", "600"), response(http.StatusForbidden, ""),
-			10 * time.Minute,
+			10 * time.Minute, "rate limit",
 		},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -529,16 +637,42 @@ func TestLateErrorAfterRefusal(t *testing.T) {
 				}
 				late.Wait()
 				time.Sleep(tt.pause - time.Since(f.began) - time.Second)
-				f.silent(func() {
-					if _, err := p.RemoveRunner(t.Context(), testQueue, "onejob-1"); err == nil {
-						t.Error("there is no error during the pause")
-					}
-				})
+				f.silent(func() { f.wantRemove(p, testQueue.Name, "onejob-1", false, tt.want) })
 				time.Sleep(time.Second)
 				f.wantRemove(p, testQueue.Name, "onejob-1", true, "")
 			})
 		})
 	}
+}
+
+// An attempt can find nothing out about a longer pause that began after it.
+func TestAttemptDuringLongerPause(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := newFake(t)
+		f.addScaleSet("small")
+		f.answer = func(request string, r *http.Request) (*http.Response, error) {
+			switch {
+			case request != "get runner":
+				return nil, nil
+			case strings.Contains(r.URL.RawQuery, "slow"):
+				time.Sleep(15 * time.Second)
+				return response(http.StatusForbidden, "", "Retry-After", "600"), nil
+			case time.Since(f.began) == 0:
+				return response(http.StatusForbidden, "", "Retry-After", "5"), nil
+			}
+			time.Sleep(10 * time.Second)
+			return response(http.StatusBadRequest, ""), nil
+		}
+		p := f.provider(f.config())
+		var slow sync.WaitGroup
+		slow.Go(func() { f.wantRemove(p, testQueue.Name, "slow", false, "rate limit") })
+		synctest.Wait()
+		f.wantRemove(p, testQueue.Name, "onejob-1", false, "rate limit")
+		time.Sleep(10 * time.Second)
+		f.wantRemove(p, testQueue.Name, "onejob-1", false, "HTTP 400") // 20 seconds after the start
+		slow.Wait()
+		f.silent(func() { f.wantRemove(p, testQueue.Name, "onejob-1", false, "rate limit") })
+	})
 }
 
 // Otherwise the requests would grow with the number of machines.

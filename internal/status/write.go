@@ -16,6 +16,7 @@ func Write(w io.Writer, s *Status) error {
 	var b bytes.Buffer
 	fmt.Fprintf(&b, "%s\n", s.header())
 	label := s.SetLabel()
+	waiting := s.waiting()
 
 	table(&b, []string{"COMPUTE", "MACHINES", "STATE"}, s.Compute, func(c Compute) []string {
 		machines := fmt.Sprint(c.Machines)
@@ -30,7 +31,7 @@ func Write(w io.Writer, s *Status) error {
 			queues = fmt.Sprintf("%d of %d connected", *r.ConnectedQueues, *r.Queues)
 		}
 		return []string{
-			label(r.Jobs, r.Name), fmt.Sprint(r.Waiting), fmt.Sprint(r.Running), fmt.Sprint(r.Idle), queues,
+			label(r.Jobs, r.Name), waiting(r), fmt.Sprint(r.Running), fmt.Sprint(r.Idle), queues,
 		}
 	})
 	table(&b, []string{"MACHINE", "RUNNER SET", "QUEUE", "STATE", "AGE"}, s.Machines, func(m Machine) []string {
@@ -54,6 +55,27 @@ func Write(w io.Writer, s *Status) error {
 	}
 	_, err := b.WriteTo(w)
 	return err
+}
+
+// waiting returns a function for the number of waiting jobs of a runner set. It has a plus
+// sign if the number of some of its queues is not known.
+func (s *Status) waiting() func(RunnerSet) string {
+	type key struct{ jobs, set Text }
+	partial := map[key]bool{}
+	for _, q := range s.Queues {
+		if q.Connected != nil && q.Waiting == nil {
+			partial[key{q.Jobs, q.RunnerSet}] = true
+		}
+	}
+	return func(r RunnerSet) string {
+		switch {
+		case r.Waiting == nil:
+			return "unknown"
+		case partial[key{r.Jobs, r.Name}]:
+			return fmt.Sprintf("%d+", *r.Waiting)
+		}
+		return fmt.Sprint(*r.Waiting)
+	}
 }
 
 func (s *Status) since(t time.Time) string { return age.Text(s.Time.Sub(t)) }

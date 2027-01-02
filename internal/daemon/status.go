@@ -71,23 +71,20 @@ type snapshot struct {
 
 // collect asks one part after another, so that it never has two locks. Each returns at
 // once.
+//
+// The pool comes between two reports of the jobs providers, because one can report a demand
+// or give it up at any time. The pool has a demand for sure if both say that it is known.
 func (d *Daemon) collect() *snapshot {
-	s := &snapshot{
-		daemon: d.shown.get(), pool: d.pool.Status(),
-		reports: map[string]jobs.Report{}, problems: map[string][]string{},
-	}
+	s := &snapshot{daemon: d.shown.get(), problems: map[string][]string{}}
 	if s.daemon.health != nil {
 		if problem := s.daemon.health.problem.Load(); problem != nil {
 			s.health = *problem
 		}
 	}
-	for name, j := range s.daemon.config.Jobs {
-		if r, ok := j.Provider.(jobs.Reporter); ok {
-			report := r.Report()
-			if !s.daemon.stopping.IsZero() {
-				report.Unreachable = s.daemon.unreachable[name]
-			}
-			s.reports[name] = report
+	known := map[queueID]bool{}
+	for name, r := range s.daemon.reports() {
+		for _, q := range r.Queues {
+			known[queueID{name, q.Queue.RunnerSet, q.Queue.Name}] = q.DemandKnown
 		}
 	}
 	for name, c := range s.daemon.config.Compute {
@@ -95,8 +92,32 @@ func (d *Daemon) collect() *snapshot {
 			s.problems[name] = r.Problems()
 		}
 	}
+	s.pool = d.pool.Status()
+	s.reports = s.daemon.reports()
+	for name, r := range s.reports {
+		r.Queues = slices.Clone(r.Queues)
+		for i, q := range r.Queues {
+			r.Queues[i].DemandKnown = q.DemandKnown && known[queueID{name, q.Queue.RunnerSet, q.Queue.Name}]
+		}
+		s.reports[name] = r
+	}
 	s.at = time.Now()
 	return s
+}
+
+// reports returns what the jobs providers say that can tell.
+func (f *facts) reports() map[string]jobs.Report {
+	reports := map[string]jobs.Report{}
+	for name, j := range f.config.Jobs {
+		if r, ok := j.Provider.(jobs.Reporter); ok {
+			report := r.Report()
+			if !f.stopping.IsZero() {
+				report.Unreachable = f.unreachable[name]
+			}
+			reports[name] = report
+		}
+	}
+	return reports
 }
 
 // unreachable returns since when each jobs provider in use gets no answer. Only the
@@ -196,12 +217,20 @@ func (s *snapshot) status(version string) *status.Status {
 	queues := s.queues()
 	type key struct{ jobs, set string }
 	served, connected := map[key]int{}, map[key]int{}
+	waiting := map[key]*int{} // without those of which no queue has a number
 	for id, q := range queues {
+		set := key{id.jobs, id.set}
 		if q.Connected != nil {
-			served[key{id.jobs, id.set}]++
+			served[set]++
 			if *q.Connected {
-				connected[key{id.jobs, id.set}]++
+				connected[set]++
 			}
+		}
+		if q.Waiting != nil {
+			if waiting[set] == nil {
+				waiting[set] = new(0)
+			}
+			*waiting[set] += *q.Waiting
 		}
 		all.Queues = append(all.Queues, *q)
 	}
@@ -210,16 +239,20 @@ func (s *snapshot) status(version string) *status.Status {
 	})
 
 	for _, set := range s.pool.Sets {
+		id := key{set.Jobs, set.Name}
 		r := status.RunnerSet{
 			Jobs: status.Text(set.Jobs), Name: status.Text(set.Name),
-			Waiting: set.Waiting, Running: set.Running, Idle: set.Idle, Min: set.Min,
+			Waiting: waiting[id], Running: set.Running, Idle: set.Idle, Min: set.Min,
 		}
 		if set.Max > 0 {
 			r.Max = &set.Max
 		}
 		if _, tells := s.reports[set.Jobs]; tells {
-			id := key{set.Jobs, set.Name}
 			r.Queues, r.ConnectedQueues = new(served[id]), new(connected[id])
+		} else if _, asked := s.daemon.config.Jobs[set.Jobs]; asked && r.Waiting == nil {
+			// The pool may not have a queue without jobs. A provider that was not asked is from a
+			// config that came meanwhile.
+			r.Waiting = new(0)
 		}
 		all.RunnerSets = append(all.RunnerSets, r)
 	}
@@ -301,6 +334,7 @@ type queueID struct{ jobs, set, name string }
 // the others that the pool knows.
 func (s *snapshot) queues() map[queueID]*status.Queue {
 	queues := map[queueID]*status.Queue{}
+	unknown := map[queueID]bool{} // the provider does not know how many jobs there are
 	add := func(id queueID) *status.Queue {
 		if queues[id] == nil {
 			queues[id] = &status.Queue{
@@ -311,15 +345,21 @@ func (s *snapshot) queues() map[queueID]*status.Queue {
 	}
 	for name, r := range s.reports {
 		for _, q := range r.Queues {
-			one := add(queueID{name, q.Queue.RunnerSet, q.Queue.Name})
+			id := queueID{name, q.Queue.RunnerSet, q.Queue.Name}
+			one := add(id)
+			if unknown[id] = !q.DemandKnown; q.DemandKnown {
+				one.Waiting = new(0) // The pool may not have a queue without jobs.
+			}
 			one.Connected, one.AnsweredAt = &q.Connected, wire(q.Answered)
 			one.FailingSince, one.Error = wire(q.Failing), status.Text(q.Failure)
 			one.NextAttemptAt = wire(q.NextAttempt)
 		}
 	}
 	for _, q := range s.pool.Queues {
-		one := add(queueID{q.Jobs, q.Set, q.Name})
-		one.Waiting = q.Waiting
+		id := queueID{q.Jobs, q.Set, q.Name}
+		if one := add(id); !unknown[id] {
+			one.Waiting = &q.Waiting
+		}
 	}
 	for _, m := range s.pool.Machines {
 		// The pool may not know the queue of a machine from before a restart. A name that only

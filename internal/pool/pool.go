@@ -140,7 +140,9 @@ type queue struct {
 	name   string
 	demand int
 	// place is the position in the line of queues that wait for a machine. The
-	// lowest one is next, and 0 is a queue that does not wait.
+	// lowest one is next, and 0 is a queue that has none. A queue keeps its place until it
+	// is given a machine, or until none of its jobs without one waited in the last minute.
+	// It is only in the line while a job waits now.
 	place int
 	// failedAt is when NewRunner last failed. It is zero if it succeeded since.
 	failedAt time.Time
@@ -152,7 +154,9 @@ type queue struct {
 	surplusSince time.Time
 	// waited has how many jobs waited lately, and when that was last so. The numbers
 	// fall and the times rise, so the first one is the highest of the last minute,
-	// and the last one is the current one.
+	// and the last one is the current one. They decide for how many jobs unused machines
+	// are kept, and whether the queue keeps its place. There are at most as many as there
+	// were demands in that minute.
 	waited []waited
 	// covered is how many jobs had a machine when track last looked.
 	covered int

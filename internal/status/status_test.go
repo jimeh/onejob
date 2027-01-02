@@ -43,14 +43,44 @@ func TestText(t *testing.T) {
 	}
 }
 
-// Every field for a text must have the type Text, unless only onejob decides what it says.
+// A Sentence differs from a Text only in its limit.
+func TestSentence(t *testing.T) {
+	half := strings.Repeat("ü", maxSentence/2)
+	for name, tt := range map[string]struct{ text, want string }{
+		"control characters": {"a\x1b[2J\nb", "a\uFFFD[2J\uFFFDb"},
+		"longest":            {half + half, half + half},
+		"too long":           {"begin" + half + half + "cause", "begin" + half[:len(half)-12] + "…" + half[:len(half)-10] + "cause"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			if got := Sentence(tt.text).String(); got != tt.want {
+				t.Errorf("String = %q, want %q", got, tt.want)
+			}
+			data, err := json.Marshal(Problem{Text: Sentence(tt.text)})
+			var sent struct{ Text string }
+			if err != nil || json.Unmarshal(data, &sent) != nil || sent.Text != tt.want {
+				t.Errorf("JSON = %s, error = %v, want %q", data, err, tt.want)
+			}
+			// The one who reads it does not rely on the one who sent it.
+			if data, err = json.Marshal(map[string]string{"text": tt.text}); err != nil {
+				t.Fatal(err)
+			}
+			var got Problem
+			if err := json.Unmarshal(data, &got); err != nil || string(got.Text) != tt.want {
+				t.Errorf("read %q, error = %v, want %q", string(got.Text), err, tt.want)
+			}
+		})
+	}
+}
+
+// Every field for a text must have the type Text or Sentence, unless only onejob decides what
+// it says.
 func TestNoPlainText(t *testing.T) {
 	constant := map[string]bool{"Compute.State": true, "Machine.State": true, "Problem.Code": true}
 	seen := map[string]bool{}
 	var check func(where string, typ reflect.Type)
 	check = func(where string, typ reflect.Type) {
 		switch {
-		case typ == reflect.TypeFor[Text](), typ == reflect.TypeFor[time.Time]():
+		case typ == reflect.TypeFor[Text](), typ == reflect.TypeFor[Sentence](), typ == reflect.TypeFor[time.Time]():
 			return
 		case typ.Kind() == reflect.Struct:
 			for field := range typ.Fields() {

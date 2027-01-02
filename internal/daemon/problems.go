@@ -4,7 +4,6 @@ import (
 	"cmp"
 	"fmt"
 	"slices"
-	"strings"
 	"time"
 
 	"github.com/jimeh/onejob/internal/age"
@@ -38,12 +37,28 @@ var machineCodes = map[pool.Trouble]string{
 // maxNames is how many names a sentence has at most.
 const maxNames = 3
 
-// findProblems returns what an operator should know, one sentence each. The label is the
-// name of a runner set.
-func (s *snapshot) findProblems(label func(jobs, name status.Text) string) []status.Problem {
+// say returns a sentence. All sentences come from here, because every string in args may be
+// from somewhere else and is cut on its own. The sentence then always has what failed and
+// the cause. A part that is a sentence already is not cut again.
+func say(format string, args ...any) status.Sentence {
+	parts := slices.Clone(args)
+	for i, part := range parts {
+		if text, ok := part.(string); ok {
+			parts[i] = status.Text(text)
+		}
+	}
+	return status.Sentence(fmt.Sprintf(format, parts...))
+}
+
+// findProblems returns what an operator should know, one sentence each. setLabel returns
+// the name of a runner set.
+func (s *snapshot) findProblems(setLabel func(jobs, name status.Text) string) []status.Problem {
+	label := func(jobs, name string) status.Sentence {
+		return status.Sentence(setLabel(status.Text(jobs), status.Text(name)))
+	}
 	var problems []status.Problem
 	add := func(code, format string, args ...any) {
-		p := status.Problem{Code: code, Text: status.Text(fmt.Sprintf(format, args...))}
+		p := status.Problem{Code: code, Text: say(format, args...)}
 		if !slices.Contains(problems, p) { // Two targets can have the same compute config.
 			problems = append(problems, p)
 		}
@@ -79,7 +94,7 @@ func (s *snapshot) findProblems(label func(jobs, name status.Text) string) []sta
 	for _, r := range slices.SortedStableFunc(slices.Values(s.pool.Reasons), func(a, b pool.Reason) int {
 		return cmp.Or(cmp.Compare(a.Jobs, b.Jobs), cmp.Compare(a.Set, b.Set), cmp.Compare(a.Queue, b.Queue))
 	}) {
-		add(codeWaiting, "jobs of %s wait: %s", label(status.Text(r.Jobs), status.Text(r.Set)), s.explain(r))
+		add(codeWaiting, "jobs of %s wait: %s", label(r.Jobs, r.Set), s.explain(r))
 	}
 	for _, c := range services {
 		if c.Removed && c.Machines > 0 {
@@ -105,11 +120,11 @@ func (s *snapshot) ago(t time.Time) string { return age.Text(s.at.Sub(t)) }
 // for how long something still lasts.
 func (s *snapshot) left(t time.Time) string { return age.Text(t.Sub(s.at)) }
 
-func because(failure string) string {
+func because(failure string) status.Sentence {
 	if failure == "" {
 		return ""
 	}
-	return ": " + failure
+	return say(": %s", failure)
 }
 
 func count(n int, what string) string {
@@ -122,10 +137,10 @@ func count(n int, what string) string {
 // queueProblems has one sentence for all queues of a jobs provider that fail for the same
 // reason.
 func (s *snapshot) queueProblems(
-	label func(jobs, name status.Text) string, add func(code, format string, args ...any),
+	label func(jobs, name string) status.Sentence, add func(code, format string, args ...any),
 ) {
 	type group struct {
-		names []string
+		names []status.Sentence
 		since time.Time
 	}
 	for _, name := range sortedNames(s.reports) {
@@ -142,8 +157,7 @@ func (s *snapshot) queueProblems(
 			if q.Failing.Before(g.since) {
 				g.since = q.Failing
 			}
-			g.names = append(g.names, fmt.Sprintf("%s (%s)", q.Queue.Name,
-				label(status.Text(name), status.Text(q.Queue.RunnerSet))))
+			g.names = append(g.names, say("%s (%s)", q.Queue.Name, label(name, q.Queue.RunnerSet)))
 		}
 		for _, failure := range sortedNames(groups) {
 			g := groups[failure]
@@ -154,61 +168,65 @@ func (s *snapshot) queueProblems(
 }
 
 // list returns the first names, and how many others there are.
-func list(names []string) string {
-	text := strings.Join(names[:min(len(names), maxNames)], ", ")
+func list(names []status.Sentence) status.Sentence {
+	text := names[0]
+	for _, name := range names[1:min(len(names), maxNames)] {
+		text = say("%s, %s", text, name)
+	}
 	if len(names) > maxNames {
-		text += fmt.Sprintf(" and %d more", len(names)-maxNames)
+		text = say("%s and %d more", text, len(names)-maxNames)
 	}
 	return text
 }
 
 // explain returns why jobs wait, as the second half of a sentence.
-func (s *snapshot) explain(r pool.Reason) string {
-	target := r.Compute + "/" + r.Variant
+func (s *snapshot) explain(r pool.Reason) status.Sentence {
+	target := say("%s/%s", r.Compute, r.Variant)
 	switch r.Cause {
 	case pool.SetUnlisted:
-		return fmt.Sprintf("compute config %q was not listed yet%s", r.Compute, because(r.Failure))
+		return say("compute config %q was not listed yet%s", r.Compute, because(r.Failure))
 	case pool.SetUnchecked:
-		return "a machine that was found was not checked yet"
+		return say("a machine that was found was not checked yet")
 	case pool.SetFull:
-		return "the runner set has as many machines as its max allows"
+		return say("the runner set has as many machines as its max allows")
 	case pool.SetPaused:
-		return "all compute configs of the runner set are paused"
+		return say("all compute configs of the runner set are paused")
 	case pool.TargetPaused:
-		return fmt.Sprintf("compute config %q is paused", r.Compute)
+		return say("compute config %q is paused", r.Compute)
 	case pool.TargetFailing:
-		return fmt.Sprintf("compute config %q cannot be listed since %s", r.Compute, s.ago(r.Since))
+		return say("compute config %q cannot be listed since %s", r.Compute, s.ago(r.Since))
 	case pool.TargetFull:
-		return fmt.Sprintf("compute config %q is full", r.Compute)
+		return say("compute config %q is full", r.Compute)
 	case pool.TargetRests:
-		return fmt.Sprintf("target %s failed %s ago, and is not used for up to %s%s",
+		return say("target %s failed %s ago, and is not used for up to %s%s",
 			target, s.ago(r.Since), s.left(r.Until), because(r.Failure))
 	case pool.TargetAvoided:
-		return fmt.Sprintf("target %s failed %s ago, and is avoided for up to %s while there is another one%s",
+		return say("target %s failed %s ago, and is avoided for up to %s while there is another one%s",
 			target, s.ago(r.Since), s.left(r.Until), because(r.Failure))
 	case pool.QueueFailed:
-		return fmt.Sprintf("no runner could be prepared for %s, and the next attempt is in %s%s",
+		return say("no runner could be prepared for %s, and the next attempt is in %s%s",
 			r.Queue, s.left(r.Until), because(r.Failure))
 	}
-	return string(r.Cause)
+	return say("%s", string(r.Cause))
 }
 
 // trouble returns a sentence about a machine.
-func (s *snapshot) trouble(m pool.MachineStatus) string {
+func (s *snapshot) trouble(m pool.MachineStatus) status.Sentence {
 	since := s.ago(m.Since)
 	switch m.Trouble {
 	case pool.NotDeleted:
-		return fmt.Sprintf("machine %s cannot be deleted since %s%s", m.Name, since, because(m.Failure))
+		return say("machine %s cannot be deleted since %s%s", m.Name, since, because(m.Failure))
 	case pool.NotReady:
-		return fmt.Sprintf("machine %s is not ready since %s%s", m.Name, since, because(m.Failure))
+		return say("machine %s is not ready since %s%s", m.Name, since, because(m.Failure))
 	case pool.NotChecked:
-		return fmt.Sprintf("machine %s cannot be checked since %s, see the log", m.Name, since)
+		return say("machine %s cannot be checked since %s, see the log", m.Name, since)
 	case pool.NotRemoved:
-		return fmt.Sprintf("the runner of machine %s cannot be removed since %s%s", m.Name, since, because(m.Failure))
+		return say("the runner of machine %s cannot be removed since %s, so the machine stays, and a job on it goes on%s",
+			m.Name, since, because(m.Failure))
 	case pool.NoSet:
-		return fmt.Sprintf("machine %s belongs to no runner set of the config, so it stays until it stops or is too old", m.Name)
+		return say("machine %s belongs to no runner set of the config, so it stays until it stops or is too old", m.Name)
 	case pool.NotCreated:
-		return fmt.Sprintf("it is not clear whether machine %s exists, because its creation failed %s ago%s",
+		return say("it is not clear whether machine %s exists, because its creation failed %s ago%s",
 			m.Name, since, because(m.Failure))
 	case pool.NoTrouble:
 	}

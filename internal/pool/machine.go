@@ -76,6 +76,9 @@ type machine struct {
 	reason      string
 	reasonSince time.Time
 	warned      bool
+	// notRemoved is why the runner cannot be removed, as the log has it. It is empty once
+	// RemoveRunner succeeded. Unlike failure, it says nothing about other calls.
+	notRemoved string
 	// deletingSince is when Delete was first called.
 	deletingSince time.Time
 	// askedAt is when RemoveRunner was last called, or when the runner started.
