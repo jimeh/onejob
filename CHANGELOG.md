@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.1.1](https://github.com/jimeh/onejob/compare/v0.1.0...v0.1.1) (2027-01-02)
+
+
+### Bug Fixes
+
+* keep the place of a queue in the line, and explain problems better ([#22](https://github.com/jimeh/onejob/issues/22)) ([ace3707](https://github.com/jimeh/onejob/commit/ace3707eb086b4993fd1caffb830c888eaca4d32))
+
 ## 0.1.0 (2027-01-01)
 
 
